@@ -359,6 +359,46 @@ class _OnlineFp8LayerFinisher:
         logger.info("[sharded-ep-load] completed online FP8 for %s", prefix)
 
 
+def _slice_stacked_tensor_meta(
+    sp_module: typing.Any,
+    tensor_meta: typing.Any,
+    size: int,
+    start: int,
+    stop: int,
+) -> tuple[typing.Any, int, int]:
+    """Return ``(sliced_meta, row_offset, slice_size)`` for rows ``[start, stop)``."""
+    shape = list(tensor_meta.shape)
+    if not shape or shape[0] <= 0:
+        raise ValueError(
+            f"Stacked expert tensor {tensor_meta.name!r} has invalid shape {shape!r}"
+        )
+    num_experts = shape[0]
+    if stop > num_experts:
+        raise ValueError(
+            f"Local expert rows [{start}, {stop}) exceed {tensor_meta.name!r} "
+            f"leading dimension {num_experts}"
+        )
+    if size % num_experts != 0:
+        raise ValueError(
+            f"Stacked expert tensor {tensor_meta.name!r} byte size {size} is "
+            f"not divisible by {num_experts} experts"
+        )
+    row_bytes = size // num_experts
+    row_offset = start * row_bytes
+    slice_size = (stop - start) * row_bytes
+    if start == 0 and stop == num_experts:
+        return tensor_meta, 0, size
+    sliced_meta = sp_module.SafetensorMetadata(
+        tensor_meta.name,
+        {
+            "shape": [stop - start, *shape[1:]],
+            "dtype": tensor_meta.dtype,
+            "data_offsets": [0, slice_size],
+        },
+    )
+    return sliced_meta, row_offset, slice_size
+
+
 def _sharded_runai_weights_iterator(
     hf_weights_files: list[str],
     local_expert_ids: set[int],
@@ -370,11 +410,13 @@ def _sharded_runai_weights_iterator(
 
     Reads each file's safetensors header (via the Run:AI streamer, so
     ``gs://`` and local paths both work), drops non-local expert tensors
-    (and any checkpoint weights rejected by ``is_unused_weight``)
-    from the request plan, and streams the surviving byte ranges as
-    contiguous runs. The skipped bytes are never requested from storage.
-    With ``model``, each decoder layer's online-FP8 linears are quantized
-    as soon as the layer's tensors have been delivered.
+    (and any checkpoint weights rejected by ``is_unused_weight``) and
+    non-local rows of stacked expert tensors (when the loading model
+    defines ``is_stacked_expert_weight``) from the request plan, and
+    streams the surviving byte ranges as contiguous runs. The skipped
+    bytes are never requested from storage. With ``model``, each decoder
+    layer's online-FP8 linears are quantized as soon as the layer's
+    tensors have been delivered.
     """
     import runai_model_streamer.safetensors_streamer.safetensors_pytorch as sp
     from runai_model_streamer.file_streamer import FileChunks
@@ -383,6 +425,13 @@ def _sharded_runai_weights_iterator(
     )
     from tqdm.auto import tqdm
     from vllm.model_executor.model_loader.weight_utils import enable_tqdm
+
+    is_stacked = (
+        getattr(model, "is_stacked_expert_weight", None) if model is not None else None
+    )
+    if is_stacked is None:
+        is_stacked = _stacked_expert_predicate
+    stacked_rows: tuple[int, int] | None = None
 
     with SafetensorsStreamer() as streamer:
         fs = streamer.file_streamer
@@ -431,6 +480,25 @@ def _sharded_runai_weights_iterator(
                 elif size == 0:
                     kept += 1
                     zero_size_tensors.append(tensor_meta)
+                elif is_stacked is not None and is_stacked(tensor_meta.name):
+                    if stacked_rows is None:
+                        stacked_rows = _local_expert_rows(local_expert_ids)
+                    start, stop = stacked_rows
+                    sliced_meta, row_offset, slice_size = _slice_stacked_tensor_meta(
+                        sp, tensor_meta, size, start, stop
+                    )
+                    num_experts = tensor_meta.shape[0]
+                    if start > 0:
+                        _flush(path)
+                    kept += 1
+                    kept_bytes += slice_size
+                    skipped_bytes += size - slice_size
+                    if run_start is None:
+                        run_start = pos + row_offset
+                    run_sizes.append(slice_size)
+                    run_tensors.append(sliced_meta)
+                    if stop < num_experts:
+                        _flush(path)
                 else:
                     kept += 1
                     kept_bytes += size
