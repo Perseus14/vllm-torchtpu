@@ -19,6 +19,7 @@ from vllm_torchtpu.layers.adapter import attention as attention
 from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
 from vllm_torchtpu.models import register_model_directories
+from vllm_torchtpu.models.ergo.config import register_hf_config
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tokenizers import register_tokenizers
 
@@ -26,4 +27,5 @@ from vllm_torchtpu.tokenizers import register_tokenizers
 def register_layers() -> None:
     register_models()
     register_model_directories()
+    register_hf_config()
     register_tokenizers()
