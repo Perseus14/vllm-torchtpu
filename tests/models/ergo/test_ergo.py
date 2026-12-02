@@ -607,3 +607,43 @@ def test_causal_lm_rejects_unsupported_setups(ergo, overrides, error, message):
     )
     with pytest.raises(error, match=message):
         ergo.ErgoForCausalLM(vllm_config=vllm_config)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("use_ep", [False, True], ids=["single_rank", "ep"])
+@torch.inference_mode()
+def test_tpu_expert_rows_match_reference(use_ep):
+    """Serving path (fused_moe_func rows -> gmm_v2 with relu2_no_mul) against
+    the plain-torch expert rows, at the released per-expert widths."""
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts, reference_expert_rows
+
+    config = _tiny_config(
+        hidden_size=8192,
+        moe_intermediate_size=4096,
+        num_experts=8,
+        num_experts_per_tok=4,
+    )
+    ep_size, ep_rank = (2, 1) if use_ep else (1, 0)
+    experts = ErgoRoutedExperts(
+        config, torch.bfloat16, ep_size=ep_size, ep_rank=ep_rank
+    )
+    rng = torch.Generator().manual_seed(61)
+    stack = {
+        "up_proj": (torch.randn(8, 8192, 4096, generator=rng) / 90).bfloat16(),
+        "down_proj": (torch.randn(8, 4096, 8192, generator=rng) / 64).bfloat16(),
+    }
+    assert experts.load_weights(stack.items()) == {"up_proj", "down_proj"}
+    x = torch.randn(37, 8192, generator=rng).bfloat16()
+    x[-1] = 0
+    ids = torch.rand(37, 8, generator=rng).argsort(-1)[:, :4].int()
+    weights = torch.rand(37, 4, generator=rng) + 0.1
+    expected = reference_expert_rows(
+        x, ids, experts.up_proj, experts.down_proj, experts.first_expert
+    )
+
+    experts.to("tpu")
+    actual = experts(x.to("tpu"), weights.to("tpu"), ids.to("tpu")).cpu()
+
+    # Only FP32 summation order changes BF16 rows.
+    torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=2**-5)
+    assert actual[-1].count_nonzero() == 0

@@ -21,6 +21,9 @@ unused (``is_unused_checkpoint_weight``) before they are read. No TPU, no
 network.
 """
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from vllm_torchtpu import model_loader_patches
@@ -112,6 +115,11 @@ def _restore_iterators(monkeypatch):
         default_loader.DefaultModelLoader,
         "_get_weights_iterator",
         default_loader.DefaultModelLoader._get_weights_iterator,
+    )
+    monkeypatch.setattr(
+        default_loader.DefaultModelLoader,
+        "load_weights",
+        default_loader.DefaultModelLoader.load_weights,
     )
 
 
@@ -507,3 +515,124 @@ def test_default_loader_skips_unused_shards_and_colocated_tensors(
     (tmp_path / "main.safetensors").unlink()
     with pytest.raises(FileNotFoundError, match="main.safetensors"):
         list(loader.get_all_weights(model_config, dummy_model))
+
+
+def _apply_patch_for_test(monkeypatch):
+    """Applies the patch on vLLM's own functions and undoes it afterwards."""
+    from vllm.model_executor.model_loader import ep_weight_filter, weight_utils
+
+    for module in (weight_utils, ep_weight_filter):
+        monkeypatch.setattr(module, "should_skip_weight", module.should_skip_weight)
+    monkeypatch.setattr(weight_utils, "_tpu_ep_filter_patch", False, raising=False)
+    _restore_iterators(monkeypatch)
+    patch_default_loader_ep_weight_filter()
+
+
+def _save_stacked_shard(tmp_path):
+    """A shard with a stacked [experts, in, out] tensor between dense ones."""
+    from safetensors.torch import save_file
+
+    tensors = {
+        "layers.1.attention.wo.weight": torch.arange(6.0).reshape(2, 3),
+        "layers.1.feed_forward.up_proj": torch.arange(96.0).reshape(8, 4, 3),
+        "layers.1.feed_forward.router_bias": torch.arange(8.0),
+    }
+    shard = str(tmp_path / "model-00001-of-00001.safetensors")
+    save_file(tensors, shard)
+    return shard, tensors
+
+
+def _is_stacked(name: str) -> bool:
+    return name.endswith(".feed_forward.up_proj")
+
+
+def test_stacked_expert_tensor_is_read_by_local_rows(tmp_path, monkeypatch):
+    """With a model that declares stacked expert tensors, an EP rank gets its
+    rows of them and whole dense tensors, and prefetches exactly those bytes."""
+    from vllm.model_executor.model_loader import weight_utils
+
+    shard, tensors = _save_stacked_shard(tmp_path)
+    _apply_patch_for_test(monkeypatch)
+    monkeypatch.setattr(model_loader_patches, "_stacked_expert_predicate", _is_stacked)
+
+    loaded = dict(
+        weight_utils.safetensors_weights_iterator(
+            [shard], False, "lazy", local_expert_ids={2, 3}
+        )
+    )
+
+    assert set(loaded) == set(tensors)
+    stacked = "layers.1.feed_forward.up_proj"
+    torch.testing.assert_close(loaded[stacked], tensors[stacked][2:4], rtol=0, atol=0)
+    for name in set(tensors) - {stacked}:
+        torch.testing.assert_close(loaded[name], tensors[name], rtol=0, atol=0)
+
+    base, header = _header(shard)
+    lo, hi = header[stacked]["data_offsets"]
+    row_bytes = (hi - lo) // 8
+    rows = range(base + lo + 2 * row_bytes, base + lo + 4 * row_bytes)
+    covered = set()
+    for start, end in _local_tensor_ranges(shard, {2, 3}):
+        covered.update(range(start, end))
+    assert set(rows) <= covered
+    assert not covered & (set(range(base + lo, base + hi)) - set(rows))
+    for name in set(tensors) - {stacked}:
+        start, end = (base + o for o in header[name]["data_offsets"])
+        assert set(range(start, end)) <= covered
+    with open(shard, "rb") as f:
+        f.seek(rows.start)
+        assert f.read(len(rows)) == tensors[stacked][2:4].numpy().tobytes()
+
+    with pytest.raises(NotImplementedError, match="contiguous expert ids"):
+        list(
+            weight_utils.safetensors_weights_iterator(
+                [shard], False, "lazy", local_expert_ids={0, 2}
+            )
+        )
+
+
+def test_stacked_expert_tensor_is_whole_without_the_model_hook(tmp_path, monkeypatch):
+    from vllm.model_executor.model_loader import weight_utils
+
+    shard, tensors = _save_stacked_shard(tmp_path)
+    _apply_patch_for_test(monkeypatch)
+    monkeypatch.setattr(model_loader_patches, "_stacked_expert_predicate", None)
+
+    loaded = dict(
+        weight_utils.safetensors_weights_iterator(
+            [shard], False, "lazy", local_expert_ids={2, 3}
+        )
+    )
+
+    assert loaded["layers.1.feed_forward.up_proj"].shape == (8, 4, 3)
+
+
+def test_loader_takes_the_stacked_expert_hook_from_the_model(monkeypatch):
+    """`DefaultModelLoader.load_weights` exposes the loading model's
+    `is_stacked_expert_weight` while it runs, and clears it afterwards."""
+    from vllm.model_executor.model_loader import default_loader
+
+    _apply_patch_for_test(monkeypatch)
+    loader_cls = default_loader.DefaultModelLoader
+    monkeypatch.setattr(loader_cls, "_init_ep_weight_filter", lambda *a: None)
+    monkeypatch.setattr(
+        loader_cls, "_init_mm_encoder_only_weight_filter", lambda *a: None
+    )
+    monkeypatch.setattr(loader_cls, "get_all_weights", lambda *a: iter(()))
+    seen = []
+
+    class _Model(torch.nn.Module):
+        is_stacked_expert_weight = staticmethod(_is_stacked)
+
+        def load_weights(self, weights):
+            seen.append(model_loader_patches._stacked_expert_predicate)
+
+    loader = loader_cls.__new__(loader_cls)
+    loader.load_config = SimpleNamespace(safetensors_load_strategy=None)
+    loader.counter_before_loading_weights = 0.0
+    loader.enable_weights_track = None
+
+    loader.load_weights(_Model(), SimpleNamespace(quantization=None))
+
+    assert seen == [_is_stacked]
+    assert model_loader_patches._stacked_expert_predicate is None
