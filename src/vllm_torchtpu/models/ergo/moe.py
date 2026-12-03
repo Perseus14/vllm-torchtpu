@@ -331,7 +331,6 @@ class ErgoMoE(nn.Module):
         return self.shared_expert_output_norm(self.shared_down_proj(hidden)[0])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shared = self.shared_expert(x)
         if self.dp_group is not None:
             # Gather hidden states once across DP and run replicated routing on
             # the gathered batch, avoiding two extra DP collectives for weights/ids.
@@ -349,4 +348,7 @@ class ErgoMoE(nn.Module):
         if self.use_ep and self.tp_size > 1:
             # Each TP rank holds different experts; add their sums.
             routed = tensor_model_parallel_all_reduce(routed.contiguous())
+        # Compute shared_expert after routed collectives while keeping routed
+        # in FP32 so XLA can overlap its projections/TP all-reduce losslessly.
+        shared = self.shared_expert(x)
         return routed.to(x.dtype) + shared

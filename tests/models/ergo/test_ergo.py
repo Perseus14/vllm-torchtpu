@@ -486,13 +486,14 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
                 return expected_routed.reshape(dp, tokens, hidden)[dp_rank]
 
             def reduce(value, dp_rank=dp_rank, calls=calls):
-                # The shared expert's TP reduction, then the routed experts'.
+                # The routed experts' FP32 TP reduction, then shared_expert's BF16 one.
                 if value.dtype == torch.bfloat16:
                     shared_partials[dp_rank] += value.float()
                     calls.append("reduce_shared")
                     return expected_shared_sum.reshape(dp, tokens, hidden)[
                         dp_rank
                     ].bfloat16()
+                assert value.dtype == torch.float32
                 if dp == 1:
                     routed_partials.add_(value)
                 calls.append("reduce_routed")
@@ -505,10 +506,10 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
             outputs[dp_rank, tp_rank] = moe(inputs[dp_rank])
 
             assert calls == (
-                ["reduce_shared"] * (tp > 1)
-                + ["gather"] * (dp > 1)
+                ["gather"] * (dp > 1)
                 + ["scatter"] * (dp > 1)
                 + ["reduce_routed"] * (tp > 1)
+                + ["reduce_shared"] * (tp > 1)
             )
     # FP32 partial sums in another order than the single rank's.
     torch.testing.assert_close(routed_partials, expected_routed, rtol=1e-5, atol=1e-5)
