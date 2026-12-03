@@ -665,6 +665,87 @@ def test_ergo_dspark_end_to_end_parity_against_reference(dist_ctx, monkeypatch):
                 ff.shared_expert_output_norm.scale.detach().clone()
             )
 
+    draft_weights = _tiny_draft_weights(draft_hf)
+    draft_tpu.load_weights(draft_weights)
+    draft_upstream.load_weights(draft_weights)
+    for mod in (target, draft_tpu, draft_upstream):
+        for child in mod.modules():
+            qm = getattr(child, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(child)
+    monkeypatch.setattr(qwen3_dflash.current_platform, "is_cpu", lambda: False)
+    draft_tpu.process_weights_after_loading()
+    draft_upstream.process_weights_after_loading()
+
+    for draft_mod in (draft_tpu, draft_upstream):
+        maybe_share_embeddings(
+            draft_mod, target, tp_layout_matches=True, force_share=False
+        )
+        maybe_share_lm_head(
+            draft_mod,
+            target,
+            draft_replicated=False,
+            tp_layout_matches=True,
+            force_share=False,
+        )
+
+    input_ids = torch.tensor([1, 5, 17, 4, 42, 7], dtype=torch.long)
+    positions = torch.arange(len(input_ids), dtype=torch.long)
+    target_layer_ids = draft_hf.dflash_config["target_layer_ids"]
+    target.set_aux_hidden_state_layers(tuple(i + 1 for i in target_layer_ids))
+
+    t_hidden, t_aux = target(input_ids, positions)
+    t_logits = target.compute_logits(t_hidden)
+    ref_streams = reference.reference_hidden_states(target_hf, ckpt_target, input_ids)
+    ref_logits = reference.reference_logits(target_hf, ckpt_target, input_ids)
+    torch.testing.assert_close(t_logits, ref_logits, rtol=0, atol=1e-4)
+    for idx, tid in enumerate(target_layer_ids):
+        torch.testing.assert_close(t_aux[idx], ref_streams[tid + 1], rtol=0, atol=1e-6)
+
+    ctx_cat = torch.cat(t_aux, dim=-1)
+    comb_tpu = draft_tpu.combine_hidden_states(ctx_cat)
+    comb_up = draft_upstream.combine_hidden_states(ctx_cat)
+    torch.testing.assert_close(comb_tpu, comb_up, rtol=0, atol=0)
+
+    norm_ctx_tpu = draft_tpu.model.hidden_norm(comb_tpu)
+    norm_ctx_up = draft_upstream.model.hidden_norm(comb_up)
+    kv_tpu = torch.nn.functional.linear(
+        norm_ctx_tpu,
+        draft_tpu.model._fused_kv_weight,
+        draft_tpu.model._fused_kv_bias,
+    )
+    kv_up = torch.nn.functional.linear(
+        norm_ctx_up,
+        draft_upstream.model._fused_kv_weight,
+        draft_upstream.model._fused_kv_bias,
+    )
+    torch.testing.assert_close(kv_tpu, kv_up, rtol=0, atol=1e-5)
+
+    q_ids = torch.tensor([42, 4, 4, 4, 4, 4, 4, 4], dtype=torch.long)
+    q_pos = torch.arange(6, 14, dtype=torch.long)
+    q_embeds_tpu = draft_tpu.embed_input_ids(q_ids)
+    q_embeds_up = draft_upstream.embed_input_ids(q_ids).to(torch.bfloat16)
+    torch.testing.assert_close(q_embeds_tpu, q_embeds_up, rtol=0, atol=0)
+
+    h_tpu = draft_tpu.forward(q_ids, q_pos)
+    h_up = draft_upstream.forward(q_ids, q_pos, inputs_embeds=q_embeds_up)
+    torch.testing.assert_close(h_tpu, h_up, rtol=0, atol=0)
+
+    l_tpu = draft_tpu.compute_draft_logits(h_tpu)
+    l_up = draft_upstream.compute_draft_logits(h_up)
+    torch.testing.assert_close(l_tpu, l_up, rtol=0, atol=0)
+
+    m_tpu = draft_tpu.markov_bias(draft_tpu.markov_embed(q_ids))
+    m_up = draft_upstream.markov_bias(draft_upstream.markov_embed(q_ids))
+    torch.testing.assert_close(m_tpu, m_up, rtol=0, atol=0)
+
+    c_tpu = draft_tpu.compute_confidence(h_tpu, draft_tpu.markov_embed(q_ids))
+    c_up = draft_upstream.compute_confidence(h_up, draft_upstream.markov_embed(q_ids))
+    torch.testing.assert_close(c_tpu, c_up, rtol=0, atol=0)
+
+
+def _tiny_draft_weights(draft_hf: Qwen3Config) -> list[tuple[str, torch.Tensor]]:
+    """Deterministic tiny DSpark draft weights matching `_draft_hf_config()`."""
     rng = torch.Generator().manual_seed(91)
     hidden, inter, vocab, rank = 32, 48, 96, 16
     q_dim, kv_dim = 4 * 8, 2 * 8
@@ -742,80 +823,98 @@ def test_ergo_dspark_end_to_end_parity_against_reference(dist_ctx, monkeypatch):
                 ),
             ]
         )
+    return draft_weights
 
-    draft_tpu.load_weights(draft_weights)
-    draft_upstream.load_weights(draft_weights)
-    for mod in (target, draft_tpu, draft_upstream):
-        for child in mod.modules():
-            qm = getattr(child, "quant_method", None)
-            if qm is not None:
-                qm.process_weights_after_loading(child)
+
+@pytest.mark.parametrize("verify_k", [3, 7])
+@torch.inference_mode()
+def test_ergo_dspark_draft_at_8_verify_first_k_matches_full_block(
+    dist_ctx, monkeypatch, verify_k
+):
+    """Running Ergo-dspark at its trained block=8 via VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
+    for K=3/7 produces exact prefixes of K=8 for both drafted tokens and confidences."""
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.ergo import model as ergo_model
+    from vllm_torchtpu.models.vllm.qwen3_dspark import TPUQwen3DSparkForCausalLM
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    class _NonCausalEagerAttention(_EagerAttention):
+        """Bidirectional attention within the DSpark query block."""
+
+        def forward(self, q, k, v):
+            tokens = q.shape[0]
+            q = q.reshape(tokens, self.num_heads, self.head_size).transpose(0, 1)
+            k = k.reshape(tokens, self.num_kv_heads, self.head_size).transpose(0, 1)
+            v = v.reshape(tokens, self.num_kv_heads, self.head_size).transpose(0, 1)
+            groups = self.num_heads // self.num_kv_heads
+            k, v = k.repeat_interleave(groups, 0), v.repeat_interleave(groups, 0)
+            scores = torch.matmul(q, k.transpose(1, 2)) * self.scale
+            weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            return torch.matmul(weights, v).transpose(0, 1).reshape(tokens, -1)
+
+    monkeypatch.setattr(ergo_model, "Attention", _EagerAttention)
+    monkeypatch.setattr(qwen3_dflash, "Attention", _NonCausalEagerAttention)
+
+    target_hf = _target_hf_config(full_size=False)
+    draft_hf = _draft_hf_config(full_size=False)
+    vllm_cfg_8 = _make_vllm_config(target_hf, draft_hf)
+    vllm_cfg_8.compilation_config.static_forward_context = {}
+    vllm_cfg_8.compilation_config.fast_moe_cold_start = False
+    vllm_cfg_8.speculative_config.draft_tensor_parallel_size = 1
+    vllm_cfg_8.speculative_config.draft_sample_method = "greedy"
+
+    with (
+        set_current_vllm_config(vllm_cfg_8),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.inference_mode(False),
+    ):
+        target = ergo_model.ErgoForCausalLM(vllm_config=vllm_cfg_8)
+        draft_tpu = TPUQwen3DSparkForCausalLM(vllm_config=vllm_cfg_8)
+
+    draft_tpu.load_weights(_tiny_draft_weights(draft_hf))
+    for child in draft_tpu.modules():
+        qm = getattr(child, "quant_method", None)
+        if qm is not None:
+            qm.process_weights_after_loading(child)
     monkeypatch.setattr(qwen3_dflash.current_platform, "is_cpu", lambda: False)
     draft_tpu.process_weights_after_loading()
-    draft_upstream.process_weights_after_loading()
-
-    for draft_mod in (draft_tpu, draft_upstream):
-        maybe_share_embeddings(
-            draft_mod, target, tp_layout_matches=True, force_share=False
-        )
-        maybe_share_lm_head(
-            draft_mod,
-            target,
-            draft_replicated=False,
-            tp_layout_matches=True,
-            force_share=False,
-        )
-
-    input_ids = torch.tensor([1, 5, 17, 4, 42, 7], dtype=torch.long)
-    positions = torch.arange(len(input_ids), dtype=torch.long)
-    target_layer_ids = draft_hf.dflash_config["target_layer_ids"]
-    target.set_aux_hidden_state_layers(tuple(i + 1 for i in target_layer_ids))
-
-    t_hidden, t_aux = target(input_ids, positions)
-    t_logits = target.compute_logits(t_hidden)
-    ref_streams = reference.reference_hidden_states(target_hf, ckpt_target, input_ids)
-    ref_logits = reference.reference_logits(target_hf, ckpt_target, input_ids)
-    torch.testing.assert_close(t_logits, ref_logits, rtol=0, atol=1e-4)
-    for idx, tid in enumerate(target_layer_ids):
-        torch.testing.assert_close(t_aux[idx], ref_streams[tid + 1], rtol=0, atol=1e-6)
-
-    ctx_cat = torch.cat(t_aux, dim=-1)
-    comb_tpu = draft_tpu.combine_hidden_states(ctx_cat)
-    comb_up = draft_upstream.combine_hidden_states(ctx_cat)
-    torch.testing.assert_close(comb_tpu, comb_up, rtol=0, atol=0)
-
-    norm_ctx_tpu = draft_tpu.model.hidden_norm(comb_tpu)
-    norm_ctx_up = draft_upstream.model.hidden_norm(comb_up)
-    kv_tpu = torch.nn.functional.linear(
-        norm_ctx_tpu,
-        draft_tpu.model._fused_kv_weight,
-        draft_tpu.model._fused_kv_bias,
+    maybe_share_embeddings(draft_tpu, target, tp_layout_matches=True, force_share=False)
+    maybe_share_lm_head(
+        draft_tpu,
+        target,
+        draft_replicated=False,
+        tp_layout_matches=True,
+        force_share=False,
     )
-    kv_up = torch.nn.functional.linear(
-        norm_ctx_up,
-        draft_upstream.model._fused_kv_weight,
-        draft_upstream.model._fused_kv_bias,
-    )
-    torch.testing.assert_close(kv_tpu, kv_up, rtol=0, atol=1e-5)
 
-    q_ids = torch.tensor([42, 4, 4, 4, 4, 4, 4, 4], dtype=torch.long)
-    q_pos = torch.arange(6, 14, dtype=torch.long)
-    q_embeds_tpu = draft_tpu.embed_input_ids(q_ids)
-    q_embeds_up = draft_upstream.embed_input_ids(q_ids).to(torch.bfloat16)
-    torch.testing.assert_close(q_embeds_tpu, q_embeds_up, rtol=0, atol=0)
+    runner = SimpleNamespace(device=torch.device("cpu"))
+    p_8 = DSparkProposer(runner=runner, vllm_config=vllm_cfg_8)
+    p_8.draft_model = draft_tpu
+    p_8.use_confidence_head = True
+    assert p_8.block_size == 8
 
-    h_tpu = draft_tpu.forward(q_ids, q_pos)
-    h_up = draft_upstream.forward(q_ids, q_pos, inputs_embeds=q_embeds_up)
-    torch.testing.assert_close(h_tpu, h_up, rtol=0, atol=0)
+    monkeypatch.setattr(envs, "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE", 8)
+    vllm_cfg_k = _make_vllm_config(target_hf, draft_hf)
+    vllm_cfg_k.speculative_config.num_speculative_tokens = verify_k
+    vllm_cfg_k.speculative_config.draft_tensor_parallel_size = 1
+    vllm_cfg_k.speculative_config.draft_sample_method = "greedy"
+    vllm_cfg_k.compilation_config.static_forward_context = {}
+    vllm_cfg_k.compilation_config.fast_moe_cold_start = False
+    p_k = DSparkProposer(runner=runner, vllm_config=vllm_cfg_k)
+    p_k.draft_model = draft_tpu
+    p_k.use_confidence_head = True
+    assert p_k.block_size == 8
 
-    l_tpu = draft_tpu.compute_draft_logits(h_tpu)
-    l_up = draft_upstream.compute_draft_logits(h_up)
-    torch.testing.assert_close(l_tpu, l_up, rtol=0, atol=0)
+    q_ids = torch.tensor([42, 4, 4, 4, 4, 4, 4, 4], dtype=torch.int32)
+    q_pos = torch.arange(6, 14, dtype=torch.int32)
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
 
-    m_tpu = draft_tpu.markov_bias(draft_tpu.markov_embed(q_ids))
-    m_up = draft_upstream.markov_bias(draft_upstream.markov_embed(q_ids))
-    torch.testing.assert_close(m_tpu, m_up, rtol=0, atol=0)
-
-    c_tpu = draft_tpu.compute_confidence(h_tpu, draft_tpu.markov_embed(q_ids))
-    c_up = draft_upstream.compute_confidence(h_up, draft_upstream.markov_embed(q_ids))
-    torch.testing.assert_close(c_tpu, c_up, rtol=0, atol=0)
+    drafts_8, conf_8 = forward(p_8, q_ids, q_pos, p_8.block_size)
+    drafts_k, conf_k = forward(p_k, q_ids, q_pos, p_k.block_size)
+    assert drafts_k.shape == (1, verify_k)
+    assert conf_k.shape == (1, verify_k)
+    assert torch.equal(drafts_k, drafts_8[:, :verify_k])
+    assert torch.equal(conf_k, conf_8[:, :verify_k])

@@ -1745,6 +1745,7 @@ def _patch_vllm_tpu_runner_validation() -> None:
     original_post_init = VllmConfig.__post_init__
     original_validate_runner = VllmConfig._validate_model_runner
     original_validate_adaptive = VllmConfig._validate_adaptive_verification
+    original_num_lookahead_tokens = VllmConfig.num_lookahead_tokens.fget
 
     def on_tpu(config) -> bool:
         device_config = getattr(config, "device_config", None)
@@ -1784,9 +1785,23 @@ def _patch_vllm_tpu_runner_validation() -> None:
 
         validate_adaptive_verification_config(self)
 
+    def patched_num_lookahead_tokens(self) -> int:
+        assert original_num_lookahead_tokens is not None
+        base = original_num_lookahead_tokens(self)
+        draft_block = envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
+        if (
+            draft_block is not None
+            and on_tpu(self)
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dspark"
+        ):
+            return max(base, draft_block)
+        return base
+
     VllmConfig.__post_init__ = patched_post_init
     VllmConfig._validate_model_runner = patched_validate_runner
     VllmConfig._validate_adaptive_verification = patched_validate_adaptive
+    VllmConfig.num_lookahead_tokens = property(patched_num_lookahead_tokens)  # type: ignore[assignment,method-assign]
     VllmConfig._tpu_runner_validation_patch = True
     logger.info("Applied TPU patch: validate the model runner on TPU.")
 

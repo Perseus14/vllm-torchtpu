@@ -28,6 +28,7 @@ from vllm.model_executor.models.qwen3_dspark import (
 )
 from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.deepseek_v4.layers import mhc_collapse_head
 from vllm_torchtpu.models.vllm.deepseek_v4.model import (
@@ -183,8 +184,12 @@ class DSparkDeepseekV4Model(nn.Module):
         # The SWA kernel's non-causal block mode walks key blocks sized from
         # the sliding window, so a block longer than the window would
         # silently lose its earliest in-block keys. K + 1 rows covers the
-        # DFlash 1 + K layout as well as the dense DSpark K layout.
-        max_block_rows = vllm_config.speculative_config.num_speculative_tokens + 1
+        # DFlash 1 + K layout as well as the dense DSpark K layout (or a
+        # larger VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE query block).
+        max_block_rows = max(
+            vllm_config.speculative_config.num_speculative_tokens + 1,
+            envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE or 0,
+        )
         for layer in cast(Iterable[DeepseekV4DecoderLayer], self.layers):
             if max_block_rows > layer.attn.window_size:
                 raise ValueError(

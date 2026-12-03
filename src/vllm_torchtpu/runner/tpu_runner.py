@@ -9040,7 +9040,8 @@ class TPUModelRunner(GPUModelRunner):
         max_seqs = int(self.scheduler_config.max_num_seqs)
         room = self.max_model_len - P
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
+        extra_lookahead = max(0, (envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE or 0) - K)
+        max_pos = min(self.max_model_len, P + n_decode * (1 + K) + extra_lookahead)
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); the per-request stride uses the widest
         # group so every group's ranges stay disjoint across requests.
@@ -9231,7 +9232,10 @@ class TPUModelRunner(GPUModelRunner):
         # attention), an attention block spans block_size x DCP tokens of
         # context, and the runner-level self.block_size predates the
         # executor's post-load block-size finalization.
-        max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
+        extra_lookahead = max(0, (envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE or 0) - K)
+        max_pos = min(
+            self.max_model_len, max([P] + decode_ncts) + (1 + K) + extra_lookahead
+        )
         top = int(self.kv_cache_config.num_blocks)
         block_ids_per_group = []
         max_nblk = 0

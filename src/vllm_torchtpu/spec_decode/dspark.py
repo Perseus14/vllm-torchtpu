@@ -39,6 +39,7 @@ from typing import NamedTuple
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
@@ -68,6 +69,19 @@ class DSparkProposer(DFlashProposer):
         # omit it (-> True); the speculators converter writes it explicitly.
         self.sample_from_anchor = bool(hf_dict.get("sample_from_anchor", True))
         K = self.speculative_config.num_speculative_tokens
+        default_block = self._query_block_size(K)
+        override_block = envs.VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
+        if override_block is not None:
+            if override_block < default_block:
+                raise ValueError(
+                    f"VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE={override_block} must be "
+                    f">= query block size {default_block} required for "
+                    f"num_speculative_tokens={K} "
+                    f"(sample_from_anchor={self.sample_from_anchor})."
+                )
+            self._draft_block_size = int(override_block)
+        else:
+            self._draft_block_size = default_block
         # vLLM 0.29 drafting options this proposer does not implement yet. They
         # are ignored, not rejected: drafting stays greedy over a fixed block.
         spec = self.speculative_config
@@ -83,14 +97,13 @@ class DSparkProposer(DFlashProposer):
         # this. Set by load_model once the checkpoint's heads are known.
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
-        # The query block follows K, not the block length the checkpoint was
-        # trained at; upstream vLLM likewise only enforces K == block for
-        # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
-        # both layouts (K for dense, 1 + K for speculators-format), so compare
-        # it to block_size rather than K. In-block attention is non-causal, so
-        # a mismatch shifts every slot's hidden state, not just the slots past
-        # the trained length: outputs stay exact (the target verifies), but
-        # acceptance can drop at every position.
+        # By default the query block follows K, not the block length the
+        # checkpoint was trained at; setting VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
+        # keeps the draft forward at its trained block length while verifying
+        # only the first K drafted tokens. In-block attention is non-causal, so
+        # a block-size mismatch shifts every slot's hidden state, not just the
+        # slots past the trained length: outputs stay exact (the target verifies),
+        # but acceptance can drop at every position.
         trained_block = hf_dict.get("dspark_block_size") or hf_dict.get("block_size")
         if trained_block is not None and int(trained_block) != self.block_size:
             logger.warning(
@@ -102,7 +115,12 @@ class DSparkProposer(DFlashProposer):
                 self.block_size,
                 trained_block,
             )
-        logger.info("DSpark: sample_from_anchor=%s, K=%d.", self.sample_from_anchor, K)
+        logger.info(
+            "DSpark: sample_from_anchor=%s, K=%d, block_size=%d.",
+            self.sample_from_anchor,
+            K,
+            self.block_size,
+        )
 
     # A reduced-vocab DSpark checkpoint carries its own lm_head
     # ([draft_vocab, hidden] plus a d2t remap) and possibly its own
@@ -110,6 +128,13 @@ class DSparkProposer(DFlashProposer):
     # has_own_embed_tokens / has_own_lm_head flags the loader sets (upstream
     # load_dspark_model does the same via _should_share).
     _force_share_target_embeddings = False
+
+    @property
+    def block_size(self) -> int:
+        """Query tokens per request in a draft forward (may exceed K when
+        VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE runs a larger trained block and slices
+        the first K drafted tokens)."""
+        return self._draft_block_size
 
     def _query_block_size(self, K: int) -> int:
         # Dense layout: K query tokens (anchor + K-1 noise), every slot
@@ -208,7 +233,8 @@ class DSparkProposer(DFlashProposer):
         draft_tokens = []
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
-        for i in range(sample_start, block_size):
+        sample_end = sample_start + self.speculative_config.num_speculative_tokens
+        for i in range(sample_start, sample_end):
             markov_embed = self.draft_model.markov_embed(prev)
             bias = self.draft_model.markov_bias(markov_embed)
             step = self.draft_model.map_draft_to_target(
@@ -222,7 +248,7 @@ class DSparkProposer(DFlashProposer):
         if not self.use_confidence_head:
             return draft_tokens_chunk, hidden
         sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[
-            :, sample_start:
+            :, sample_start:sample_end
         ]
         confidence = self.draft_model.compute_confidence(
             sampled_hidden.flatten(0, 1),

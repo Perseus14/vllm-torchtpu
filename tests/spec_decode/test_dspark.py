@@ -339,3 +339,88 @@ def test_draft_aux_is_dropped_without_the_confidence_head():
         torch.ones(8, 4), 0, SimpleNamespace(start_index=0, num_reqs=8)
     )
     assert p.take_draft_confidences() is None
+
+
+@pytest.mark.parametrize(
+    "sample_from_anchor,K,draft_block", [(True, 3, 8), (False, 3, 8)]
+)
+def test_draft_block_size_override_runs_trained_block_and_slices_k(
+    monkeypatch, sample_from_anchor, K, draft_block
+):
+    from vllm_torchtpu import envs
+
+    class _BlockDependentBackbone:
+        confidence_head = object()
+
+        def __call__(self, input_ids, positions):
+            # Depend on the per-request query block length so shrinking the
+            # forward below draft_block changes slot outputs.
+            rows = torch.arange(input_ids.shape[0], dtype=torch.float32)
+            block_tag = float(input_ids.shape[0] // 2)
+            return torch.stack([rows + block_tag, torch.zeros_like(rows)], dim=1)
+
+    class _BlockDependentDraft(_FakeDraft):
+        def __init__(self):
+            super().__init__(vocab=32, confidence_head=True)
+            self.model = _BlockDependentBackbone()
+
+    hf = {
+        "dspark_noise_token_id": 7,
+        "block_size": draft_block,
+        "sample_from_anchor": sample_from_anchor,
+        **_LAYER_IDS,
+    }
+    full_k = draft_block if sample_from_anchor else draft_block - 1
+    p_full = _make_proposer(hf, num_speculative_tokens=full_k)
+    p_full.draft_model = _BlockDependentDraft()
+    p_full.use_confidence_head = True
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE", draft_block)
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p_k = _make_proposer(hf, num_speculative_tokens=K)
+    assert p_k.block_size == draft_block
+    log.warning.assert_not_called()
+    p_k.draft_model = _BlockDependentDraft()
+    p_k.use_confidence_head = True
+
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    input_ids = torch.full((2 * draft_block,), 7, dtype=torch.int32)
+    input_ids[0], input_ids[draft_block] = 5, 9
+    positions = torch.zeros(2 * draft_block, dtype=torch.int32)
+
+    drafts_full, conf_full = forward(p_full, input_ids, positions, p_full.block_size)
+    drafts_k, conf_k = forward(p_k, input_ids, positions, p_k.block_size)
+    assert drafts_k.shape == (2, K)
+    assert conf_k.shape == (2, K)
+    assert torch.equal(drafts_k, drafts_full[:, :K])
+    assert torch.equal(conf_k, conf_full[:, :K])
+
+
+def test_draft_block_size_override_rejects_smaller_than_k(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE", 2)
+    with pytest.raises(ValueError, match="VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE"):
+        _make_proposer(
+            {"dspark_noise_token_id": 7, "block_size": 8, **_LAYER_IDS},
+            num_speculative_tokens=3,
+        )
+
+
+def test_num_lookahead_tokens_honors_dspark_draft_block_size(monkeypatch):
+    from vllm.config import DeviceConfig, VllmConfig
+
+    from vllm_torchtpu import _patch_vllm_tpu_runner_validation, envs
+
+    _patch_vllm_tpu_runner_validation()
+    cfg = VllmConfig(device_config=DeviceConfig("cpu"))
+    cfg.device_config.device_type = "tpu"
+    cfg.speculative_config = SimpleNamespace(
+        method="dspark",
+        speculator_config=SimpleNamespace(num_lookahead_tokens=3),
+    )
+    assert cfg.num_lookahead_tokens == 3
+    monkeypatch.setattr(envs, "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE", 8)
+    assert cfg.num_lookahead_tokens == 8
+    cfg.device_config.device_type = "cpu"
+    assert cfg.num_lookahead_tokens == 3

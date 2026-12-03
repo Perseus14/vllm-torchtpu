@@ -209,6 +209,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
 
 
 def env_with_choices(
@@ -1333,6 +1334,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Override the DSpark draft query block size (tokens per request in a draft
+    # forward) independently of num_speculative_tokens. When set to a
+    # checkpoint's trained block size (e.g. 8) while num_speculative_tokens=K < 8,
+    # the draft still runs at its trained block size and slices the first K
+    # drafted tokens/confidences for verification. Must be >= _query_block_size(K).
+    "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE": env_optional_int(
+        "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE"
     ),
 }
 
