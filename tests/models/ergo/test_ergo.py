@@ -380,6 +380,78 @@ def test_ep_rank_loads_and_runs_only_its_experts(sliced):
         experts.load_weights([("up_proj", tensors["up_proj"][:3])])
 
 
+def test_compact_norm_moe_matches_rows_norm_sum():
+    """Compact active-row ExpertOutputNorm + weighted sum matches full rows+norm."""
+    from vllm_torchtpu.models.ergo.layers import ErgoExpertOutputNorm
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts
+
+    config, ep = _tiny_config(), 4
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=43)
+    x = torch.randn(7, 32, generator=torch.Generator().manual_seed(44)).bfloat16()
+    ids = torch.tensor([[0, 7], [3, 2], [5, 5], [6, 1], [4, 0], [7, 3], [2, 6]])
+    weights = (
+        torch.softmax(
+            torch.randn(7, 2, generator=torch.Generator().manual_seed(45)), dim=-1
+        )
+        .bfloat16()
+        .float()
+    )
+    count = config.num_experts // ep
+
+    full_experts = ErgoRoutedExperts(config, torch.bfloat16, ep_size=1, ep_rank=0)
+    full_experts.load_weights({k: tensors[k] for k in ("down_proj", "up_proj")}.items())
+    full_norm = ErgoExpertOutputNorm(
+        config.num_experts, config.hidden_size, config.rms_norm_eps
+    )
+    full_norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+    rows = full_experts(x, weights, ids)
+    expected = (
+        (full_norm(rows, ids).float() * weights.unsqueeze(-1)).sum(dim=1).to(x.dtype)
+    )
+
+    compact_single = full_experts(
+        x,
+        weights,
+        ids,
+        expert_output_scale=full_norm.scale,
+        expert_output_norm_eps=full_norm.eps,
+    )
+    torch.testing.assert_close(compact_single, expected, rtol=0, atol=0)
+
+    rank_sum = torch.zeros_like(expected, dtype=torch.float32)
+    for rank in range(ep):
+        start = rank * count
+        experts = ErgoRoutedExperts(
+            config,
+            torch.bfloat16,
+            ep_size=ep,
+            ep_rank=rank,
+            norm_eps=config.rms_norm_eps,
+        )
+        experts.load_weights(
+            {
+                k: tensors[k][start : start + count] for k in ("down_proj", "up_proj")
+            }.items()
+        )
+        norm = ErgoExpertOutputNorm(
+            config.num_experts,
+            config.hidden_size,
+            config.rms_norm_eps,
+            first_expert=experts.first_expert,
+            local_num_experts=count,
+        )
+        norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+        assert norm.scale.shape == (count, config.hidden_size)
+        rank_sum += experts(
+            x,
+            weights,
+            ids,
+            expert_output_scale=norm.scale,
+            expert_output_norm_eps=norm.eps,
+        ).float()
+    torch.testing.assert_close(rank_sum.to(x.dtype), expected, rtol=0, atol=0.05)
+
+
 def _rank_moe(moe_module, monkeypatch, config, tensors, *, tp, dp, tp_rank, dp_rank):
     """ErgoMoE of one rank of a TP x DP mesh with EP over all of it, loaded
     from the released layout. Collectives are left to the caller."""
@@ -512,8 +584,8 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
                 + ["scatter"] * (dp > 1)
                 + ["reduce_packed"] * (tp > 1)
             )
-    # FP32 partial sums in another order than the single rank's.
-    torch.testing.assert_close(routed_partials, expected_routed, rtol=1e-5, atol=1e-5)
+    # BF16 per-rank partials summed in another order than the single rank's FP32 sum.
+    torch.testing.assert_close(routed_partials, expected_routed, rtol=0, atol=0.05)
     if tp > 1:
         # BF16 partial products, accumulated here in FP32.
         torch.testing.assert_close(
@@ -1205,3 +1277,172 @@ def test_safetensors_ep_slicing_covers_mxfp4_weights_and_scales(tmp_path, monkey
         loaded["layers.1.feed_forward.expert_output_norm.scale"],
         tensors["layers.1.feed_forward.expert_output_norm.scale"],
     )
+
+
+def test_compact_norm_mxfp4_matches_rows_norm_sum():
+    """MXFP4 compact-row ExpertOutputNorm + weighted sum matches full rows+norm."""
+    from vllm_torchtpu.models.ergo.layers import ErgoExpertOutputNorm
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts
+
+    config = _tiny_config(hidden_size=32, moe_intermediate_size=32)
+    ep = 4
+    ckpt, _ = _mxfp4_checkpoint(config, torch.bfloat16, seed=89)
+    prefix = "layers.1.feed_forward."
+    tensors = {
+        k.removeprefix(prefix): v for k, v in ckpt.items() if k.startswith(prefix)
+    }
+    x = torch.randn(7, 32, generator=torch.Generator().manual_seed(90)).bfloat16()
+    ids = torch.tensor([[0, 7], [3, 2], [5, 5], [6, 1], [4, 0], [7, 3], [2, 6]])
+    weights = (
+        torch.softmax(
+            torch.randn(7, 2, generator=torch.Generator().manual_seed(91)), dim=-1
+        )
+        .bfloat16()
+        .float()
+    )
+    weight_names = ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale")
+
+    full_experts = ErgoRoutedExperts(
+        config, torch.bfloat16, ep_size=1, ep_rank=0, quantization="mxfp4"
+    )
+    full_experts.load_weights({k: tensors[k] for k in weight_names}.items())
+    full_norm = ErgoExpertOutputNorm(
+        config.num_experts, config.hidden_size, config.rms_norm_eps
+    )
+    full_norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+    rows = full_experts(x, weights, ids)
+    expected = (
+        (full_norm(rows, ids).float() * weights.unsqueeze(-1)).sum(dim=1).to(x.dtype)
+    )
+    compact = full_experts(
+        x,
+        weights,
+        ids,
+        expert_output_scale=full_norm.scale,
+        expert_output_norm_eps=full_norm.eps,
+    )
+    torch.testing.assert_close(compact, expected, rtol=0, atol=0)
+
+    count = config.num_experts // ep
+    rank_sum = torch.zeros_like(expected, dtype=torch.float32)
+    for rank in range(ep):
+        start = rank * count
+        experts = ErgoRoutedExperts(
+            config,
+            torch.bfloat16,
+            ep_size=ep,
+            ep_rank=rank,
+            quantization="mxfp4",
+            norm_eps=config.rms_norm_eps,
+        )
+        experts.load_weights(
+            {k: tensors[k][start : start + count] for k in weight_names}.items()
+        )
+        norm = ErgoExpertOutputNorm(
+            config.num_experts,
+            config.hidden_size,
+            config.rms_norm_eps,
+            first_expert=experts.first_expert,
+            local_num_experts=count,
+        )
+        norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+        rank_sum += experts(
+            x,
+            weights,
+            ids,
+            expert_output_scale=norm.scale,
+            expert_output_norm_eps=norm.eps,
+        ).float()
+    torch.testing.assert_close(rank_sum.to(x.dtype), expected, rtol=0, atol=0.05)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("quantization", [None, "mxfp4"], ids=["bf16", "mxfp4"])
+@pytest.mark.parametrize("use_ep", [False, True], ids=["single_rank", "ep"])
+@torch.inference_mode()
+def test_tpu_compact_norm_moe_matches_rows_norm_sum(quantization, use_ep):
+    """TPU compact-row ExpertOutputNorm + combine matches rows+norm for BF16/MXFP4."""
+    from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
+    from vllm_torchtpu.models.ergo.layers import ErgoExpertOutputNorm
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts, reference_expert_rows
+
+    config = _tiny_config(
+        hidden_size=256,
+        moe_intermediate_size=256,
+        num_experts=8,
+        num_experts_per_tok=4,
+    )
+    ep_size, ep_rank = (2, 1) if use_ep else (1, 0)
+    rng = torch.Generator().manual_seed(93)
+    experts = ErgoRoutedExperts(
+        config,
+        torch.bfloat16,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        quantization=quantization,
+        norm_eps=config.rms_norm_eps,
+    )
+    if quantization == "mxfp4":
+        up_u8, up_s = _mxfp4_random_tensor(
+            8, 256, 256, rng, scale_low=118, scale_high=124
+        )
+        down_u8, down_s = _mxfp4_random_tensor(
+            8, 256, 256, rng, scale_low=118, scale_high=124
+        )
+        stack = {
+            "up_proj": up_u8,
+            "up_proj_scale": up_s,
+            "down_proj": down_u8,
+            "down_proj_scale": down_s,
+        }
+        up_ref = dequantize_mxfp4_packed(
+            up_u8, up_s, axis=-1, out_dtype=torch.bfloat16
+        ).transpose(1, 2)
+        down_ref = dequantize_mxfp4_packed(
+            down_u8, down_s, axis=-1, out_dtype=torch.bfloat16
+        ).transpose(1, 2)
+    else:
+        up_bf16 = (torch.randn(8, 256, 256, generator=rng) / 16).bfloat16()
+        down_bf16 = (torch.randn(8, 256, 256, generator=rng) / 16).bfloat16()
+        stack = {"up_proj": up_bf16, "down_proj": down_bf16}
+        up_ref, down_ref = up_bf16, down_bf16
+    experts.load_weights(stack.items())
+
+    norm_scale = (1.0 + 0.1 * torch.randn(8, 256, generator=rng)).float()
+    norm = ErgoExpertOutputNorm(
+        config.num_experts,
+        config.hidden_size,
+        config.rms_norm_eps,
+        first_expert=experts.first_expert,
+        local_num_experts=experts.up_proj.shape[0],
+    )
+    norm.load_weights([("scale", norm_scale)])
+
+    x = torch.randn(37, 256, generator=rng).bfloat16()
+    x[-1] = 0
+    ids = torch.rand(37, 8, generator=rng).argsort(-1)[:, :4].int()
+    weights = (torch.rand(37, 4, generator=rng) + 0.1).bfloat16().float()
+    count = config.num_experts // ep_size
+    ref_rows = reference_expert_rows(
+        x,
+        ids,
+        up_ref[experts.first_expert : experts.first_expert + count],
+        down_ref[experts.first_expert : experts.first_expert + count],
+        experts.first_expert,
+    )
+    expected = (
+        (norm(ref_rows, ids).float() * weights.unsqueeze(-1)).sum(dim=1).bfloat16()
+    )
+
+    experts.to("tpu")
+    experts.process_weights_after_loading()
+    norm.to("tpu")
+    actual = experts(
+        x.to("tpu"),
+        weights.to("tpu"),
+        ids.to("tpu"),
+        expert_output_scale=norm.scale,
+        expert_output_norm_eps=norm.eps,
+    ).cpu()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2**-4)
+    assert actual[-1].count_nonzero() == 0

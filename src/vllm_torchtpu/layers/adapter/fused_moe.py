@@ -40,9 +40,7 @@ logger = init_logger(__name__)
 
 
 _kernel_instance_counter = 0
-_fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
-] = {}
+_fused_moe_kernel_cache: dict[tuple[Any, ...], Callable] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
@@ -213,6 +211,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-6,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -239,6 +238,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        expert_output_norm_eps=expert_output_norm_eps,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -265,9 +265,11 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_expert_output_scale: bool = False,
+    expert_output_norm_eps: float = 1e-6,
 ) -> Callable:
-    # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row-count filter) is a separate op.
+    # A custom op is always called with the same operands, so variants with
+    # optional ``row_info`` or ``expert_output_scale`` are cached separately.
     cache_key = (
         topk,
         activation,
@@ -277,6 +279,8 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        has_expert_output_scale,
+        expert_output_norm_eps if has_expert_output_scale else 0.0,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -288,6 +292,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            expert_output_norm_eps=expert_output_norm_eps,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -303,6 +308,8 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    has_expert_output_scale: bool = False,
+    expert_output_norm_eps: float = 1e-6,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -320,6 +327,8 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_expert_output_scale=has_expert_output_scale,
+        expert_output_norm_eps=expert_output_norm_eps,
     )
 
 
@@ -341,6 +350,8 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    expert_output_scale: torch.Tensor | None = None,
+    expert_output_norm_eps: float = 1e-6,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -359,8 +370,12 @@ def fused_moe_gmm(
     the sparse-core parity path dispatches ragged gather/gather-reduce.
 
     With ``return_rows`` the result is the unweighted expert rows
-    [num_tokens, topk, hidden].
+    [num_tokens, topk, hidden]. When ``expert_output_scale`` is supplied (with
+    ``return_rows=False``), FP32 RMSNorm + per-expert scaling runs compactly
+    over active rows before the weighted combine.
     """
+    if return_rows and expert_output_scale is not None:
+        raise ValueError("return_rows=True cannot be combined with expert_output_scale")
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
     use_ep = experts_start is not None
@@ -373,12 +388,21 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_expert_output_scale=expert_output_scale is not None,
+        expert_output_norm_eps=expert_output_norm_eps,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
         # (see the `if use_ep:` guard in fused_moe_func), but the custom op
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
+    extra_args: tuple[Any, ...]
+    if expert_output_scale is not None:
+        extra_args = (row_info, expert_output_scale)
+    elif row_info is not None:
+        extra_args = (row_info,)
+    else:
+        extra_args = ()
     return fused_moe(
         hidden_states,
         w1,
@@ -390,5 +414,5 @@ def fused_moe_gmm(
         topk_weights,
         topk_ids,
         experts_start,
-        *(() if row_info is None else (row_info,)),
+        *extra_args,
     )

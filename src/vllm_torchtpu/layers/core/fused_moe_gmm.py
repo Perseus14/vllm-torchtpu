@@ -520,6 +520,8 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    expert_output_scale: jax.Array | None = None,
+    expert_output_norm_eps: float = 1e-6,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -528,22 +530,39 @@ def moe_gmm(
     the contributions of the dropped padded routes. It keeps the single code
     path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
+    When ``expert_output_scale`` (``[local_num_experts, hidden]``) is passed,
+    per-row RMSNorm runs in FP32 directly over packed active expert rows before
+    the weighted combine.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
-        x,
-        w1,
-        w1_scale,
-        w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    if activation == "relu2_no_mul":
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        gmm1_res = jnp.square(jax.nn.relu(gmm1_res.astype(jnp.float32))).astype(x.dtype)
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
@@ -559,6 +578,41 @@ def moe_gmm(
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    if expert_output_scale is not None:
+        # Compact per-row RMSNorm over [0:valid_count]; mask before rsqrt so
+        # stale NaNs past valid_count (zero_initialize=False) never spread.
+        scale_hidden = expert_output_scale.shape[-1]
+        valid_count = group_sizes.sum(dtype=jnp.int32)
+        row_idx = jnp.arange(gmm2_res.shape[0], dtype=jnp.int32)
+        is_valid = row_idx < valid_count
+        ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        local_exp = jnp.minimum(
+            (row_idx[:, None] >= ends[None, :]).sum(axis=1),
+            expert_output_scale.shape[0] - 1,
+        )
+        rows_f32 = jnp.where(is_valid[:, None], gmm2_res[:, :scale_hidden], 0).astype(
+            jnp.float32
+        )
+        inv_rms = jax.lax.rsqrt(
+            jnp.mean(jnp.square(rows_f32), axis=-1, keepdims=True)
+            + expert_output_norm_eps
+        )
+        normed = (
+            rows_f32 * inv_rms * expert_output_scale[local_exp].astype(jnp.float32)
+        ).astype(x.dtype)
+        if scale_hidden < gmm2_res.shape[-1]:
+            gmm2_res = jnp.concatenate(
+                [
+                    normed,
+                    jnp.zeros(
+                        (gmm2_res.shape[0], gmm2_res.shape[-1] - scale_hidden),
+                        dtype=x.dtype,
+                    ),
+                ],
+                axis=-1,
+            )
+        else:
+            gmm2_res = normed
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -745,6 +799,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "expert_output_norm_eps",
     ),
 )
 def fused_moe_func(
@@ -759,6 +814,7 @@ def fused_moe_func(
     topk_ids: jax.Array,
     experts_start: jax.Array | None = None,
     row_info: jax.Array | None = None,
+    expert_output_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -768,6 +824,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    expert_output_norm_eps: float = 1e-6,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -842,6 +899,7 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and expert_output_scale is None
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -919,5 +977,7 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        expert_output_scale=expert_output_scale,
+        expert_output_norm_eps=expert_output_norm_eps,
     )
     return x[:num_tokens, :hidden_size]

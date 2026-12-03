@@ -82,7 +82,7 @@ from vllm_torchtpu.layers.core.quantization import (
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 from .config import ErgoConfig
-from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, relu2
+from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, _rms_normalize, relu2
 
 _ACTIVATION = "relu2_no_mul"
 
@@ -134,6 +134,51 @@ def reference_expert_rows(
     return rows.masked_fill(~owned[..., None], 0)
 
 
+def reference_compact_norm_moe(
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    expert_ids: torch.Tensor,
+    up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    first_expert: int,
+    expert_output_scale: torch.Tensor,
+    expert_output_norm_eps: float,
+) -> torch.Tensor:
+    """CPU compact-row equivalent of TPU ``moe_gmm`` + per-row output norm."""
+    tokens, top_k = expert_ids.shape
+    hidden_size = down_proj.shape[-1]
+    e_local = up_proj.shape[0]
+    flat_ids = (expert_ids.long() - first_expert).reshape(-1)
+    flat_w = weights.reshape(-1)
+    tok_idx = torch.arange(tokens, device=x.device).repeat_interleave(top_k)
+    owned = (flat_ids >= 0) & (flat_ids < e_local)
+    active_pos = torch.nonzero(owned, as_tuple=False).squeeze(-1)
+    if active_pos.numel() == 0:
+        return torch.zeros((tokens, hidden_size), dtype=x.dtype, device=x.device)
+    active_exp = flat_ids[active_pos]
+    order = torch.argsort(active_exp, stable=True)
+    sorted_pos = active_pos[order]
+    sorted_exp = active_exp[order]
+    sorted_tok = tok_idx[sorted_pos]
+    sorted_w = flat_w[sorted_pos]
+
+    x_packed = x[sorted_tok]
+    gmm1 = torch.bmm(x_packed[:, None, :], up_proj.index_select(0, sorted_exp)).squeeze(
+        1
+    )
+    act = relu2(gmm1.float()).to(x.dtype)
+    gmm2 = torch.bmm(act[:, None, :], down_proj.index_select(0, sorted_exp)).squeeze(1)
+    scale_hidden = expert_output_scale.shape[-1]
+    normed = (
+        _rms_normalize(gmm2[:, :scale_hidden], expert_output_norm_eps)
+        * expert_output_scale.float().index_select(0, sorted_exp)
+    ).to(x.dtype)
+    weighted = normed.float() * sorted_w.float().unsqueeze(-1)
+    accum = torch.zeros((tokens, hidden_size), dtype=torch.float32, device=x.device)
+    accum.index_add_(0, sorted_tok, weighted)
+    return accum.to(x.dtype)
+
+
 def _mxfp4_to_kernel_scale(scale_u8: torch.Tensor) -> torch.Tensor:
     """Decode E8M0 [E, out, blocks] -> FP32 [E, blocks, 1, out] for gmm_v2."""
     scale_f32 = e8m0_to_fp32_bits(scale_u8).transpose(-1, -2).contiguous()
@@ -151,6 +196,7 @@ class ErgoRoutedExperts(nn.Module):
         ep_size: int,
         ep_rank: int,
         quantization: str | None = None,
+        norm_eps: float | None = None,
     ):
         super().__init__()
         if quantization not in (None, "mxfp4"):
@@ -216,14 +262,16 @@ class ErgoRoutedExperts(nn.Module):
         )
         parity = get_moe_reference_parity(get_current_vllm_config_or_none())
         self.topk_weights_float32 = parity.topk_weights_float32
-        # Build the rows op outside torch.compile tracing.
+        # Build the MoE custom op outside torch.compile tracing.
         prebuild_fused_moe_kernel(
             topk=self.top_k,
             activation=_ACTIVATION,
             use_ep=self.use_ep,
             rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
             topk_weights_float32=self.topk_weights_float32,
-            return_rows=True,
+            return_rows=norm_eps is None,
+            has_expert_output_scale=norm_eps is not None,
+            expert_output_norm_eps=1e-6 if norm_eps is None else norm_eps,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -275,9 +323,16 @@ class ErgoRoutedExperts(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, weights: torch.Tensor, expert_ids: torch.Tensor
+        self,
+        x: torch.Tensor,
+        weights: torch.Tensor,
+        expert_ids: torch.Tensor,
+        *,
+        expert_output_scale: torch.Tensor | None = None,
+        expert_output_norm_eps: float = 1e-6,
     ) -> torch.Tensor:
-        """Unweighted ``[tokens, top_k, hidden]`` rows of this rank's experts."""
+        """Either unweighted ``[tokens, top_k, hidden]`` rows (default) or
+        compact-normalized weighted ``[tokens, hidden]`` sums."""
         if x.device.type != "tpu":
             if self.is_mxfp4:
                 up = dequantize_mxfp4_packed(
@@ -294,6 +349,17 @@ class ErgoRoutedExperts(nn.Module):
                 ).transpose(1, 2)
             else:
                 up, down = self.up_proj, self.down_proj
+            if expert_output_scale is not None:
+                return reference_compact_norm_moe(
+                    x,
+                    weights,
+                    expert_ids,
+                    up,
+                    down,
+                    self.first_expert,
+                    expert_output_scale,
+                    expert_output_norm_eps,
+                )
             return reference_expert_rows(x, expert_ids, up, down, self.first_expert)
         return fused_moe_gmm(
             x,
@@ -310,7 +376,9 @@ class ErgoRoutedExperts(nn.Module):
             activation=_ACTIVATION,
             rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
             topk_weights_float32=self.topk_weights_float32,
-            return_rows=True,
+            return_rows=expert_output_scale is None,
+            expert_output_scale=expert_output_scale,
+            expert_output_norm_eps=expert_output_norm_eps,
         )
 
 
@@ -489,9 +557,14 @@ class ErgoMoE(nn.Module):
             ep_size=tp_size * dp_size if use_ep else 1,
             ep_rank=ep_rank if use_ep else 0,
             quantization=quantization,
+            norm_eps=config.rms_norm_eps,
         )
         self.expert_output_norm = ErgoExpertOutputNorm(
-            config.num_experts, config.hidden_size, config.rms_norm_eps
+            config.num_experts,
+            config.hidden_size,
+            config.rms_norm_eps,
+            first_expert=self.experts.first_expert,
+            local_num_experts=self.experts.up_proj.shape[0],
         )
         self.shared_up_proj = ColumnParallelLinear(
             config.hidden_size,
@@ -572,10 +645,13 @@ class ErgoMoE(nn.Module):
         # gathered batch, avoiding two extra DP collectives for weights/ids.
         routed_x = self._dp_all_gather(x) if self.dp_group is not None else x
         weights, ids = self.route(routed_x)
-        rows = self.experts(routed_x, weights, ids)
-        # Each expert's output is normalized and rounded before the weighted sum.
-        routes = self.expert_output_norm(rows, ids)
-        routed = (routes.float() * weights.unsqueeze(-1)).sum(dim=1)
+        routed = self.experts(
+            routed_x,
+            weights,
+            ids,
+            expert_output_scale=self.expert_output_norm.scale,
+            expert_output_norm_eps=self.expert_output_norm.eps,
+        ).float()
         if self.dp_group is not None:
             # Return this DP engine's rows before the remaining TP reduction.
             routed = self._dp_reduce_scatter(routed)

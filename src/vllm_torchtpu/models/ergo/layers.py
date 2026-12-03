@@ -70,20 +70,60 @@ class ErgoSharedExpertNorm(nn.Module):
 class ErgoExpertOutputNorm(nn.Module):
     """RMSNorm of each routed expert's output, with one weight row per expert."""
 
-    def __init__(self, num_experts: int, hidden_size: int, eps: float):
+    def __init__(
+        self,
+        num_experts: int,
+        hidden_size: int,
+        eps: float,
+        *,
+        first_expert: int = 0,
+        local_num_experts: int | None = None,
+    ):
         super().__init__()
+        self.num_experts = num_experts
+        self.first_expert = first_expert
+        count = num_experts if local_num_experts is None else local_num_experts
         self.eps = eps
         self.scale = nn.Parameter(
-            torch.empty(num_experts, hidden_size, dtype=torch.float32),
+            torch.empty(count, hidden_size, dtype=torch.float32),
             requires_grad=False,
         )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load full ``[num_experts, hidden]`` or EP-sliced scale rows."""
+        loaded: set[str] = set()
+        for name, tensor in weights:
+            if name != "scale":
+                raise ValueError(f"Unexpected ErgoExpertOutputNorm weight {name!r}")
+            if tensor.shape[0] == self.num_experts and (
+                self.scale.shape[0] != self.num_experts or self.first_expert != 0
+            ):
+                tensor = tensor[
+                    self.first_expert : self.first_expert + self.scale.shape[0]
+                ]
+            if tensor.shape != self.scale.shape:
+                raise ValueError(
+                    f"Ergo expert_output_norm.scale has shape {tuple(tensor.shape)}; "
+                    f"expected {tuple(self.scale.shape)} for this rank's experts or "
+                    f"{(self.num_experts, self.scale.shape[1])} for all of them"
+                )
+            self.scale.data = tensor.to(
+                device=self.scale.device, dtype=self.scale.dtype
+            )
+            if self.scale.device.type == "tpu":
+                utils.synchronize_tensors([self.scale.data])
+            loaded.add(name)
+        return loaded
 
     def forward(self, rows: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         """Normalizes ``rows [tokens, top_k, hidden]`` of the global ``expert_ids``.
 
         An all-zero row (an expert another EP rank owns) stays zero.
         """
-        scale = self.scale.float()[expert_ids.long()]
+        local_ids = expert_ids.long() - self.first_expert
+        owned = (local_ids >= 0) & (local_ids < self.scale.shape[0])
+        scale = self.scale.float()[local_ids.clamp(0, self.scale.shape[0] - 1)]
+        scale = scale.masked_fill(~owned[..., None], 0.0)
         return (_rms_normalize(rows, self.eps) * scale).to(rows.dtype)
 
 
