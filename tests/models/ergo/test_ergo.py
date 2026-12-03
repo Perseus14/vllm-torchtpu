@@ -552,10 +552,12 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
                 return flat
 
             def scatter(value, dim, dp_rank=dp_rank, calls=calls):
-                assert value.dtype == torch.float32 and dim == 0
-                routed_partials.add_(value)
+                assert value.dtype == torch.bfloat16 and dim == 0
+                routed_partials.add_(value.float())
                 calls.append("scatter")
-                return expected_routed.reshape(dp, tokens, hidden)[dp_rank]
+                return expected_routed.reshape(dp, tokens, hidden)[dp_rank].to(
+                    value.dtype
+                )
 
             def reduce(value, dp_rank=dp_rank, calls=calls):
                 assert value.dtype == torch.float32
@@ -878,8 +880,8 @@ def test_dp_ring_moe_invariance_under_permuted_ring(dist_ctx, monkeypatch):
                 out.copy_(permuted_inputs)
 
             def fake_rs(out, inp, group=None, ring_pos=ring_pos):
-                assert group == ring_pg and inp.dtype == torch.float32
-                out.copy_(routed_ring_chunks[ring_pos])
+                assert group == ring_pg and inp.dtype == torch.bfloat16
+                out.copy_(routed_ring_chunks[ring_pos].to(inp.dtype))
 
             def fake_ar(val, dp_rank=dp_rank, ring_pos=ring_pos):
                 assert val.dtype == torch.float32

@@ -651,9 +651,10 @@ class ErgoMoE(nn.Module):
             ids,
             expert_output_scale=self.expert_output_norm.scale,
             expert_output_norm_eps=self.expert_output_norm.eps,
-        ).float()
+        )
         if self.dp_group is not None:
-            # Return this DP engine's rows before the remaining TP reduction.
+            # Scatter in activation dtype (BF16) to halve DP ICI bytes, then
+            # upcast to FP32 for the packed TP all-reduce with shared_partial.
             routed = self._dp_reduce_scatter(routed)
         # Pack FP32 routed and shared TP partials into one all-reduce before
         # rounding shared_sum to x.dtype for the nonlinear shared_expert_output_norm.
@@ -663,7 +664,7 @@ class ErgoMoE(nn.Module):
                 tokens = x.shape[0]
                 combined = tensor_model_parallel_all_reduce(
                     torch.cat(
-                        [routed, shared_partial.to(routed.dtype)], dim=0
+                        [routed.float(), shared_partial.float()], dim=0
                     ).contiguous()
                 )
                 routed, shared_sum = combined.split(tokens, dim=0)
