@@ -486,18 +486,20 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
                 return expected_routed.reshape(dp, tokens, hidden)[dp_rank]
 
             def reduce(value, dp_rank=dp_rank, calls=calls):
-                # The routed experts' FP32 TP reduction, then shared_expert's BF16 one.
-                if value.dtype == torch.bfloat16:
-                    shared_partials[dp_rank] += value.float()
-                    calls.append("reduce_shared")
-                    return expected_shared_sum.reshape(dp, tokens, hidden)[
-                        dp_rank
-                    ].bfloat16()
                 assert value.dtype == torch.float32
+                assert value.shape == (2 * tokens, hidden)
+                routed_part, shared_part = value.split(tokens, dim=0)
                 if dp == 1:
-                    routed_partials.add_(value)
-                calls.append("reduce_routed")
-                return expected_routed.reshape(dp, tokens, hidden)[dp_rank]
+                    routed_partials.add_(routed_part)
+                shared_partials[dp_rank] += shared_part
+                calls.append("reduce_packed")
+                return torch.cat(
+                    [
+                        expected_routed.reshape(dp, tokens, hidden)[dp_rank],
+                        expected_shared_sum.reshape(dp, tokens, hidden)[dp_rank],
+                    ],
+                    dim=0,
+                )
 
             dp_group.all_gather, dp_group.reduce_scatter = gather, scatter
             tp_group.all_reduce = reduce
@@ -508,8 +510,7 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
             assert calls == (
                 ["gather"] * (dp > 1)
                 + ["scatter"] * (dp > 1)
-                + ["reduce_routed"] * (tp > 1)
-                + ["reduce_shared"] * (tp > 1)
+                + ["reduce_packed"] * (tp > 1)
             )
     # FP32 partial sums in another order than the single rank's.
     torch.testing.assert_close(routed_partials, expected_routed, rtol=1e-5, atol=1e-5)
@@ -521,6 +522,88 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
     for (dp_rank, _), output in outputs.items():
         torch.testing.assert_close(output, expected[dp_rank], rtol=0, atol=0)
     assert outputs[dp - 1, 0].count_nonzero() == 0 or dp == 1
+
+
+@pytest.mark.parametrize(
+    ("dtype", "atol"),
+    [(torch.float32, 1e-5), (torch.bfloat16, 0.05)],
+    ids=["fp32", "bf16"],
+)
+def test_packed_tp_all_reduce_preserves_shared_norm(dist_ctx, monkeypatch, dtype, atol):
+    """Packed FP32 [routed, shared] TP all-reduce keeps shared RMSNorm exact."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    tp = 4
+    config = _tiny_config(shared_intermediate_size=24, num_experts=8)
+    tensors = _moe_checkpoint(config, dtype, seed=57)
+    rng = torch.Generator().manual_seed(58)
+    x = torch.randn(5, config.hidden_size, generator=rng).to(dtype)
+
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    monkeypatch.setattr(moe_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(moe_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(moe_module, "get_dp_group", lambda: None)
+    single = _build(
+        moe_module.ErgoMoE, dtype, config, dtype, "layers.1.feed_forward", use_ep=False
+    )
+    holder = nn.Module()
+    holder.layer = nn.Module()
+    holder.layer.feed_forward = single
+    _load_moe(holder, tensors)
+    expected = single(x)
+
+    rank_modules = []
+    for tp_rank in range(tp):
+        monkeypatch.setattr(
+            parallel_state, "_TP", SimpleNamespace(world_size=tp, rank_in_group=tp_rank)
+        )
+        monkeypatch.setattr(
+            moe_module, "get_tensor_model_parallel_world_size", lambda tp=tp: tp
+        )
+        monkeypatch.setattr(
+            moe_module, "get_tensor_model_parallel_rank", lambda r=tp_rank: r
+        )
+        monkeypatch.setattr(moe_module, "get_dp_group", lambda: None)
+        m = _build(
+            moe_module.ErgoMoE,
+            dtype,
+            config,
+            dtype,
+            "layers.1.feed_forward",
+            use_ep=True,
+        )
+        h = nn.Module()
+        h.layer = nn.Module()
+        h.layer.feed_forward = m
+        _load_moe(h, tensors)
+        rank_modules.append(m)
+
+    weights, ids = rank_modules[0].route(x)
+    routed_sum = torch.zeros((x.shape[0], config.hidden_size), dtype=torch.float32)
+    shared_sum = torch.zeros((x.shape[0], config.hidden_size), dtype=torch.float32)
+    for m in rank_modules:
+        routes = m.expert_output_norm(m.experts(x, weights, ids), ids)
+        routed_sum = routed_sum + (routes.float() * weights.unsqueeze(-1)).sum(dim=1)
+        shared_sum = shared_sum + m._shared_expert_partial(x).float()
+    reduced = torch.cat([routed_sum, shared_sum], dim=0)
+    ar_calls = 0
+
+    def fake_ar(value):
+        nonlocal ar_calls
+        assert value.dtype == torch.float32
+        assert value.shape == (2 * x.shape[0], config.hidden_size)
+        ar_calls += 1
+        return reduced
+
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", fake_ar)
+    actual = rank_modules[0](x)
+    assert ar_calls == 1
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
 
 
 def test_replicated_dp_routing_matches_per_rank_routing(dist_ctx, monkeypatch):

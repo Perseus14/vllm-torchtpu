@@ -301,6 +301,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             config.hidden_size,
             bias=False,
+            reduce_results=False,
             quant_config=dense,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -326,9 +327,15 @@ class ErgoMoE(nn.Module):
         # The reference rounds the weights to the branch dtype.
         return weights.to(x.dtype).float(), ids
 
-    def shared_expert(self, x: torch.Tensor) -> torch.Tensor:
+    def _shared_expert_partial(self, x: torch.Tensor) -> torch.Tensor:
         hidden = relu2(self.shared_up_proj(x)[0])
-        return self.shared_expert_output_norm(self.shared_down_proj(hidden)[0])
+        return self.shared_down_proj(hidden)[0]
+
+    def shared_expert(self, x: torch.Tensor) -> torch.Tensor:
+        shared_sum = self._shared_expert_partial(x)
+        if self.tp_size > 1:
+            shared_sum = tensor_model_parallel_all_reduce(shared_sum.contiguous())
+        return self.shared_expert_output_norm(shared_sum)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.dp_group is not None:
@@ -345,10 +352,24 @@ class ErgoMoE(nn.Module):
         if self.dp_group is not None:
             # Return this DP engine's rows before the remaining TP reduction.
             routed = self.dp_group.reduce_scatter(routed.contiguous(), dim=0)
-        if self.use_ep and self.tp_size > 1:
-            # Each TP rank holds different experts; add their sums.
-            routed = tensor_model_parallel_all_reduce(routed.contiguous())
-        # Compute shared_expert after routed collectives while keeping routed
-        # in FP32 so XLA can overlap its projections/TP all-reduce losslessly.
-        shared = self.shared_expert(x)
-        return routed.to(x.dtype) + shared
+        # Pack FP32 routed and shared TP partials into one all-reduce before
+        # rounding shared_sum to x.dtype for the nonlinear shared_expert_output_norm.
+        shared_partial = self._shared_expert_partial(x)
+        if self.tp_size > 1:
+            if self.use_ep:
+                tokens = x.shape[0]
+                combined = tensor_model_parallel_all_reduce(
+                    torch.cat(
+                        [routed, shared_partial.to(routed.dtype)], dim=0
+                    ).contiguous()
+                )
+                routed, shared_sum = combined.split(tokens, dim=0)
+            else:
+                shared_sum = tensor_model_parallel_all_reduce(
+                    shared_partial.contiguous()
+                )
+        else:
+            shared_sum = shared_partial
+        return routed.to(x.dtype) + self.shared_expert_output_norm(
+            shared_sum.to(x.dtype)
+        )
