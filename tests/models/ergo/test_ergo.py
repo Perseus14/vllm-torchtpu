@@ -626,6 +626,25 @@ def test_replicated_dp_routing_matches_per_rank_routing(dist_ctx, monkeypatch):
         assert torch.equal(id_all, torch.cat([id0, id1], dim=0))
 
 
+def test_residual_gate_precomputed_coeffs_match_formula():
+    """Precomputed branch/residual buffers match the exact FP32 gate formula."""
+    from vllm_torchtpu.models.ergo.layers import ErgoResidualGate
+
+    gate = ErgoResidualGate(6)
+    scale = torch.tensor([-30.0, -2.5, 0.0, 1.5, 12.0, 30.0], dtype=torch.float32)
+    assert gate.load_weights([("scale", scale)]) == {"scale"}
+    assert dict(gate.named_parameters()).keys() == {"scale"}
+
+    rng = torch.Generator().manual_seed(71)
+    branch = torch.randn(4, 6, generator=rng, dtype=torch.float32)
+    residual = torch.randn(4, 6, generator=rng, dtype=torch.float32)
+
+    branch_gate = scale.sigmoid()
+    residual_gate = torch.sqrt((1.0 + branch_gate) * torch.sigmoid(-scale))
+    expected = branch_gate * branch + residual_gate * residual
+    torch.testing.assert_close(gate(branch, residual), expected, rtol=0, atol=0)
+
+
 def test_router_bias_selects_but_does_not_weigh():
     from vllm_torchtpu.models.ergo.moe import ErgoMoE
 
