@@ -332,13 +332,13 @@ class ErgoMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shared = self.shared_expert(x)
-        weights, ids = self.route(x)
-        routed_x = x
         if self.dp_group is not None:
-            # Gather once per TP lane so replicated tokens are counted only once.
+            # Gather hidden states once across DP and run replicated routing on
+            # the gathered batch, avoiding two extra DP collectives for weights/ids.
             routed_x = self.dp_group.all_gather(x, dim=0)
-            weights = self.dp_group.all_gather(weights, dim=0)
-            ids = self.dp_group.all_gather(ids, dim=0)
+        else:
+            routed_x = x
+        weights, ids = self.route(routed_x)
         rows = self.experts(routed_x, weights, ids)
         # Each expert's output is normalized and rounded before the weighted sum.
         routes = self.expert_output_norm(rows, ids)

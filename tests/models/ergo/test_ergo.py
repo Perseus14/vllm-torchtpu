@@ -471,15 +471,13 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
             )
             assert (moe.dp_group is not None) == (dp > 1)
             assert moe.shared_up_proj.weight.shape == (hidden, 24 // tp)
-            gathered = iter((flat, weights, ids))
             calls = []
 
-            def gather(value, dim, gathered=gathered, dp_rank=dp_rank, calls=calls):
-                full = next(gathered)
-                local = full.reshape(dp, tokens, -1)[dp_rank]
+            def gather(value, dim, flat=flat, dp_rank=dp_rank, calls=calls):
+                local = flat.reshape(dp, tokens, -1)[dp_rank]
                 torch.testing.assert_close(value, local, rtol=0, atol=0)
                 calls.append("gather")
-                return full
+                return flat
 
             def scatter(value, dim, dp_rank=dp_rank, calls=calls):
                 assert value.dtype == torch.float32 and dim == 0
@@ -508,7 +506,7 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
 
             assert calls == (
                 ["reduce_shared"] * (tp > 1)
-                + ["gather"] * 3 * (dp > 1)
+                + ["gather"] * (dp > 1)
                 + ["scatter"] * (dp > 1)
                 + ["reduce_routed"] * (tp > 1)
             )
@@ -522,6 +520,26 @@ def test_tp_dp_ep_ranks_sum_to_the_single_rank_moe(dist_ctx, monkeypatch, tp, dp
     for (dp_rank, _), output in outputs.items():
         torch.testing.assert_close(output, expected[dp_rank], rtol=0, atol=0)
     assert outputs[dp - 1, 0].count_nonzero() == 0 or dp == 1
+
+
+def test_replicated_dp_routing_matches_per_rank_routing(dist_ctx, monkeypatch):
+    """Replicated routing on DP-gathered tokens matches per-rank routing."""
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    config = _tiny_config(shared_intermediate_size=24, num_experts=8)
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=55)
+    moe, _, _ = _rank_moe(
+        moe_module, monkeypatch, config, tensors, tp=1, dp=1, tp_rank=0, dp_rank=0
+    )
+    rng = torch.Generator().manual_seed(56)
+    for dtype in (torch.float32, torch.bfloat16):
+        x0 = torch.randn(5, config.hidden_size, generator=rng).to(dtype)
+        x1 = torch.randn(5, config.hidden_size, generator=rng).to(dtype)
+        w0, id0 = moe.route(x0)
+        w1, id1 = moe.route(x1)
+        w_all, id_all = moe.route(torch.cat([x0, x1], dim=0))
+        torch.testing.assert_close(w_all, torch.cat([w0, w1], dim=0), rtol=0, atol=0)
+        assert torch.equal(id_all, torch.cat([id0, id1], dim=0))
 
 
 def test_router_bias_selects_but_does_not_weigh():
