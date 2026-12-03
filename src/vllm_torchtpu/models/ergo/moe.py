@@ -35,10 +35,12 @@ TPU layout:
   scoped ``Precision.HIGHEST`` matmul (``fp32_matmul``).
 """
 
-from collections.abc import Iterable
-from typing import cast
+import inspect
+from collections.abc import Iterable, Sequence
+from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -230,6 +232,120 @@ class ErgoRoutedExperts(nn.Module):
         )
 
 
+_DP_RING_GROUP_CACHE: dict[
+    tuple[tuple[tuple[int, ...], ...], str, tuple[tuple[int, ...], ...]], Any
+] = {}
+
+
+def _tpu_device_coords() -> list[tuple[int, int, int, int, int, int]] | None:
+    """Per-world-rank ``(slice, x, y, z, core, id)`` coordinates, or None."""
+    try:
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        attrs = tpu_distributed.global_device_attributes()
+    except Exception:
+        return None
+    if not attrs:
+        return None
+    coords_list: list[tuple[int, int, int, int, int, int]] = []
+    for dev in attrs:
+        coords = getattr(dev, "coords", None) or ()
+        x = int(coords[0]) if len(coords) > 0 else 0
+        y = int(coords[1]) if len(coords) > 1 else 0
+        z = int(coords[2]) if len(coords) > 2 else 0
+        core = int(dev.core_on_chip) if dev.core_on_chip is not None else 0
+        slice_idx = int(dev.slice_index) if dev.slice_index is not None else 0
+        coords_list.append((slice_idx, x, y, z, core, int(dev.id)))
+    return coords_list
+
+
+def _serpentine_order(items: list[tuple[tuple[int, ...], int]]) -> list[int]:
+    """Order ranks along a recursive serpentine path over torus coordinates."""
+    if len(items) <= 1 or not items[0][0]:
+        return [rank for _, rank in sorted(items, key=lambda item: item[1])]
+    buckets: dict[int, list[tuple[tuple[int, ...], int]]] = {}
+    for key, rank in items:
+        buckets.setdefault(key[0], []).append((key[1:], rank))
+    ordered: list[int] = []
+    for idx, coord in enumerate(sorted(buckets)):
+        sub = _serpentine_order(buckets[coord])
+        if idx % 2 == 1:
+            sub.reverse()
+        ordered.extend(sub)
+    return ordered
+
+
+def serpentine_dp_ring_order(
+    ranks: Sequence[int],
+    device_coords: Sequence[tuple[int, int, int, int, int, int]],
+) -> list[int]:
+    """Reorder a DP subgroup's ``ranks`` into a 1-hop torus ring.
+
+    ``device_coords[rank]`` stores ``(slice_index, x, y, z, core_on_chip, id)``.
+    Recursive serpentine traversal gives 1-hop Z order on ``2x2x4`` and a closed
+    1-hop Hamiltonian cycle on multi-dimensional ``4x4x8`` DP subgrids.
+    """
+    return _serpentine_order([(device_coords[int(r)][:5], int(r)) for r in ranks])
+
+
+def _dp_ring_process_group(
+    dp_group: Any | None,
+    device_coords: Sequence[tuple[int, int, int, int, int, int]] | None = None,
+) -> Any | None:
+    """Return a cached ``sort_ranks=False`` DP ring ProcessGroup, or None.
+
+    Leaves ``dp_group.ranks``, ``dp_group.rank_in_group``, and ``dp_group.cpu_group``
+    untouched while ensuring ``all_gather``/``reduce_scatter`` follow physical
+    1-hop torus neighbors across all ranks in deterministic subgroup order.
+    """
+    if dp_group is None or int(dp_group.world_size) <= 2:
+        return None
+    device_group = getattr(dp_group, "device_group", None)
+    group_ranks = getattr(dp_group, "group_ranks", None)
+    if (
+        device_group is None
+        or not group_ranks
+        or not dist.is_available()
+        or not dist.is_initialized()
+    ):
+        return None
+    if "sort_ranks" not in inspect.signature(dist.new_group).parameters:
+        return None
+    if device_coords is None:
+        device_coords = _tpu_device_coords()
+    world_size = int(dist.get_world_size())
+    if device_coords is None or len(device_coords) < world_size:
+        return None
+
+    canonical_groups = tuple(tuple(int(r) for r in group) for group in group_ranks)
+    backend = str(dist.get_backend(device_group))
+    coords_key = tuple(
+        tuple(int(c) for c in c_row) for c_row in device_coords[:world_size]
+    )
+    cache_key = (canonical_groups, backend, coords_key)
+    if cache_key in _DP_RING_GROUP_CACHE:
+        return _DP_RING_GROUP_CACHE[cache_key]
+
+    ordered_groups = [
+        serpentine_dp_ring_order(ranks, device_coords) for ranks in canonical_groups
+    ]
+    if all(
+        ordered == list(orig) for orig, ordered in zip(canonical_groups, ordered_groups)
+    ):
+        _DP_RING_GROUP_CACHE[cache_key] = None
+        return None
+
+    my_rank = int(dist.get_rank())
+    local_pg: Any | None = None
+    # Every rank in the world creates subgroups in the exact same order.
+    for ring_ranks in ordered_groups:
+        pg = dist.new_group(ring_ranks, backend=backend, sort_ranks=False)
+        if my_rank in ring_ranks:
+            local_pg = pg
+    _DP_RING_GROUP_CACHE[cache_key] = local_pg
+    return local_pg
+
+
 class ErgoMoE(nn.Module):
     """Routed experts plus the shared expert every token goes through."""
 
@@ -247,6 +363,9 @@ class ErgoMoE(nn.Module):
         dp_group = get_dp_group() if use_ep else None
         dp_size = dp_group.world_size if dp_group is not None else 1
         self.dp_group = dp_group if dp_size > 1 else None
+        self.dp_ring_pg = (
+            _dp_ring_process_group(self.dp_group) if self.dp_group is not None else None
+        )
         self.top_k = config.num_experts_per_tok
         dense = VllmUnquantizedConfig()
         self.gate = ReplicatedLinear(
@@ -337,13 +456,37 @@ class ErgoMoE(nn.Module):
             shared_sum = tensor_model_parallel_all_reduce(shared_sum.contiguous())
         return self.shared_expert_output_norm(shared_sum)
 
+    def _dp_all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.dp_group is not None
+        if self.dp_ring_pg is not None:
+            dp_size = int(self.dp_group.world_size)
+            gathered = torch.empty(
+                (x.shape[0] * dp_size, *x.shape[1:]),
+                dtype=x.dtype,
+                device=x.device,
+            )
+            dist.all_gather_into_tensor(gathered, x.contiguous(), group=self.dp_ring_pg)
+            return gathered
+        return self.dp_group.all_gather(x, dim=0)
+
+    def _dp_reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.dp_group is not None
+        x_contig = x.contiguous()
+        if self.dp_ring_pg is not None:
+            dp_size = int(self.dp_group.world_size)
+            scattered = torch.empty(
+                (x_contig.shape[0] // dp_size, *x_contig.shape[1:]),
+                dtype=x_contig.dtype,
+                device=x_contig.device,
+            )
+            dist.reduce_scatter_tensor(scattered, x_contig, group=self.dp_ring_pg)
+            return scattered
+        return self.dp_group.reduce_scatter(x_contig, dim=0)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.dp_group is not None:
-            # Gather hidden states once across DP and run replicated routing on
-            # the gathered batch, avoiding two extra DP collectives for weights/ids.
-            routed_x = self.dp_group.all_gather(x, dim=0)
-        else:
-            routed_x = x
+        # Gather hidden states once across DP and run replicated routing on the
+        # gathered batch, avoiding two extra DP collectives for weights/ids.
+        routed_x = self._dp_all_gather(x) if self.dp_group is not None else x
         weights, ids = self.route(routed_x)
         rows = self.experts(routed_x, weights, ids)
         # Each expert's output is normalized and rounded before the weighted sum.
@@ -351,7 +494,7 @@ class ErgoMoE(nn.Module):
         routed = (routes.float() * weights.unsqueeze(-1)).sum(dim=1)
         if self.dp_group is not None:
             # Return this DP engine's rows before the remaining TP reduction.
-            routed = self.dp_group.reduce_scatter(routed.contiguous(), dim=0)
+            routed = self._dp_reduce_scatter(routed)
         # Pack FP32 routed and shared TP partials into one all-reduce before
         # rounding shared_sum to x.dtype for the nonlinear shared_expert_output_norm.
         shared_partial = self._shared_expert_partial(x)

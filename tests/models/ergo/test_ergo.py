@@ -626,6 +626,203 @@ def test_replicated_dp_routing_matches_per_rank_routing(dist_ctx, monkeypatch):
         assert torch.equal(id_all, torch.cat([id0, id1], dim=0))
 
 
+def test_serpentine_dp_ring_order_one_hop_2x2x4_and_4x4x8():
+    """Serpentine DP ordering forms 1-hop torus rings on 2x2x4 and 4x4x8."""
+    from vllm_torchtpu.models.ergo.moe import serpentine_dp_ring_order
+
+    def chip_dist(a, b, shape):
+        return sum(
+            min(abs(ca - cb), dim - abs(ca - cb))
+            for ca, cb, dim in zip(a[1:4], b[1:4], shape)
+        )
+
+    # 2x2x4 TP8xDP4: world_ranks 0,8,16,24 landed on z = 0, 3, 1, 2 -> [0, 24, 8, 16].
+    coords_16 = [(0, 0, 0, 0, 0, 0)] * 32
+    for rank, z in ((0, 0), (8, 3), (16, 1), (24, 2)):
+        coords_16[rank] = (0, 0, 0, z, 0, z * 8)
+    ring_16 = serpentine_dp_ring_order([0, 8, 16, 24], coords_16)
+    assert ring_16 == [0, 16, 24, 8]
+    assert [coords_16[r][3] for r in ring_16] == [0, 1, 2, 3]
+    assert all(
+        chip_dist(coords_16[ring_16[i]], coords_16[ring_16[(i + 1) % 4]], (2, 2, 4))
+        == 1
+        for i in range(4)
+    )
+
+    # 2x2x4 TP4xDP8: spans z=0..3 and core=0..1 on the same chip.
+    coords_8 = [(0, 0, 0, 0, 0, 0)] * 32
+    dp_ranks_8 = [r * 4 for r in range(8)]
+    for idx, r in enumerate(dp_ranks_8):
+        z, core = divmod(idx ^ 2, 2)
+        coords_8[r] = (0, 0, 0, z, core, idx)
+    ring_8 = serpentine_dp_ring_order(dp_ranks_8, coords_8)
+    assert set(ring_8) == set(dp_ranks_8)
+    assert all(
+        chip_dist(coords_8[ring_8[i]], coords_8[ring_8[(i + 1) % 8]], (2, 2, 4)) <= 1
+        for i in range(8)
+    )
+
+    # 4x4x8 TP8xDP32 (128 chips / 256 TCs): 2x2x8 DP subgrid, scrambled hosts.
+    coords_128 = [(0, 0, 0, 0, 0, 0)] * 256
+    subgrid = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in range(8)]
+    dp_ranks_32 = [d * 8 for d in range(32)]
+    perm = [(d * 11 + 3) % 32 for d in range(32)]
+    for d, p in zip(dp_ranks_32, perm):
+        x, y, z = subgrid[p]
+        coords_128[d] = (0, x, y, z, 0, p * 8)
+    ring_32 = serpentine_dp_ring_order(dp_ranks_32, coords_128)
+    assert len(ring_32) == 32 and set(ring_32) == set(dp_ranks_32)
+    assert all(
+        chip_dist(coords_128[ring_32[i]], coords_128[ring_32[(i + 1) % 32]], (4, 4, 8))
+        == 1
+        for i in range(32)
+    )
+
+
+def test_dp_ring_process_group_collective_order_and_cache(dist_ctx, monkeypatch):
+    """new_group(sort_ranks=False) runs deterministically and leaves dp_group intact."""
+    import torch.distributed as dist
+
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    monkeypatch.setattr(moe_module, "_DP_RING_GROUP_CACHE", {})
+    # 8 ranks = TP2 x DP4; ranks [0,2,4,6] on z=[0,3,1,2], [1,3,5,7] same.
+    coords = []
+    for dp_idx, z in enumerate((0, 3, 1, 2)):
+        for tp_idx in range(2):
+            coords.append((0, 0, tp_idx, z, 0, z * 2 + tp_idx))
+    dp_group = SimpleNamespace(
+        world_size=4,
+        ranks=[0, 2, 4, 6],
+        rank_in_group=0,
+        group_ranks=[[0, 2, 4, 6], [1, 3, 5, 7]],
+        device_group="fake_tpu_pg",
+        cpu_group="fake_cpu_pg",
+    )
+    created: list[tuple[list[int], str | None, bool]] = []
+
+    def fake_new_group(ranks, backend=None, sort_ranks=True, **_kwargs):
+        created.append((list(ranks), backend, sort_ranks))
+        return ("ring_pg", tuple(ranks))
+
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_backend", lambda _pg: "tpu_dist")
+    monkeypatch.setattr(dist, "new_group", fake_new_group)
+
+    pg1 = moe_module._dp_ring_process_group(dp_group, device_coords=coords)
+    pg2 = moe_module._dp_ring_process_group(dp_group, device_coords=coords)
+    assert pg1 == ("ring_pg", (0, 4, 6, 2))
+    assert pg2 is pg1
+    # Created once for all subgroups in deterministic order; cached on 2nd call.
+    assert created == [
+        ([0, 4, 6, 2], "tpu_dist", False),
+        ([1, 5, 7, 3], "tpu_dist", False),
+    ]
+    assert dp_group.ranks == [0, 2, 4, 6]
+    assert dp_group.rank_in_group == 0
+
+    # No-op when dp_size <= 2 or already in 1-hop order.
+    small_dp = SimpleNamespace(
+        world_size=2,
+        group_ranks=[[0, 1]],
+        device_group="fake_tpu_pg",
+    )
+    assert moe_module._dp_ring_process_group(small_dp, device_coords=coords) is None
+    ordered_coords = [
+        (0, 0, tp_idx, z, 0, z * 2 + tp_idx) for z in range(4) for tp_idx in range(2)
+    ]
+    assert (
+        moe_module._dp_ring_process_group(dp_group, device_coords=ordered_coords)
+        is None
+    )
+
+
+@torch.inference_mode()
+def test_dp_ring_moe_invariance_under_permuted_ring(dist_ctx, monkeypatch):
+    """MoE AG -> route -> experts -> RS is exact over a permuted DP ring."""
+    import torch.distributed as dist
+
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    dp, tp = 4, 2
+    config = _tiny_config(shared_intermediate_size=24, num_experts=8)
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=73)
+    rng = torch.Generator().manual_seed(74)
+    tokens, hidden = 5, config.hidden_size
+    inputs = torch.randn(dp, tokens, hidden, generator=rng).bfloat16()
+    inputs[-1] = 0
+
+    single, _, _ = _rank_moe(
+        moe_module, monkeypatch, config, tensors, tp=1, dp=1, tp_rank=0, dp_rank=0
+    )
+    expected = single(inputs.flatten(0, 1)).reshape(dp, tokens, hidden)
+
+    ring_perm = [0, 2, 3, 1]  # Simulates z=[0, 3, 1, 2] -> [0, 16, 24, 8]
+    permuted_inputs = inputs[ring_perm].reshape(dp * tokens, hidden)
+    ring_pg = "dp_ring_pg"
+
+    # Collect per-rank routed & shared partials in the permuted ring order.
+    modules = {}
+    for dp_rank in range(dp):
+        for tp_rank in range(tp):
+            moe, _, _ = _rank_moe(
+                moe_module,
+                monkeypatch,
+                config,
+                tensors,
+                tp=tp,
+                dp=dp,
+                tp_rank=tp_rank,
+                dp_rank=dp_rank,
+            )
+            moe.dp_ring_pg = ring_pg
+            modules[dp_rank, tp_rank] = moe
+
+    routed_ring_sum = torch.zeros(dp * tokens, hidden, dtype=torch.float32)
+    shared_sum = torch.zeros(dp, tokens, hidden, dtype=torch.float32)
+    for dp_rank in range(dp):
+        for tp_rank in range(tp):
+            m = modules[dp_rank, tp_rank]
+            w, ids = m.route(permuted_inputs)
+            rows = m.experts(permuted_inputs, w, ids)
+            routes = m.expert_output_norm(rows, ids)
+            routed_ring_sum += (routes.float() * w.unsqueeze(-1)).sum(dim=1)
+            shared_sum[dp_rank] += m._shared_expert_partial(inputs[dp_rank]).float()
+    routed_ring_chunks = routed_ring_sum.reshape(dp, tokens, hidden)
+
+    for dp_rank in range(dp):
+        ring_pos = ring_perm.index(dp_rank)
+        for tp_rank in range(tp):
+            moe = modules[dp_rank, tp_rank]
+            moe.dp_group.all_gather = lambda *a, **k: pytest.fail("must use dp_ring_pg")
+            moe.dp_group.reduce_scatter = lambda *a, **k: pytest.fail(
+                "must use dp_ring_pg"
+            )
+
+            def fake_ag(out, inp, group=None, dp_rank=dp_rank):
+                assert group == ring_pg
+                torch.testing.assert_close(inp, inputs[dp_rank], rtol=0, atol=0)
+                out.copy_(permuted_inputs)
+
+            def fake_rs(out, inp, group=None, ring_pos=ring_pos):
+                assert group == ring_pg and inp.dtype == torch.float32
+                out.copy_(routed_ring_chunks[ring_pos])
+
+            def fake_ar(val, dp_rank=dp_rank, ring_pos=ring_pos):
+                assert val.dtype == torch.float32
+                return torch.cat(
+                    [routed_ring_chunks[ring_pos], shared_sum[dp_rank]], dim=0
+                )
+
+            monkeypatch.setattr(dist, "all_gather_into_tensor", fake_ag)
+            monkeypatch.setattr(dist, "reduce_scatter_tensor", fake_rs)
+            monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", fake_ar)
+
+            actual = moe(inputs[dp_rank])
+            torch.testing.assert_close(actual, expected[dp_rank], rtol=0, atol=0.05)
+
+
 def test_residual_gate_precomputed_coeffs_match_formula():
     """Precomputed branch/residual buffers match the exact FP32 gate formula."""
     from vllm_torchtpu.models.ergo.layers import ErgoResidualGate
