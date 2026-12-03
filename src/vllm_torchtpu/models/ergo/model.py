@@ -212,6 +212,7 @@ class ErgoModel(nn.Module):
             ]
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -222,16 +223,24 @@ class ErgoModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
             x = self.embed_input_ids(input_ids)
         else:
             x = inputs_embeds
         x = x.to(self.residual_dtype)
-        for layer in self.layers:
+        aux_hidden_states: list[torch.Tensor] = []
+        if 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(x)
+        for layer_idx, layer in enumerate(self.layers):
             x = layer(positions, x)
-        return self.norm(x, out_dtype=self.dtype)
+            if layer_idx + 1 in self.aux_hidden_state_layers:
+                aux_hidden_states.append(x)
+        out = self.norm(x, out_dtype=self.dtype)
+        if self.aux_hidden_state_layers:
+            return out, aux_hidden_states
+        return out
 
 
 class ErgoForCausalLM(nn.Module):
@@ -306,13 +315,20 @@ class ErgoForCausalLM(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Tag layers whose post-layer state feeds an eagle/DSpark draft."""
+        invalid = [i for i in layers if i < 0 or i > len(self.model.layers)]
+        if invalid:
+            raise ValueError(f"Invalid Ergo aux hidden-state layers: {invalid}")
+        self.model.aux_hidden_state_layers = tuple(layers)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
