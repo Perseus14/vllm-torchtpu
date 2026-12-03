@@ -1448,3 +1448,216 @@ def test_tpu_compact_norm_moe_matches_rows_norm_sum(quantization, use_ep):
     ).cpu()
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2**-4)
     assert actual[-1].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("quantization", [None, "mxfp4"], ids=["bf16", "mxfp4"])
+def test_ep256_one_local_expert_per_rank_loading_and_parity(quantization):
+    """EP=256 (1 local expert/rank) loads [1, ...] slices and matches ep=1."""
+    from vllm_torchtpu.models.ergo.layers import ErgoExpertOutputNorm
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts
+
+    config = _tiny_config(
+        hidden_size=32,
+        moe_intermediate_size=32,
+        num_experts=256,
+        num_experts_per_tok=8,
+    )
+    ep = 256
+    if quantization == "mxfp4":
+        ckpt, _ = _mxfp4_checkpoint(config, torch.bfloat16, seed=101)
+        weight_names = ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale")
+    else:
+        ckpt = _checkpoint(config, torch.bfloat16, seed=101)
+        weight_names = ("up_proj", "down_proj")
+    prefix = "layers.1.feed_forward."
+    tensors = {
+        k.removeprefix(prefix): v for k, v in ckpt.items() if k.startswith(prefix)
+    }
+
+    x = torch.randn(3, 32, generator=torch.Generator().manual_seed(102)).bfloat16()
+    ids = torch.tensor(
+        [
+            [0, 1, 7, 31, 64, 127, 200, 255],
+            [2, 5, 19, 42, 88, 133, 211, 254],
+            [0, 3, 19, 64, 100, 150, 222, 255],
+        ]
+    )
+    weights = (
+        torch.softmax(
+            torch.randn(3, 8, generator=torch.Generator().manual_seed(103)), dim=-1
+        )
+        .bfloat16()
+        .float()
+    )
+
+    full_experts = ErgoRoutedExperts(
+        config, torch.bfloat16, ep_size=1, ep_rank=0, quantization=quantization
+    )
+    full_experts.load_weights({k: tensors[k] for k in weight_names}.items())
+    full_norm = ErgoExpertOutputNorm(
+        config.num_experts, config.hidden_size, config.rms_norm_eps
+    )
+    full_norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+    expected = full_experts(
+        x,
+        weights,
+        ids,
+        expert_output_scale=full_norm.scale,
+        expert_output_norm_eps=full_norm.eps,
+    )
+
+    active_ids = set(ids.flatten().tolist())
+    rank_sum = torch.zeros_like(expected, dtype=torch.float32)
+    for rank in range(ep):
+        experts = ErgoRoutedExperts(
+            config,
+            torch.bfloat16,
+            ep_size=ep,
+            ep_rank=rank,
+            quantization=quantization,
+            norm_eps=config.rms_norm_eps,
+        )
+        assert experts.first_expert == rank
+        assert experts.experts_start.item() == rank
+        assert experts.up_proj.shape[0] == 1
+        assert experts.down_proj.shape[0] == 1
+        experts.load_weights(
+            {k: tensors[k][rank : rank + 1] for k in weight_names}.items()
+        )
+        if rank in (0, 255):
+            # Also verify full [256, ...] -> [1, ...] slicing on boundary ranks.
+            experts.load_weights({k: tensors[k] for k in weight_names}.items())
+        norm = ErgoExpertOutputNorm(
+            config.num_experts,
+            config.hidden_size,
+            config.rms_norm_eps,
+            first_expert=experts.first_expert,
+            local_num_experts=1,
+        )
+        assert norm.scale.shape == (1, config.hidden_size)
+        norm.load_weights([("scale", tensors["expert_output_norm.scale"])])
+        assert norm.scale.shape == (1, config.hidden_size)
+        out = experts(
+            x,
+            weights,
+            ids,
+            expert_output_scale=norm.scale,
+            expert_output_norm_eps=norm.eps,
+        )
+        if rank not in active_ids:
+            assert out.count_nonzero() == 0
+        rank_sum += out.float()
+
+    torch.testing.assert_close(rank_sum.to(x.dtype), expected, rtol=0, atol=0.1)
+
+
+def test_ep256_stacked_slicing_and_gmm_single_expert_inputs(tmp_path, monkeypatch):
+    """Safetensors 1-row slicing, 256-TC v7x topology, and E_local=1 gmm_v2 inputs."""
+    import jax
+    import jax.numpy as jnp
+    from safetensors.torch import save_file
+
+    from vllm_torchtpu import model_loader_patches
+    from vllm_torchtpu.kernels.megablox import gmm_v2
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+    from vllm_torchtpu.models.ergo.model import ErgoForCausalLM
+    from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
+
+    assert get_tpu_multihost_topology(256, device_name="TPU v7") == "4,4,8,2"
+
+    rng = torch.Generator().manual_seed(104)
+    up_u8, up_s = _mxfp4_random_tensor(256, 32, 64, rng)
+    down_u8, down_s = _mxfp4_random_tensor(256, 64, 32, rng)
+    tensors = {
+        "layers.1.feed_forward.up_proj": up_u8,
+        "layers.1.feed_forward.up_proj_scale": up_s,
+        "layers.1.feed_forward.down_proj": down_u8,
+        "layers.1.feed_forward.down_proj_scale": down_s,
+    }
+    shard = str(tmp_path / "model-00001-of-00001.safetensors")
+    save_file(tensors, shard)
+    monkeypatch.setattr(
+        model_loader_patches,
+        "_stacked_expert_predicate",
+        ErgoForCausalLM.is_stacked_expert_weight,
+    )
+
+    class _FakeSafetensorsPyTorch:
+        @staticmethod
+        def SafetensorMetadata(name, info):
+            return SimpleNamespace(
+                name=name,
+                shape=info["shape"],
+                dtype=info["dtype"],
+                data_offsets=info["data_offsets"],
+            )
+
+    for rank in (0, 137, 255):
+        local_ids = {rank}
+        start, stop = model_loader_patches._local_expert_rows(local_ids)
+        assert (start, stop) == (rank, rank + 1)
+        loaded = dict(model_loader_patches._iter_local_expert_rows([shard], local_ids))
+        for k, full_t in tensors.items():
+            assert loaded[k].shape == (1, *full_t.shape[1:])
+            assert torch.equal(loaded[k], full_t[rank : rank + 1])
+
+        fake_meta = SimpleNamespace(
+            name="layers.1.feed_forward.up_proj",
+            shape=list(up_u8.shape),
+            dtype="U8",
+        )
+        full_bytes = up_u8.numel() * up_u8.element_size()
+        sliced_meta, row_offset, slice_size = (
+            model_loader_patches._slice_stacked_tensor_meta(
+                _FakeSafetensorsPyTorch, fake_meta, full_bytes, start, stop
+            )
+        )
+        row_bytes = full_bytes // 256
+        assert row_offset == rank * row_bytes
+        assert slice_size == row_bytes
+        assert sliced_meta.shape == [1, *up_u8.shape[1:]]
+
+    # JAX routing prep + gmm_v2 input validation with E_local=1 (both active and empty).
+    monkeypatch.setattr(
+        gmm_v2.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(num_lanes=128),
+    )
+    monkeypatch.setattr(gmm_v2, "_get_lhs_sublane_size", lambda *_a, **_k: 8)
+    hidden = jax.random.normal(jax.random.PRNGKey(0), (4, 64), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((1, 64, 32), dtype=jnp.bfloat16)
+    for local_ids_arr, expected_count in (
+        (
+            jnp.array(
+                [
+                    [0, -1, -1, -1, -1, -1, -1, -1],
+                    [-1, -1, -1, -1, 0, -1, -1, -1],
+                    [-1] * 8,
+                    [-1] * 8,
+                ]
+            ),
+            2,
+        ),
+        (jnp.full((4, 8), -1, dtype=jnp.int32), 0),
+    ):
+        w = jnp.ones((4, 8), dtype=jnp.float32)
+        _, group_sizes, _, _, _, _ = fused_moe_gmm.prepare_routed_gmm_inputs(
+            hidden,
+            local_ids_arr,
+            w,
+            local_num_experts=1,
+            topk=8,
+            use_ep=True,
+            use_sparse_core=False,
+        )
+        assert group_sizes.shape == (1,)
+        assert int(group_sizes[0]) == expected_count
+        dims = gmm_v2.validate_inputs(
+            hidden,
+            rhs,
+            None,
+            None,
+            group_sizes,
+            jnp.array([0], dtype=jnp.int32),
+        )
+        assert dims.size_group == 1 and dims.size_lhs_group == 1

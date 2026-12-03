@@ -874,6 +874,11 @@ def test_ergo_dspark_draft_at_8_verify_first_k_matches_full_block(
         target = ergo_model.ErgoForCausalLM(vllm_config=vllm_cfg_8)
         draft_tpu = TPUQwen3DSparkForCausalLM(vllm_config=vllm_cfg_8)
 
+    target_gen = torch.Generator().manual_seed(123)
+    for param in target.parameters():
+        if param.dtype.is_floating_point:
+            param.data.normal_(std=0.02, generator=target_gen)
+
     draft_tpu.load_weights(_tiny_draft_weights(draft_hf))
     for child in draft_tpu.modules():
         qm = getattr(child, "quant_method", None)
