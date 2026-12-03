@@ -541,3 +541,281 @@ def test_tpu_qwen3_dspark_sets_compile_prefix_before_wrapper_init(
     assert draft.model.prefix == "draft_head.model"
     assert draft.model._compile_prefix == "draft_head.model"
     assert not any("compile_prefix isolation" in rec.message for rec in caplog.records)
+
+
+@torch.inference_mode()
+def test_ergo_dspark_end_to_end_parity_against_reference(dist_ctx, monkeypatch):
+    """Ergo aux hidden states/logits match HF reference and DSpark matches upstream."""
+    import copy
+
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from tests.models.ergo import reference
+    from vllm_torchtpu.models.ergo import model as ergo_model
+    from vllm_torchtpu.models.vllm.qwen3_dspark import TPUQwen3DSparkForCausalLM
+
+    monkeypatch.setattr(ergo_model, "Attention", _EagerAttention)
+    monkeypatch.setattr(qwen3_dflash, "Attention", _EagerAttention)
+
+    target_hf = _target_hf_config(full_size=False)
+    draft_hf = _draft_hf_config(full_size=False)
+    vllm_cfg = _make_vllm_config(target_hf, draft_hf)
+
+    draft_hf_upstream = copy.deepcopy(draft_hf)
+    promote_dspark_config(draft_hf_upstream)
+    vllm_cfg_upstream = copy.copy(vllm_cfg)
+    vllm_cfg_upstream.speculative_config = copy.copy(vllm_cfg.speculative_config)
+    vllm_cfg_upstream.speculative_config.draft_model_config = copy.copy(
+        vllm_cfg.speculative_config.draft_model_config
+    )
+    vllm_cfg_upstream.speculative_config.draft_model_config.hf_config = (
+        draft_hf_upstream
+    )
+
+    with (
+        set_current_vllm_config(vllm_cfg),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.inference_mode(False),
+    ):
+        target = ergo_model.ErgoForCausalLM(vllm_config=vllm_cfg)
+        draft_tpu = TPUQwen3DSparkForCausalLM(vllm_config=vllm_cfg)
+    with (
+        set_current_vllm_config(vllm_cfg_upstream),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.inference_mode(False),
+    ):
+        draft_upstream = Qwen3DSparkForCausalLM(vllm_config=vllm_cfg_upstream)
+
+    torch.manual_seed(123)
+    for param in target.parameters():
+        if param.dtype.is_floating_point:
+            param.data.normal_(std=0.02)
+
+    vocab_size = target_hf.vocab_size
+    ckpt_target: dict[str, torch.Tensor] = {
+        "tok_embeddings.weight": target.model.embed_tokens.weight[:vocab_size]
+        .detach()
+        .clone(),
+        "norm.weight": target.model.norm.weight.detach().clone(),
+        "output.weight": target.lm_head.weight[:vocab_size].detach().clone(),
+    }
+    for l_idx, layer in enumerate(target.model.layers):
+        px = f"layers.{l_idx}"
+        ckpt_target[f"{px}.attention_norm.weight"] = (
+            layer.attention_norm.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.attention.wqkv.weight"] = (
+            layer.attention.wqkv.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.attention.wo.weight"] = (
+            layer.attention.wo.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.attention.q_norm.weight"] = (
+            layer.attention.q_norm.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.attention.k_norm.weight"] = (
+            layer.attention.k_norm.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.post_attention_norm.weight"] = (
+            layer.post_attention_norm.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.post_attention_residual.scale"] = (
+            layer.post_attention_residual.scale.detach().clone()
+        )
+        layer.post_attention_residual._refresh_coeffs()
+        ckpt_target[f"{px}.ffn_norm.weight"] = layer.ffn_norm.weight.detach().clone()
+        ckpt_target[f"{px}.post_ffn_norm.weight"] = (
+            layer.post_ffn_norm.weight.detach().clone()
+        )
+        ckpt_target[f"{px}.post_ffn_residual.scale"] = (
+            layer.post_ffn_residual.scale.detach().clone()
+        )
+        layer.post_ffn_residual._refresh_coeffs()
+        ff = layer.feed_forward
+        if l_idx < target_hf.num_dense_blocks:
+            ckpt_target[f"{px}.feed_forward.up.weight"] = ff.up.weight.detach().clone()
+            ckpt_target[f"{px}.feed_forward.down.weight"] = (
+                ff.down.weight.detach().clone()
+            )
+        else:
+            ckpt_target[f"{px}.feed_forward.gate_kernel"] = (
+                ff.gate.weight.detach().t().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.router_bias"] = (
+                ff.gate.e_score_correction_bias.detach().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.up_proj"] = (
+                ff.experts.up_proj.detach().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.down_proj"] = (
+                ff.experts.down_proj.detach().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.expert_output_norm.scale"] = (
+                ff.expert_output_norm.scale.detach().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.shared_up_proj"] = (
+                ff.shared_up_proj.weight.detach().t().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.shared_down_proj"] = (
+                ff.shared_down_proj.weight.detach().t().clone()
+            )
+            ckpt_target[f"{px}.feed_forward.shared_expert_output_norm.scale"] = (
+                ff.shared_expert_output_norm.scale.detach().clone()
+            )
+
+    rng = torch.Generator().manual_seed(91)
+    hidden, inter, vocab, rank = 32, 48, 96, 16
+    q_dim, kv_dim = 4 * 8, 2 * 8
+    draft_weights = [
+        ("fc.weight", torch.randn(hidden, 2 * hidden, generator=rng).bfloat16() / 8),
+        ("hidden_norm.weight", torch.ones(hidden, dtype=torch.bfloat16)),
+        ("norm.weight", torch.ones(hidden, dtype=torch.bfloat16)),
+        (
+            "confidence_head.proj.weight",
+            torch.randn(1, hidden + rank, generator=rng).bfloat16() / 8,
+        ),
+        ("confidence_head.proj.bias", torch.zeros(1, dtype=torch.bfloat16)),
+        (
+            "markov_head.markov_w1.weight",
+            torch.randn(vocab, rank, generator=rng).bfloat16() / 8,
+        ),
+        (
+            "markov_head.markov_w2.weight",
+            torch.randn(vocab, rank, generator=rng).bfloat16() / 8,
+        ),
+    ]
+    for idx in range(draft_hf.num_hidden_layers):
+        draft_weights.extend(
+            [
+                (
+                    f"layers.{idx}.input_layernorm.weight",
+                    torch.ones(hidden, dtype=torch.bfloat16),
+                ),
+                (
+                    f"layers.{idx}.post_attention_layernorm.weight",
+                    torch.ones(hidden, dtype=torch.bfloat16),
+                ),
+                (
+                    f"layers.{idx}.self_attn.q_norm.weight",
+                    torch.ones(8, dtype=torch.bfloat16),
+                ),
+                (
+                    f"layers.{idx}.self_attn.k_norm.weight",
+                    torch.ones(8, dtype=torch.bfloat16),
+                ),
+                (
+                    f"layers.{idx}.self_attn.q_proj.weight",
+                    torch.randn(q_dim, hidden, generator=rng).bfloat16()
+                    / math.sqrt(hidden),
+                ),
+                (
+                    f"layers.{idx}.self_attn.k_proj.weight",
+                    torch.randn(kv_dim, hidden, generator=rng).bfloat16()
+                    / math.sqrt(hidden),
+                ),
+                (
+                    f"layers.{idx}.self_attn.v_proj.weight",
+                    torch.randn(kv_dim, hidden, generator=rng).bfloat16()
+                    / math.sqrt(hidden),
+                ),
+                (
+                    f"layers.{idx}.self_attn.o_proj.weight",
+                    torch.randn(hidden, q_dim, generator=rng).bfloat16()
+                    / math.sqrt(q_dim),
+                ),
+                (
+                    f"layers.{idx}.mlp.gate_proj.weight",
+                    torch.randn(inter, hidden, generator=rng).bfloat16()
+                    / math.sqrt(hidden),
+                ),
+                (
+                    f"layers.{idx}.mlp.up_proj.weight",
+                    torch.randn(inter, hidden, generator=rng).bfloat16()
+                    / math.sqrt(hidden),
+                ),
+                (
+                    f"layers.{idx}.mlp.down_proj.weight",
+                    torch.randn(hidden, inter, generator=rng).bfloat16()
+                    / math.sqrt(inter),
+                ),
+            ]
+        )
+
+    draft_tpu.load_weights(draft_weights)
+    draft_upstream.load_weights(draft_weights)
+    for mod in (target, draft_tpu, draft_upstream):
+        for child in mod.modules():
+            qm = getattr(child, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(child)
+    monkeypatch.setattr(qwen3_dflash.current_platform, "is_cpu", lambda: False)
+    draft_tpu.process_weights_after_loading()
+    draft_upstream.process_weights_after_loading()
+
+    for draft_mod in (draft_tpu, draft_upstream):
+        maybe_share_embeddings(
+            draft_mod, target, tp_layout_matches=True, force_share=False
+        )
+        maybe_share_lm_head(
+            draft_mod,
+            target,
+            draft_replicated=False,
+            tp_layout_matches=True,
+            force_share=False,
+        )
+
+    input_ids = torch.tensor([1, 5, 17, 4, 42, 7], dtype=torch.long)
+    positions = torch.arange(len(input_ids), dtype=torch.long)
+    target_layer_ids = draft_hf.dflash_config["target_layer_ids"]
+    target.set_aux_hidden_state_layers(tuple(i + 1 for i in target_layer_ids))
+
+    t_hidden, t_aux = target(input_ids, positions)
+    t_logits = target.compute_logits(t_hidden)
+    ref_streams = reference.reference_hidden_states(target_hf, ckpt_target, input_ids)
+    ref_logits = reference.reference_logits(target_hf, ckpt_target, input_ids)
+    torch.testing.assert_close(t_logits, ref_logits, rtol=0, atol=1e-4)
+    for idx, tid in enumerate(target_layer_ids):
+        torch.testing.assert_close(t_aux[idx], ref_streams[tid + 1], rtol=0, atol=1e-6)
+
+    ctx_cat = torch.cat(t_aux, dim=-1)
+    comb_tpu = draft_tpu.combine_hidden_states(ctx_cat)
+    comb_up = draft_upstream.combine_hidden_states(ctx_cat)
+    torch.testing.assert_close(comb_tpu, comb_up, rtol=0, atol=0)
+
+    norm_ctx_tpu = draft_tpu.model.hidden_norm(comb_tpu)
+    norm_ctx_up = draft_upstream.model.hidden_norm(comb_up)
+    kv_tpu = torch.nn.functional.linear(
+        norm_ctx_tpu,
+        draft_tpu.model._fused_kv_weight,
+        draft_tpu.model._fused_kv_bias,
+    )
+    kv_up = torch.nn.functional.linear(
+        norm_ctx_up,
+        draft_upstream.model._fused_kv_weight,
+        draft_upstream.model._fused_kv_bias,
+    )
+    torch.testing.assert_close(kv_tpu, kv_up, rtol=0, atol=1e-5)
+
+    q_ids = torch.tensor([42, 4, 4, 4, 4, 4, 4, 4], dtype=torch.long)
+    q_pos = torch.arange(6, 14, dtype=torch.long)
+    q_embeds_tpu = draft_tpu.embed_input_ids(q_ids)
+    q_embeds_up = draft_upstream.embed_input_ids(q_ids).to(torch.bfloat16)
+    torch.testing.assert_close(q_embeds_tpu, q_embeds_up, rtol=0, atol=0)
+
+    h_tpu = draft_tpu.forward(q_ids, q_pos)
+    h_up = draft_upstream.forward(q_ids, q_pos, inputs_embeds=q_embeds_up)
+    torch.testing.assert_close(h_tpu, h_up, rtol=0, atol=0)
+
+    l_tpu = draft_tpu.compute_draft_logits(h_tpu)
+    l_up = draft_upstream.compute_draft_logits(h_up)
+    torch.testing.assert_close(l_tpu, l_up, rtol=0, atol=0)
+
+    m_tpu = draft_tpu.markov_bias(draft_tpu.markov_embed(q_ids))
+    m_up = draft_upstream.markov_bias(draft_upstream.markov_embed(q_ids))
+    torch.testing.assert_close(m_tpu, m_up, rtol=0, atol=0)
+
+    c_tpu = draft_tpu.compute_confidence(h_tpu, draft_tpu.markov_embed(q_ids))
+    c_up = draft_upstream.compute_confidence(h_up, draft_upstream.markov_embed(q_ids))
+    torch.testing.assert_close(c_tpu, c_up, rtol=0, atol=0)

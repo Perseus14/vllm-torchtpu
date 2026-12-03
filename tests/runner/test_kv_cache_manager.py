@@ -3638,3 +3638,94 @@ def test_owned_only_groups_get_their_native_regions_padded(
     assert {spec.page_size_bytes for spec in out.values()} == {
         small.page_size_bytes + large.page_size_bytes
     }
+
+
+@pytest.mark.parametrize(
+    "target_swa_dtype_str, expected_target_swa_dtype, draft_dtype_str",
+    [
+        # speculative_config.kv_cache_dtype="bfloat16" (target FP8, draft BF16)
+        ("fp8", torch.float8_e4m3fn, "bfloat16"),
+        # --kv-cache-dtype-skip-layers sliding_window (target SWA & draft "auto"->BF16)
+        ("auto", torch.bfloat16, "auto"),
+    ],
+)
+def test_per_layer_kv_cache_dtype_allocates_mixed_fp8_and_bf16_caches(
+    target_swa_dtype_str, expected_target_swa_dtype, draft_dtype_str
+):
+    """KVCacheManager honors per-layer Attention.kv_cache_dtype end-to-end."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+
+    runner = _build_mock_cpu_runner(
+        block_size=128,
+        kv_cache_dtype=torch.float8_e4m3fn,
+    )
+    runner.dtype = torch.bfloat16
+    runner.cache_config.cache_dtype = "fp8"
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    runner.vllm_config.cache_config = runner.cache_config
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "model.layers.0.attention.attn": _attention_layer_mock(
+            num_kv_heads=2,
+            head_size=128,
+            sliding_window=512,
+            kv_cache_dtype=target_swa_dtype_str,
+            impl=None,
+        ),
+        "model.layers.1.attention.attn": _attention_layer_mock(
+            num_kv_heads=2,
+            head_size=128,
+            sliding_window=None,
+            kv_cache_dtype="fp8",
+            impl=None,
+        ),
+        "draft_model.model.layers.0.self_attn.attn": _attention_layer_mock(
+            num_kv_heads=1,
+            head_size=128,
+            sliding_window=32768,
+            kv_cache_dtype=draft_dtype_str,
+            impl=None,
+        ),
+    }
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=runner.vllm_config.compilation_config.static_forward_context,
+        ),
+        patch.object(
+            TpuPlatform,
+            "_find_dense_attention_backend",
+            return_value=PallasAttentionBackend,
+        ),
+    ):
+        specs = runner.kv_cache_manager.get_kv_cache_spec()
+
+        assert specs["model.layers.0.attention.attn"].dtype == expected_target_swa_dtype
+        assert specs["model.layers.1.attention.attn"].dtype == torch.float8_e4m3fn
+        assert (
+            specs["draft_model.model.layers.0.self_attn.attn"].dtype == torch.bfloat16
+        )
+
+        groups = get_kv_cache_groups(runner.vllm_config, dict(specs))
+        kv_cache_config = get_kv_cache_config_from_groups(
+            runner.vllm_config, groups, available_memory=64 * 1024 * 1024
+        )
+        runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+        block_tables = []
+        for _ in kv_cache_config.kv_cache_groups:
+            bt = MagicMock()
+            bt.max_num_blocks_per_req = 1
+            bt.get_cpu_tensor.return_value = torch.zeros((1, 1), dtype=torch.int32)
+            block_tables.append(bt)
+        runner.input_batch = MagicMock(block_table=block_tables)
+        runner.kv_caches = []
+        runner.kv_cache_manager.initialize_kv_cache(kv_cache_config)
+
+    static_ctx = runner.vllm_config.compilation_config.static_forward_context
+    caches = {name: mod.kv_cache[0] for name, mod in static_ctx.items()}
+    assert caches["model.layers.0.attention.attn"].dtype == expected_target_swa_dtype
+    assert caches["model.layers.1.attention.attn"].dtype == torch.float8_e4m3fn
+    assert caches["draft_model.model.layers.0.self_attn.attn"].dtype == torch.bfloat16

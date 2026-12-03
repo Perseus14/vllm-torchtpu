@@ -73,6 +73,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
+from vllm_torchtpu.dtype_utils import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
     build_kernel_block_size_by_group_id,
@@ -295,6 +296,32 @@ class KVCacheManager:
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
 
+    def _layer_kv_cache_dtype(
+        self,
+        attn_module: Attention | MLAAttention,
+    ) -> torch.dtype:
+        """Resolve the TPU KV cache dtype for a single attention layer.
+
+        Honors per-layer overrides exposed via ``attn_module.kv_cache_dtype``
+        (e.g. ``--kv-cache-dtype-skip-layers`` or
+        ``speculative_config.kv_cache_dtype``), falling back to
+        ``self.runner.kv_cache_dtype`` when unset or non-string (e.g. mocks).
+        """
+        layer_dtype_str = getattr(attn_module, "kv_cache_dtype", None)
+        if not isinstance(layer_dtype_str, str) or not layer_dtype_str:
+            return self.runner.kv_cache_dtype
+        normalized = layer_dtype_str.lower().strip()
+        if normalized == "auto":
+            model_dtype = getattr(self.runner, "dtype", None)
+            if isinstance(model_dtype, torch.dtype):
+                return model_dtype
+            if isinstance(model_dtype, str):
+                resolved = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(model_dtype.lower().strip())
+                if resolved is not None:
+                    return resolved
+            return self.runner.kv_cache_dtype
+        return TPU_STR_DTYPE_TO_TORCH_DTYPE.get(normalized, self.runner.kv_cache_dtype)
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each
@@ -310,6 +337,11 @@ class KVCacheManager:
         backend_cls = TpuPlatform._find_dense_attention_backend(self.runner.vllm_config)
         block_size = self.runner.vllm_config.cache_config.block_size
         cache_dtype_str = self.runner.vllm_config.cache_config.cache_dtype
+        layer_kv_cache_dtypes: dict[str, torch.dtype] = {
+            name: self._layer_kv_cache_dtype(m)
+            for name, m in layers.items()
+            if isinstance(m, (Attention, MLAAttention))
+        }
 
         # Model-owned caches are attention pages too: an owned-only model with
         # groups of different shapes needs its native regions padded below.
@@ -346,6 +378,7 @@ class KVCacheManager:
                 self.runner.kv_cache_dtype,
                 cast("type[PallasAttentionBackend]", backend_cls),
                 block_size,
+                layer_kv_cache_dtypes=layer_kv_cache_dtypes,
             )
             if hma_enabled
             and has_attention
@@ -461,12 +494,15 @@ class KVCacheManager:
                     # imply, with no other signal that it did. Take the backend
                     # off this layer so it always matches the dimensions below.
                     assert backend_cls is not None
+                    layer_kv_dtype = layer_kv_cache_dtypes.get(
+                        layer_name, self.runner.kv_cache_dtype
+                    )
                     _warn_if_kv_cache_is_padded(
                         cast("type[_TpuKVCacheBackend]", backend_cls),
                         attn_block_size,
                         attn_module.num_kv_heads,
                         attn_module.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_kv_dtype,
                     )
                     page_size_padded: int | None
                     if subpage_packing:
@@ -481,14 +517,14 @@ class KVCacheManager:
                             attn_block_size,
                             attn_module.num_kv_heads,
                             attn_module.head_size,
-                            self.runner.kv_cache_dtype,
+                            layer_kv_dtype,
                         )
                     if attn_module.sliding_window is not None:
                         kv_cache_spec[layer_name] = SlidingWindowSpec(
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_kv_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
                         )
@@ -497,7 +533,7 @@ class KVCacheManager:
                             block_size=attn_block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
-                            dtype=self.runner.kv_cache_dtype,
+                            dtype=layer_kv_dtype,
                             page_size_padded=page_size_padded,
                         )
                 elif attn_module.attn_type in (
@@ -514,11 +550,20 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                layer_kv_dtype = layer_kv_cache_dtypes.get(
+                    layer_name, self.runner.kv_cache_dtype
+                )
+                layer_dtype_str = getattr(attn_module, "kv_cache_dtype", None)
+                effective_dtype_str = (
+                    layer_dtype_str
+                    if isinstance(layer_dtype_str, str) and layer_dtype_str
+                    else cache_dtype_str
+                )
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
                     else sparse_mla_page_size_bytes(
-                        attn_module, block_size, self.runner.kv_cache_dtype
+                        attn_module, block_size, layer_kv_dtype
                     )
                 )
                 if sparse_page_size is not None:
@@ -528,8 +573,8 @@ class KVCacheManager:
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=attn_module.head_size,
-                        dtype=self.runner.kv_cache_dtype,
-                        cache_dtype_str=cache_dtype_str,
+                        dtype=layer_kv_dtype,
+                        cache_dtype_str=effective_dtype_str,
                         page_size_padded=sparse_page_size,
                         num_head_slots=1,
                         state_content_bytes=sparse_page_size // block_size,
@@ -543,15 +588,15 @@ class KVCacheManager:
                         block_size,
                         1,
                         attn_module.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_kv_dtype,
                     )
                 )
                 kv_cache_spec[layer_name] = MLAAttentionSpec(
                     block_size=block_size,
                     num_kv_heads=1,
                     head_size=attn_module.head_size,
-                    dtype=self.runner.kv_cache_dtype,
-                    cache_dtype_str=cache_dtype_str,
+                    dtype=layer_kv_dtype,
+                    cache_dtype_str=effective_dtype_str,
                     page_size_padded=page_size_padded,
                 )
             elif isinstance(attn_module, DeepseekV32IndexerCache):
@@ -644,6 +689,7 @@ class KVCacheManager:
             exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
+            layer_kv_cache_dtypes=layer_kv_cache_dtypes,
         )
         # After normalization: vLLM groups layers by their normalized specs.
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
@@ -933,24 +979,24 @@ class KVCacheManager:
         for m in layers.values():
             if isinstance(m, Attention):
                 assert backend_cls is not None
+                layer_kv_dtype = self._layer_kv_cache_dtype(m)
                 pages.append(
                     backend_cls.get_kv_cache_page_size_bytes(
                         block_size,
                         m.num_kv_heads,
                         m.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_kv_dtype,
                     )
                 )
             elif isinstance(m, MLAAttention):
+                layer_kv_dtype = self._layer_kv_cache_dtype(m)
                 pages.append(
-                    sparse_mla_page_size_bytes(
-                        m, block_size, self.runner.kv_cache_dtype
-                    )
+                    sparse_mla_page_size_bytes(m, block_size, layer_kv_dtype)
                     or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
                         block_size,
                         1,
                         m.head_size,
-                        self.runner.kv_cache_dtype,
+                        layer_kv_dtype,
                     )
                 )
         return pages
@@ -1959,7 +2005,7 @@ class KVCacheManager:
                 sample_spec.block_size,
                 sample_spec.num_kv_heads,
                 sample_spec.head_size,
-                self.runner.kv_cache_dtype,
+                sample_spec.dtype,
             )[1:]
             page_bytes = math.prod(page_shape) * sample_spec.dtype.itemsize
             indices = block_major_layer_indices(kv_cache_config, page_bytes)

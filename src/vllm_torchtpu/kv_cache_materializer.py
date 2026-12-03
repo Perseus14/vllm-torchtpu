@@ -391,6 +391,7 @@ def make_attention_cache_tensor(
     cache_dtype: str | torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
+    del cache_dtype  # shape must match spec.dtype when layers override KV dtype
     num_blocks_per_kv_block = spec.block_size // kernel_block_size
     kernel_num_blocks = num_blocks * num_blocks_per_kv_block
     shape = attn_backend.get_kv_cache_shape(
@@ -398,7 +399,7 @@ def make_attention_cache_tensor(
         kernel_block_size,
         spec.num_kv_heads,
         spec.head_size,
-        cache_dtype_str=cache_dtype,
+        cache_dtype_str=spec.dtype,
     )
     return torch.zeros(shape, dtype=spec.dtype, device=device)
 
@@ -603,7 +604,7 @@ def materialize_kv_cache_tensors(
                             kernel_block_size,
                             spec.num_kv_heads,
                             spec.head_size,
-                            cache_dtype_str=cache_dtype,
+                            cache_dtype_str=spec.dtype,
                         )
                         if (
                             tuple(cache.shape) != tuple(expected_shape)

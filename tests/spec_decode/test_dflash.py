@@ -212,6 +212,101 @@ def test_replicated_draft_load_disables_ep_weight_filter(
     assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
 
 
+@pytest.mark.parametrize(
+    "draft_kv_dtype, expected_cache_dtype",
+    [
+        ("bfloat16", "bfloat16"),
+        ("auto", "auto"),
+        (None, "fp8"),
+    ],
+)
+def test_load_draft_model_overrides_kv_cache_dtype(
+    monkeypatch, draft_kv_dtype, expected_cache_dtype
+):
+    """speculative_config.kv_cache_dtype overrides cache_dtype only for the draft."""
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8")
+    proposer.vllm_config.load_config = object()
+    proposer.speculative_config.kv_cache_dtype = draft_kv_dtype
+    observed = {}
+
+    @contextlib.contextmanager
+    def _fake_set_current_vllm_config(cfg):
+        observed["current_cfg"] = cfg
+        yield
+
+    class _Loader:
+        def load_model(self, *, vllm_config, model_config):
+            observed["arg_cfg"] = vllm_config
+            return object()
+
+    monkeypatch.setattr(dflash_module, "get_model_loader", lambda _cfg: _Loader())
+    monkeypatch.setattr(
+        dflash_module, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dflash_module, "set_current_vllm_config", _fake_set_current_vllm_config
+    )
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+
+    proposer._load_draft_model()
+
+    assert observed["arg_cfg"] is observed["current_cfg"]
+    assert observed["arg_cfg"].cache_config.cache_dtype == expected_cache_dtype
+    assert proposer.vllm_config.cache_config.cache_dtype == "fp8"
+
+
+def test_load_model_warns_when_dspark_uses_uncalibrated_fp8_kv_cache(caplog):
+    import logging
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.speculative_config.method = "dspark"
+    proposer.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8")
+    proposer.speculative_config.kv_cache_dtype = None
+
+    attn_impl = object.__new__(PallasAttentionBackendImpl)
+    attn_impl.kv_cache_quantized_dtype = torch.float8_e4m3fn
+    attn_impl.initialize_kernel = lambda _obj: None
+    attn_obj = SimpleNamespace(impl=attn_impl, _v_scale_float=1.0)
+    draft_layer = SimpleNamespace(self_attn=SimpleNamespace(attn=attn_obj))
+    draft_embed = torch.nn.Embedding(3, 2)
+    draft_embed.org_vocab_size = 3
+    target_embed = torch.nn.Embedding(3, 2)
+    target_embed.org_vocab_size = 3
+    draft = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=draft_embed, layers=[draft_layer]),
+        lm_head=torch.nn.Linear(2, 3, bias=False),
+        get_draft_attn_causal=lambda: [True],
+    )
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=target_embed),
+        lm_head=torch.nn.Linear(2, 3, bias=False),
+        set_aux_hidden_state_layers=lambda _: None,
+    )
+    proposer._load_draft_model = lambda: setattr(proposer, "draft_model", draft)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config",
+            return_value={},
+        ),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.dflash.set_vllm_model_wrapper_context",
+            return_value=contextlib.nullcontext(),
+        ),
+    ):
+        proposer.load_model(target)
+
+    assert any("uncalibrated v_scale=1.0" in rec.message for rec in caplog.records)
+
+
 def test_propose_empty_batch():
     proposer = _make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=0))

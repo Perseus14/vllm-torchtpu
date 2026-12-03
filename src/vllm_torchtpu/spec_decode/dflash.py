@@ -271,6 +271,22 @@ class DFlashProposer:
                 if isinstance(attn_impl, PallasAttentionBackendImpl):
                     attn_impl.layer_idx = i
                     attn_impl.use_causal_mask = layer_causal_list[i]
+                    if (
+                        self.speculative_config.method == "dspark"
+                        and attn_impl.kv_cache_quantized_dtype is not None
+                        and getattr(attn_obj, "_v_scale_float", 1.0) == 1.0
+                    ):
+                        logger.warning_once(
+                            "DSpark draft attention layer %d is using %s KV "
+                            "cache with uncalibrated v_scale=1.0; models "
+                            "without v_norm (e.g. Ergo-dspark) can overflow FP8 "
+                            "clamping and collapse acceptance. Prefer setting "
+                            '"kv_cache_dtype": "bfloat16" in '
+                            "--speculative-config or "
+                            "--kv-cache-dtype-skip-layers sliding_window.",
+                            i,
+                            attn_impl.kv_cache_quantized_dtype,
+                        )
                     attn_impl.initialize_kernel(attn_obj)
 
     def _load_draft_model(self) -> None:
@@ -280,6 +296,11 @@ class DFlashProposer:
             _force_draft_tp1() if self._draft_replicated else contextlib.nullcontext()
         )
         draft_vllm_config = copy.copy(self.vllm_config)
+        if getattr(self.speculative_config, "kv_cache_dtype", None) is not None:
+            draft_vllm_config.cache_config = copy.copy(self.vllm_config.cache_config)
+            draft_vllm_config.cache_config.cache_dtype = (
+                self.speculative_config.kv_cache_dtype
+            )
         if self._draft_replicated and not self._draft_tp_matches_target:
             disable_ep_weight_filter_for_replicated_draft(draft_vllm_config)
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
@@ -1068,8 +1089,11 @@ class DFlashProposer:
             kw = [layer.self_attn.k_norm.weight for layer in self_model.layers]
             kw_stack = torch.stack(kw, dim=0).view(L, 1, 1, hd)
             eps = self_model.layers[0].self_attn.k_norm.variance_epsilon
-            variance = all_k.pow(2).mean(-1, keepdim=True)
-            all_k_normed = all_k * torch.rsqrt(variance + eps) * kw_stack
+            all_k_f32 = all_k.float()
+            variance = all_k_f32.pow(2).mean(-1, keepdim=True)
+            all_k_normed = (
+                all_k_f32 * torch.rsqrt(variance + eps) * kw_stack.float()
+            ).to(all_k.dtype)
         else:
             all_k_normed = all_k
 

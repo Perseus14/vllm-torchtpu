@@ -658,3 +658,54 @@ def test_deepseek_v32_indexer_backend_and_spec_normalizer_raiden_glm_fallback(
     )["indexer"]
     assert norm_dsv4.state_content_bytes == 132
     assert norm_dsv4.page_size_bytes == 256 * 132
+
+
+def test_normalize_honors_per_layer_kv_cache_dtypes():
+    """Per-layer dtype map overrides default kv_cache_dtype without clobbering."""
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    block_size = 128
+    target_swa = SlidingWindowSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=512,
+    )
+    target_full = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    draft_swa = SlidingWindowSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=32768,
+    )
+    specs = {
+        "target.0": target_swa,
+        "target.3": target_full,
+        "draft.0": draft_swa,
+    }
+    normalized = normalize_kv_cache_specs_for_tpu(
+        specs,
+        torch.float8_e4m3fn,
+        attention_backend=PallasAttentionBackend,
+        layer_kv_cache_dtypes={
+            "target.0": torch.float8_e4m3fn,
+            "target.3": torch.float8_e4m3fn,
+            "draft.0": torch.bfloat16,
+        },
+    )
+
+    assert normalized["target.0"].dtype == torch.float8_e4m3fn
+    assert normalized["target.3"].dtype == torch.float8_e4m3fn
+    assert normalized["draft.0"].dtype == torch.bfloat16
+    assert normalized[
+        "draft.0"
+    ].page_size_bytes == PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        block_size, 1, 128, torch.bfloat16
+    )

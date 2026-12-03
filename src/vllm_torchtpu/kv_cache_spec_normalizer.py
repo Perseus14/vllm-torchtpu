@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -59,6 +59,7 @@ def normalize_kv_cache_specs_for_tpu(
     exempt_layers: set[str] | None = None,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
+    layer_kv_cache_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> dict[str, KVCacheSpec]:
     """Normalize KV cache specs to the TPU's real page geometry.
 
@@ -99,9 +100,14 @@ def normalize_kv_cache_specs_for_tpu(
         if layer_name in exempt:
             normalized[layer_name] = spec
             continue
+        target_dtype = (
+            layer_kv_cache_dtypes.get(layer_name, kv_cache_dtype)
+            if layer_kv_cache_dtypes is not None
+            else kv_cache_dtype
+        )
         normalized[layer_name] = _normalize_one_spec(
             spec,
-            kv_cache_dtype,
+            target_dtype,
             attention_backend=attention_backend,
             pin_page_size=pin_page_size,
         )
@@ -267,6 +273,7 @@ def resolve_subpage_packing_block_size(
     kv_cache_dtype: torch.dtype,
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
+    layer_kv_cache_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> int | None:
     """Return the kernel block size to build unpinned attention specs at, or None.
 
@@ -278,7 +285,12 @@ def resolve_subpage_packing_block_size(
     # The backend's page and spec helpers read the current vLLM config.
     with set_current_vllm_config(vllm_config):
         return _resolve_subpage_packing_block_size(
-            layers, vllm_config, kv_cache_dtype, attention_backend, block_size
+            layers,
+            vllm_config,
+            kv_cache_dtype,
+            attention_backend,
+            block_size,
+            layer_kv_cache_dtypes=layer_kv_cache_dtypes,
         )
 
 
@@ -288,9 +300,11 @@ def _resolve_subpage_packing_block_size(
     kv_cache_dtype: torch.dtype,
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
+    *,
+    layer_kv_cache_dtypes: Mapping[str, torch.dtype] | None = None,
 ) -> int | None:
-    geometries: dict[tuple[int, int, int | None], AttentionSpec] = {}
-    for module in layers.values():
+    geometries: dict[tuple[int, int, int | None, torch.dtype], AttentionSpec] = {}
+    for layer_name, module in layers.items():
         if not isinstance(module, Attention):
             return None
         if (
@@ -298,9 +312,19 @@ def _resolve_subpage_packing_block_size(
             or module.attn_type != AttentionType.DECODER
         ):
             continue
-        key = (module.num_kv_heads, module.head_size, module.sliding_window)
+        layer_dtype = (
+            layer_kv_cache_dtypes.get(layer_name, kv_cache_dtype)
+            if layer_kv_cache_dtypes is not None
+            else kv_cache_dtype
+        )
+        key = (
+            module.num_kv_heads,
+            module.head_size,
+            module.sliding_window,
+            layer_dtype,
+        )
         geometries[key] = _unpinned_attention_spec(
-            module, kv_cache_dtype, attention_backend, block_size
+            module, layer_dtype, attention_backend, block_size
         )
     if len({s.page_size_bytes for s in geometries.values()}) <= 1:
         return None
