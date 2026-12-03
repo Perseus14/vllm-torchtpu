@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
+    VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
 
 
 def env_with_choices(
@@ -1342,6 +1343,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # drafted tokens/confidences for verification. Must be >= _query_block_size(K).
     "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE": env_optional_int(
         "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE"
+    ),
+    # Use All-to-All dispatch/combine over the EP mesh in ErgoMoE instead of
+    # DP all_gather + DP reduce_scatter + routed TP all_reduce.
+    "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
+        "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
     ),
 }
 

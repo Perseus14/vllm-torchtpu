@@ -36,18 +36,20 @@ TPU layout:
 """
 
 import inspect
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, cast
 
 import jax.numpy as jnp
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.linear import (
@@ -59,7 +61,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
 )
 
-from vllm_torchtpu import utils
+from vllm_torchtpu import envs, utils
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
     fp32_matmul,
@@ -83,6 +85,7 @@ from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 from .config import ErgoConfig
 from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, _rms_normalize, relu2
+from .ops.ep_all_to_all import prebuild_ergo_ep_all_to_all
 
 _ACTIVATION = "relu2_no_mul"
 
@@ -262,6 +265,9 @@ class ErgoRoutedExperts(nn.Module):
         )
         parity = get_moe_reference_parity(get_current_vllm_config_or_none())
         self.topk_weights_float32 = parity.topk_weights_float32
+        self.norm_eps = 1e-6 if norm_eps is None else norm_eps
+        self._ep_a2a_op: Callable[..., torch.Tensor] | None = None
+        self._ep_a2a_rank: torch.Tensor | None = None
         # Build the MoE custom op outside torch.compile tracing.
         prebuild_fused_moe_kernel(
             topk=self.top_k,
@@ -271,7 +277,7 @@ class ErgoRoutedExperts(nn.Module):
             topk_weights_float32=self.topk_weights_float32,
             return_rows=norm_eps is None,
             has_expert_output_scale=norm_eps is not None,
-            expert_output_norm_eps=1e-6 if norm_eps is None else norm_eps,
+            expert_output_norm_eps=self.norm_eps,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -299,28 +305,40 @@ class ErgoRoutedExperts(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Convert loaded MXFP4 checkpoint weights/scales into gmm_v2 layout."""
-        if not self.is_mxfp4 or self.up_proj.dtype != torch.uint8:
-            return
         if self.up_proj.device.type != "tpu":
             return
-        up_scale_param = cast(nn.Parameter, self.up_proj_scale)
-        down_scale_param = cast(nn.Parameter, self.down_proj_scale)
-        up_weight = load_kmajor_fp4(utils.fresh_buffer(self.up_proj.data))
-        down_weight = load_kmajor_fp4(utils.fresh_buffer(self.down_proj.data))
-        up_scale = _mxfp4_to_kernel_scale(up_scale_param.data)
-        down_scale = _mxfp4_to_kernel_scale(down_scale_param.data)
-        self.up_proj = nn.Parameter(up_weight, requires_grad=False)
-        self.down_proj = nn.Parameter(down_weight, requires_grad=False)
-        self.up_proj_scale = nn.Parameter(up_scale, requires_grad=False)
-        self.down_proj_scale = nn.Parameter(down_scale, requires_grad=False)
-        utils.synchronize_tensors(
-            [
-                self.up_proj.data,
-                self.down_proj.data,
-                self.up_proj_scale.data,
-                self.down_proj_scale.data,
-            ]
-        )
+        if self.is_mxfp4 and self.up_proj.dtype == torch.uint8:
+            up_scale_param = cast(nn.Parameter, self.up_proj_scale)
+            down_scale_param = cast(nn.Parameter, self.down_proj_scale)
+            up_weight = load_kmajor_fp4(utils.fresh_buffer(self.up_proj.data))
+            down_weight = load_kmajor_fp4(utils.fresh_buffer(self.down_proj.data))
+            up_scale = _mxfp4_to_kernel_scale(up_scale_param.data)
+            down_scale = _mxfp4_to_kernel_scale(down_scale_param.data)
+            self.up_proj = nn.Parameter(up_weight, requires_grad=False)
+            self.down_proj = nn.Parameter(down_weight, requires_grad=False)
+            self.up_proj_scale = nn.Parameter(up_scale, requires_grad=False)
+            self.down_proj_scale = nn.Parameter(down_scale, requires_grad=False)
+            utils.synchronize_tensors(
+                [
+                    self.up_proj.data,
+                    self.down_proj.data,
+                    self.up_proj_scale.data,
+                    self.down_proj_scale.data,
+                ]
+            )
+        if self.use_ep and envs.VLLM_TPU_ERGO_EP_ALL_TO_ALL:
+            built = prebuild_ergo_ep_all_to_all(
+                num_experts=self.num_experts,
+                topk=self.top_k,
+                activation=_ACTIVATION,
+                rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
+                topk_weights_float32=self.topk_weights_float32,
+                expert_output_norm_eps=self.norm_eps,
+                has_scales=self.is_mxfp4,
+                device=self.up_proj.device,
+            )
+            if built is not None:
+                self._ep_a2a_op, self._ep_a2a_rank = built
 
     def forward(
         self,
@@ -514,8 +532,19 @@ class ErgoMoE(nn.Module):
         dp_group = get_dp_group() if use_ep else None
         dp_size = dp_group.world_size if dp_group is not None else 1
         self.dp_group = dp_group if dp_size > 1 else None
+        self.ep_size = ep_size = tp_size * dp_size if use_ep else 1
+        self.use_ep_all_to_all = bool(
+            use_ep and ep_size > 1 and envs.VLLM_TPU_ERGO_EP_ALL_TO_ALL
+        )
         self.dp_ring_pg = (
-            _dp_ring_process_group(self.dp_group) if self.dp_group is not None else None
+            _dp_ring_process_group(self.dp_group)
+            if (self.dp_group is not None and not self.use_ep_all_to_all)
+            else None
+        )
+        self.register_buffer(
+            "tp_rank_buf",
+            torch.tensor([get_tensor_model_parallel_rank()], dtype=torch.int32),
+            persistent=False,
         )
         self.top_k = config.num_experts_per_tok
         dense = VllmUnquantizedConfig()
@@ -554,7 +583,7 @@ class ErgoMoE(nn.Module):
         self.experts = ErgoRoutedExperts(
             config,
             dtype,
-            ep_size=tp_size * dp_size if use_ep else 1,
+            ep_size=ep_size,
             ep_rank=ep_rank if use_ep else 0,
             quantization=quantization,
             norm_eps=config.rms_norm_eps,
@@ -640,7 +669,187 @@ class ErgoMoE(nn.Module):
             return scattered
         return self.dp_group.reduce_scatter(x_contig, dim=0)
 
+    def _call_ep_a2a_op(
+        self,
+        x_shard: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        op = self.experts._ep_a2a_op
+        rank_buf = self.experts._ep_a2a_rank
+        if op is None or rank_buf is None:
+            raise RuntimeError(
+                "VLLM_TPU_ERGO_EP_ALL_TO_ALL requires "
+                "ErgoRoutedExperts.process_weights_after_loading() before forward"
+            )
+        if self.experts.is_mxfp4:
+            return op(
+                x_shard,
+                self.experts.up_proj,
+                self.experts.down_proj,
+                cast(torch.Tensor, self.experts.up_proj_scale),
+                cast(torch.Tensor, self.experts.down_proj_scale),
+                weights,
+                ids,
+                self.expert_output_norm.scale,
+                rank_buf,
+            )
+        return op(
+            x_shard,
+            self.experts.up_proj,
+            self.experts.down_proj,
+            weights,
+            ids,
+            self.expert_output_norm.scale,
+            rank_buf,
+        )
+
+    def _cpu_ep_all_to_all(
+        self,
+        x_shard: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """CPU All-to-All reference over ``get_ep_group().cpu_group``."""
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        ep_group = get_ep_group()
+        cpu_group = (
+            getattr(ep_group, "cpu_group", None) if ep_group is not None else None
+        )
+        if cpu_group is None or not dist.is_initialized():
+            raise RuntimeError(
+                "CPU VLLM_TPU_ERGO_EP_ALL_TO_ALL requires an initialized "
+                "EP cpu_group or test exchange hook"
+            )
+        ep_size = self.ep_size
+        e_local = self.experts.num_experts // ep_size
+        t_shard, hidden = x_shard.shape
+        n_routes = t_shard * self.top_k
+
+        flat_ids = ids.long().reshape(-1)
+        valid = (flat_ids >= 0) & (flat_ids < self.experts.num_experts)
+        dst_rank = torch.where(
+            valid,
+            torch.div(
+                flat_ids.clamp(0, self.experts.num_experts - 1),
+                e_local,
+                rounding_mode="floor",
+            ),
+            ep_size,
+        )
+        perm = torch.argsort(dst_rank, stable=True)
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(n_routes, device=perm.device)
+        sorted_dst = dst_rank[perm]
+        send_counts = torch.bincount(sorted_dst, minlength=ep_size + 1)[:ep_size]
+        total_send = int(send_counts.sum().item())
+        send_splits = send_counts.tolist()
+
+        recv_counts = torch.empty_like(send_counts)
+        dist.all_to_all_single(recv_counts, send_counts, group=cpu_group)
+        recv_splits = recv_counts.tolist()
+        total_recv = int(recv_counts.sum().item())
+
+        pair_tok = torch.arange(n_routes, device=x_shard.device) // self.top_k
+        send_x = x_shard[pair_tok[perm[:total_send]]].contiguous()
+        send_ids = flat_ids[perm[:total_send]].to(torch.int32).contiguous()
+        recv_x = torch.empty(
+            (total_recv, hidden), dtype=x_shard.dtype, device=x_shard.device
+        )
+        recv_ids = torch.empty((total_recv,), dtype=torch.int32, device=x_shard.device)
+        dist.all_to_all_single(
+            recv_x, send_x, recv_splits, send_splits, group=cpu_group
+        )
+        dist.all_to_all_single(
+            recv_ids, send_ids, recv_splits, send_splits, group=cpu_group
+        )
+
+        if total_recv > 0:
+            rows = self.experts(
+                recv_x,
+                torch.ones((total_recv, 1), dtype=weights.dtype),
+                recv_ids[:, None],
+            )
+            normed = (
+                self.expert_output_norm(rows, recv_ids[:, None]).squeeze(1).contiguous()
+            )
+        else:
+            normed = torch.empty(
+                (0, hidden), dtype=x_shard.dtype, device=x_shard.device
+            )
+
+        combine_recv = torch.empty(
+            (total_send, hidden), dtype=x_shard.dtype, device=x_shard.device
+        )
+        dist.all_to_all_single(
+            combine_recv, normed, send_splits, recv_splits, group=cpu_group
+        )
+        combine_full = torch.zeros(
+            (n_routes, hidden), dtype=x_shard.dtype, device=x_shard.device
+        )
+        combine_full[:total_send] = combine_recv
+        unpermuted = combine_full[inv_perm].reshape(t_shard, self.top_k, hidden)
+        valid_2d = valid.reshape(t_shard, self.top_k)
+        unpermuted = unpermuted.masked_fill(~valid_2d[..., None], 0)
+        w = (
+            weights.float()
+            if self.experts.topk_weights_float32
+            else weights.to(x_shard.dtype)
+        )
+        w = w.masked_fill(~valid_2d, 0)
+        return (unpermuted * w.unsqueeze(-1)).sum(dim=1).to(x_shard.dtype)
+
+    def _ep_all_to_all_forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = x.shape[0]
+        if self.tp_size > 1:
+            t_shard = (tokens + self.tp_size - 1) // self.tp_size
+            pad_rows = t_shard * self.tp_size - tokens
+            x_padded = F.pad(x, (0, 0, 0, pad_rows)) if pad_rows else x
+            tp_rank_buf = cast(torch.Tensor, self.tp_rank_buf)
+            x_shard = (
+                x_padded.reshape(self.tp_size, t_shard, -1)
+                .index_select(0, tp_rank_buf)
+                .squeeze(0)
+            )
+            weights, ids = self.route(x_shard)
+            if pad_rows:
+                valid_tok = (
+                    (
+                        torch.arange(
+                            t_shard * self.tp_size,
+                            device=x.device,
+                            dtype=torch.int32,
+                        )
+                        < tokens
+                    )
+                    .reshape(self.tp_size, t_shard)
+                    .index_select(0, tp_rank_buf)
+                    .squeeze(0)
+                )
+                valid_2d = valid_tok[:, None]
+                weights = torch.where(valid_2d, weights, torch.zeros_like(weights))
+                ids = torch.where(valid_2d, ids, torch.full_like(ids, -1))
+        else:
+            x_shard = x
+            weights, ids = self.route(x_shard)
+
+        if x.device.type == "tpu":
+            routed_shard = self._call_ep_a2a_op(x_shard, weights, ids)
+        else:
+            routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
+
+        if self.tp_size > 1:
+            routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[
+                :tokens
+            ]
+        else:
+            routed = routed_shard
+        return routed.to(x.dtype) + self.shared_expert(x)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_ep_all_to_all:
+            return self._ep_all_to_all_forward(x)
         # Gather hidden states once across DP and run replicated routing on the
         # gathered batch, avoiding two extra DP collectives for weights/ids.
         routed_x = self._dp_all_gather(x) if self.dp_group is not None else x
