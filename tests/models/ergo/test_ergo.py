@@ -903,7 +903,11 @@ def test_router_bias_selects_but_does_not_weigh():
             "sigmoid_topk",
         ),
         ({"config": {"moe_latent_size": 8}}, NotImplementedError, "latent MoE"),
-        ({"model": {"quantization": "mxfp4"}}, NotImplementedError, "BF16 checkpoint"),
+        (
+            {"model": {"quantization": "fp8"}},
+            NotImplementedError,
+            "BF16 and MXFP4 checkpoints only",
+        ),
     ],
     ids=[
         "pipeline",
@@ -965,3 +969,239 @@ def test_tpu_expert_rows_match_reference(use_ep):
     # Only FP32 summation order changes BF16 rows.
     torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=2**-5)
     assert actual[-1].count_nonzero() == 0
+
+
+def _mxfp4_random_tensor(
+    experts: int,
+    out_dim: int,
+    in_dim: int,
+    rng: torch.Generator,
+    scale_low: int = 118,
+    scale_high: int = 124,
+):
+    """Random MXFP4 packed uint8 [E, out, in/2] + E8M0 uint8 [E, out, in/32]."""
+    assert in_dim % 32 == 0
+    packed = torch.randint(
+        0, 256, (experts, out_dim, in_dim // 2), generator=rng, dtype=torch.uint8
+    )
+    scale = torch.randint(
+        scale_low,
+        scale_high,
+        (experts, out_dim, in_dim // 32),
+        generator=rng,
+        dtype=torch.uint8,
+    )
+    return packed, scale
+
+
+def _mxfp4_checkpoint(config: ErgoConfig, dtype: torch.dtype, seed: int):
+    """MXFP4 checkpoint + its dequantized BF16 reference copy."""
+    from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
+
+    rng = torch.Generator().manual_seed(seed)
+    ckpt = _checkpoint(config, dtype, seed)
+    ref_ckpt = dict(ckpt)
+    for layer_idx in range(config.num_hidden_layers):
+        if not config.is_moe_layer(layer_idx):
+            continue
+        ff = f"layers.{layer_idx}.feed_forward"
+        experts, inter, hidden = (
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+        )
+        up_u8, up_s = _mxfp4_random_tensor(experts, inter, hidden, rng)
+        down_u8, down_s = _mxfp4_random_tensor(experts, hidden, inter, rng)
+        ckpt.pop(f"{ff}.up_proj")
+        ckpt.pop(f"{ff}.down_proj")
+        ckpt[f"{ff}.up_proj"] = up_u8
+        ckpt[f"{ff}.up_proj_scale"] = up_s
+        ckpt[f"{ff}.down_proj"] = down_u8
+        ckpt[f"{ff}.down_proj_scale"] = down_s
+        ref_ckpt[f"{ff}.up_proj"] = dequantize_mxfp4_packed(
+            up_u8, up_s, axis=-1, out_dtype=dtype
+        ).transpose(1, 2)
+        ref_ckpt[f"{ff}.down_proj"] = dequantize_mxfp4_packed(
+            down_u8, down_s, axis=-1, out_dtype=dtype
+        ).transpose(1, 2)
+    return ckpt, ref_ckpt
+
+
+@torch.inference_mode()
+def test_mxfp4_logits_match_transcribed_reference(ergo):
+    """MXFP4 ErgoForCausalLM matches reference streams and logits."""
+    config = _tiny_config(hidden_size=32, moe_intermediate_size=32)
+    ckpt, ref_ckpt = _mxfp4_checkpoint(config, torch.bfloat16, seed=81)
+    lm = _build(
+        ergo.ErgoForCausalLM,
+        torch.bfloat16,
+        vllm_config=_vllm_config(config, torch.bfloat16, quantization="mxfp4"),
+    )
+    _load(lm, ckpt)
+    positions = torch.arange(len(_INPUT_IDS))
+    expected_streams = reference.reference_hidden_states(config, ref_ckpt, _INPUT_IDS)
+    stream = lm.embed_input_ids(_INPUT_IDS)
+    for layer, expected in zip(lm.model.layers, expected_streams[1:]):
+        stream = layer(positions, stream)
+        torch.testing.assert_close(stream, expected, rtol=0, atol=1e-2)
+
+    hidden = lm(_INPUT_IDS, positions)
+    logits = lm.compute_logits(hidden)
+    expected_logits = reference.reference_logits(config, ref_ckpt, _INPUT_IDS)
+    torch.testing.assert_close(logits, expected_logits, rtol=0, atol=2**-4 + 2e-2)
+    assert (logits.argmax(-1) == expected_logits.argmax(-1)).all()
+
+
+def test_released_mxfp4_checkpoint_tensors_map_onto_the_model(dist_ctx):
+    """All 1,275 tensors of Amazon-FMR/Ergo (MXFP4) map 1-to-1 on meta device."""
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+
+    from vllm_torchtpu.models.ergo import model
+
+    bf16_released = json.loads((_HERE / "ergo_bf16_tensors.json").read_text())[
+        "tensors"
+    ]
+    released: dict[str, list] = {}
+    for name, (dtype, shape) in bf16_released.items():
+        if name.endswith(".feed_forward.up_proj"):
+            experts, hidden, inter = shape
+            released[name] = ["U8", [experts, inter, hidden // 2]]
+            released[f"{name}_scale"] = ["U8", [experts, inter, hidden // 32]]
+        elif name.endswith(".feed_forward.down_proj"):
+            experts, inter, hidden = shape
+            released[name] = ["U8", [experts, hidden, inter // 2]]
+            released[f"{name}_scale"] = ["U8", [experts, hidden, inter // 32]]
+        else:
+            released[name] = [dtype, shape]
+
+    config = ErgoConfig.from_json_file(_HERE / "ergo_bf16_config.json")
+    dtypes = {"BF16": torch.bfloat16, "F32": torch.float32, "U8": torch.uint8}
+    with (
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))),
+        torch.device("meta"),
+    ):
+        lm = _build(
+            model.ErgoForCausalLM,
+            torch.bfloat16,
+            vllm_config=_vllm_config(config, quantization="mxfp4"),
+        )
+        params = dict(lm.named_parameters())
+        mapped = lm.hf_to_vllm_mapper.apply(
+            (name, torch.empty(shape, dtype=dtypes[dtype]))
+            for name, (dtype, shape) in released.items()
+        )
+        seen = set()
+        for (source, _), (name, tensor) in zip(released.items(), mapped):
+            if source.endswith(model._IN_OUT_SUFFIXES):
+                tensor = tensor.t()
+            assert name in params, f"{source} -> {name} is not a parameter"
+            assert tensor.shape == params[name].shape, source
+            assert tensor.dtype == params[name].dtype or source.endswith(
+                ".gate_kernel"
+            ), source
+            assert lm.is_stacked_expert_weight(source) == (
+                tensor.dim() == 3 and tensor.shape[0] == config.num_experts
+            ), source
+            seen.add(name)
+    assert seen == set(params)
+    assert len(seen) == len(released) == 1275
+
+
+def test_mxfp4_unpack_and_e8m0_scale_match_dequant():
+    """K-major FP4 unpack + E8M0->FP32 kernel scales match CPU reference dequant."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import unpack_fp4_to_e2m1
+    from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
+    from vllm_torchtpu.models.ergo.moe import _mxfp4_to_kernel_scale
+
+    rng = torch.Generator().manual_seed(83)
+    packed_u8, scale_u8 = _mxfp4_random_tensor(4, 32, 64, rng)
+    # Include byte 0 (subnormal 2**-127) in scale edge cases.
+    scale_u8[0, 0, 0] = 0
+
+    expected = dequantize_mxfp4_packed(
+        packed_u8, scale_u8, axis=-1, out_dtype=torch.float32
+    ).transpose(1, 2)
+    with jax.default_device(jax.devices("cpu")[0]):
+        kmajor_fp4 = jax.device_get(unpack_fp4_to_e2m1(jnp.asarray(packed_u8.numpy())))
+    scale_4d = _mxfp4_to_kernel_scale(scale_u8)
+    assert scale_4d.shape == (4, 64 // 32, 1, 32)
+    actual = (
+        torch.from_numpy(kmajor_fp4.astype("float32")).reshape(4, 2, 32, 32) * scale_4d
+    ).reshape(4, 64, 32)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("sliced", [False, True], ids=["full_stack", "local_rows"])
+def test_ep_rank_loads_and_runs_only_its_mxfp4_experts(sliced):
+    """EP rank slices MXFP4 weights and E8M0 scales and masks non-local experts."""
+    from vllm_torchtpu.models.ergo.moe import ErgoRoutedExperts
+
+    config, ep = _tiny_config(hidden_size=32, moe_intermediate_size=32), 4
+    ckpt, ref_ckpt = _mxfp4_checkpoint(config, torch.bfloat16, seed=85)
+    prefix = "layers.1.feed_forward."
+    tensors = {
+        k.removeprefix(prefix): v for k, v in ckpt.items() if k.startswith(prefix)
+    }
+    ref_tensors = {
+        k.removeprefix(prefix): v for k, v in ref_ckpt.items() if k.startswith(prefix)
+    }
+    x = torch.randn(5, 32, generator=torch.Generator().manual_seed(86)).bfloat16()
+    ids = torch.tensor([[0, 7], [3, 2], [5, 5], [6, 1], [4, 0]])
+    expected = _reference_rows(x, ids, ref_tensors)
+    count = config.num_experts // ep
+    for rank in range(ep):
+        experts = ErgoRoutedExperts(
+            config, torch.bfloat16, ep_size=ep, ep_rank=rank, quantization="mxfp4"
+        )
+        start = rank * count
+        assert experts.up_proj.shape == (count, 32, 16)
+        assert experts.up_proj_scale.shape == (count, 32, 1)
+        names = ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale")
+        stack = {n: tensors[n] for n in names}
+        if sliced:
+            stack = {k: v[start : start + count] for k, v in stack.items()}
+        assert experts.load_weights(stack.items()) == set(names)
+        owned = (ids >= start) & (ids < start + count)
+        rows = experts(x, torch.ones(ids.shape), ids)
+        torch.testing.assert_close(
+            rows, expected.masked_fill(~owned[..., None], 0), rtol=0, atol=0
+        )
+
+
+def test_safetensors_ep_slicing_covers_mxfp4_weights_and_scales(tmp_path, monkeypatch):
+    """Safetensors EP slicing trims up/down_proj and their _scale tensors alike."""
+    from safetensors.torch import save_file
+
+    from vllm_torchtpu import model_loader_patches
+    from vllm_torchtpu.models.ergo.model import ErgoForCausalLM
+
+    rng = torch.Generator().manual_seed(87)
+    up_u8, up_s = _mxfp4_random_tensor(8, 32, 64, rng)
+    down_u8, down_s = _mxfp4_random_tensor(8, 64, 32, rng)
+    tensors = {
+        "layers.1.feed_forward.up_proj": up_u8,
+        "layers.1.feed_forward.up_proj_scale": up_s,
+        "layers.1.feed_forward.down_proj": down_u8,
+        "layers.1.feed_forward.down_proj_scale": down_s,
+        "layers.1.feed_forward.expert_output_norm.scale": torch.ones(8, 64),
+    }
+    shard = str(tmp_path / "model-00001-of-00001.safetensors")
+    save_file(tensors, shard)
+    monkeypatch.setattr(
+        model_loader_patches,
+        "_stacked_expert_predicate",
+        ErgoForCausalLM.is_stacked_expert_weight,
+    )
+    loaded = dict(
+        model_loader_patches._iter_local_expert_rows([shard], local_expert_ids={2, 3})
+    )
+    for k in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale"):
+        full_k = f"layers.1.feed_forward.{k}"
+        assert torch.equal(loaded[full_k], tensors[full_k][2:4])
+    assert torch.equal(
+        loaded["layers.1.feed_forward.expert_output_norm.scale"],
+        tensors["layers.1.feed_forward.expert_output_norm.scale"],
+    )

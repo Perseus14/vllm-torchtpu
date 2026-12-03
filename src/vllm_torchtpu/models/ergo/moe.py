@@ -39,6 +39,7 @@ import inspect
 from collections.abc import Iterable, Sequence
 from typing import Any, cast
 
+import jax.numpy as jnp
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -66,11 +67,17 @@ from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
 )
 from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
+    load_kmajor_fp4,
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedLinearMethod,
+)
+from vllm_torchtpu.layers.core.quantization import (
+    MXFP4_BLOCK_SIZE,
+    dequantize_mxfp4_packed,
+    e8m0_to_fp32_bits,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
@@ -127,6 +134,12 @@ def reference_expert_rows(
     return rows.masked_fill(~owned[..., None], 0)
 
 
+def _mxfp4_to_kernel_scale(scale_u8: torch.Tensor) -> torch.Tensor:
+    """Decode E8M0 [E, out, blocks] -> FP32 [E, blocks, 1, out] for gmm_v2."""
+    scale_f32 = e8m0_to_fp32_bits(scale_u8).transpose(-1, -2).contiguous()
+    return utils.fresh_buffer(scale_f32.unsqueeze(-2))
+
+
 class ErgoRoutedExperts(nn.Module):
     """This EP rank's routed experts, in the checkpoint's stacked layout."""
 
@@ -137,8 +150,14 @@ class ErgoRoutedExperts(nn.Module):
         *,
         ep_size: int,
         ep_rank: int,
+        quantization: str | None = None,
     ):
         super().__init__()
+        if quantization not in (None, "mxfp4"):
+            raise NotImplementedError(
+                f"Ergo routed experts support BF16 and MXFP4 only, got {quantization!r}"
+            )
+        self.is_mxfp4 = quantization == "mxfp4"
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.use_ep = ep_size > 1
@@ -147,24 +166,47 @@ class ErgoRoutedExperts(nn.Module):
         # fused_moe_func maps global to local ids by subtracting the first one.
         assert list(owned) == list(range(owned[0], owned[-1] + 1))
         self.first_expert = owned[0]
-        self.up_proj = nn.Parameter(
-            torch.empty(
-                len(owned),
-                config.hidden_size,
-                config.moe_intermediate_size,
-                dtype=dtype,
-            ),
-            requires_grad=False,
-        )
-        self.down_proj = nn.Parameter(
-            torch.empty(
-                len(owned),
-                config.moe_intermediate_size,
-                config.hidden_size,
-                dtype=dtype,
-            ),
-            requires_grad=False,
-        )
+        local_experts = len(owned)
+        hidden, inter = config.hidden_size, config.moe_intermediate_size
+        if self.is_mxfp4:
+            if hidden % MXFP4_BLOCK_SIZE or inter % MXFP4_BLOCK_SIZE:
+                raise ValueError(
+                    f"MXFP4 Ergo experts require hidden_size ({hidden}) and "
+                    f"moe_intermediate_size ({inter}) divisible by "
+                    f"{MXFP4_BLOCK_SIZE}"
+                )
+            # Released MXFP4 layout: [E, out, in/2] U8 packed + [E, out, in/32] E8M0.
+            self.up_proj = nn.Parameter(
+                torch.empty(local_experts, inter, hidden // 2, dtype=torch.uint8),
+                requires_grad=False,
+            )
+            self.down_proj = nn.Parameter(
+                torch.empty(local_experts, hidden, inter // 2, dtype=torch.uint8),
+                requires_grad=False,
+            )
+            self.up_proj_scale = nn.Parameter(
+                torch.empty(
+                    local_experts, inter, hidden // MXFP4_BLOCK_SIZE, dtype=torch.uint8
+                ),
+                requires_grad=False,
+            )
+            self.down_proj_scale = nn.Parameter(
+                torch.empty(
+                    local_experts, hidden, inter // MXFP4_BLOCK_SIZE, dtype=torch.uint8
+                ),
+                requires_grad=False,
+            )
+        else:
+            self.up_proj = nn.Parameter(
+                torch.empty(local_experts, hidden, inter, dtype=dtype),
+                requires_grad=False,
+            )
+            self.down_proj = nn.Parameter(
+                torch.empty(local_experts, inter, hidden, dtype=dtype),
+                requires_grad=False,
+            )
+            self.register_parameter("up_proj_scale", None)
+            self.register_parameter("down_proj_scale", None)
         # Real tensor data rather than a Python int, so that every EP rank
         # compiles the same program (see register_experts_start_buffer).
         self.register_buffer(
@@ -179,13 +221,14 @@ class ErgoRoutedExperts(nn.Module):
             topk=self.top_k,
             activation=_ACTIVATION,
             use_ep=self.use_ep,
+            rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
             topk_weights_float32=self.topk_weights_float32,
             return_rows=True,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Loads stacked ``[experts, in, out]`` tensors holding either every
-        expert or, when the loader read only this rank's rows, the local ones."""
+        """Loads stacked expert tensors holding either every expert or, when
+        the loader read only this rank's rows, the local ones."""
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, tensor in weights:
@@ -206,20 +249,58 @@ class ErgoRoutedExperts(nn.Module):
             loaded.add(name)
         return loaded
 
+    def process_weights_after_loading(self) -> None:
+        """Convert loaded MXFP4 checkpoint weights/scales into gmm_v2 layout."""
+        if not self.is_mxfp4 or self.up_proj.dtype != torch.uint8:
+            return
+        if self.up_proj.device.type != "tpu":
+            return
+        up_scale_param = cast(nn.Parameter, self.up_proj_scale)
+        down_scale_param = cast(nn.Parameter, self.down_proj_scale)
+        up_weight = load_kmajor_fp4(utils.fresh_buffer(self.up_proj.data))
+        down_weight = load_kmajor_fp4(utils.fresh_buffer(self.down_proj.data))
+        up_scale = _mxfp4_to_kernel_scale(up_scale_param.data)
+        down_scale = _mxfp4_to_kernel_scale(down_scale_param.data)
+        self.up_proj = nn.Parameter(up_weight, requires_grad=False)
+        self.down_proj = nn.Parameter(down_weight, requires_grad=False)
+        self.up_proj_scale = nn.Parameter(up_scale, requires_grad=False)
+        self.down_proj_scale = nn.Parameter(down_scale, requires_grad=False)
+        utils.synchronize_tensors(
+            [
+                self.up_proj.data,
+                self.down_proj.data,
+                self.up_proj_scale.data,
+                self.down_proj_scale.data,
+            ]
+        )
+
     def forward(
         self, x: torch.Tensor, weights: torch.Tensor, expert_ids: torch.Tensor
     ) -> torch.Tensor:
         """Unweighted ``[tokens, top_k, hidden]`` rows of this rank's experts."""
         if x.device.type != "tpu":
-            return reference_expert_rows(
-                x, expert_ids, self.up_proj, self.down_proj, self.first_expert
-            )
+            if self.is_mxfp4:
+                up = dequantize_mxfp4_packed(
+                    self.up_proj,
+                    cast(nn.Parameter, self.up_proj_scale),
+                    axis=-1,
+                    out_dtype=x.dtype,
+                ).transpose(1, 2)
+                down = dequantize_mxfp4_packed(
+                    self.down_proj,
+                    cast(nn.Parameter, self.down_proj_scale),
+                    axis=-1,
+                    out_dtype=x.dtype,
+                ).transpose(1, 2)
+            else:
+                up, down = self.up_proj, self.down_proj
+            return reference_expert_rows(x, expert_ids, up, down, self.first_expert)
         return fused_moe_gmm(
             x,
             self.up_proj,
             self.down_proj,
-            None,
-            None,
+            self.up_proj_scale,
+            self.down_proj_scale,
             None,
             None,
             weights,
@@ -227,6 +308,7 @@ class ErgoRoutedExperts(nn.Module):
             cast(torch.Tensor, self.experts_start) if self.use_ep else None,
             topk=self.top_k,
             activation=_ACTIVATION,
+            rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
             topk_weights_float32=self.topk_weights_float32,
             return_rows=True,
         )
@@ -356,6 +438,7 @@ class ErgoMoE(nn.Module):
         prefix: str,
         *,
         use_ep: bool,
+        quantization: str | None = None,
     ):
         super().__init__()
         self.tp_size = tp_size = get_tensor_model_parallel_world_size()
@@ -405,6 +488,7 @@ class ErgoMoE(nn.Module):
             dtype,
             ep_size=tp_size * dp_size if use_ep else 1,
             ep_rank=ep_rank if use_ep else 0,
+            quantization=quantization,
         )
         self.expert_output_norm = ErgoExpertOutputNorm(
             config.num_experts, config.hidden_size, config.rms_norm_eps

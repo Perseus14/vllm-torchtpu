@@ -63,8 +63,13 @@ from .moe import ErgoMLP, ErgoMoE
 
 # Checkpoint tensors stored [in_features, out_features].
 _IN_OUT_SUFFIXES = (".gate_kernel", ".shared_up_proj", ".shared_down_proj")
-# Stacked [experts, in, out] tensors of the routed experts.
-_STACKED_EXPERT_SUFFIXES = (".feed_forward.up_proj", ".feed_forward.down_proj")
+# Stacked [experts, ...] tensors of the routed experts and their block scales.
+_STACKED_EXPERT_SUFFIXES = (
+    ".feed_forward.up_proj",
+    ".feed_forward.down_proj",
+    ".feed_forward.up_proj_scale",
+    ".feed_forward.down_proj_scale",
+)
 
 
 class ErgoAttention(nn.Module):
@@ -164,6 +169,7 @@ class ErgoDecoderLayer(nn.Module):
                 self.dtype,
                 f"{prefix}.feed_forward",
                 use_ep=vllm_config.parallel_config.enable_expert_parallel,
+                quantization=vllm_config.model_config.quantization,
             )
         else:
             self.feed_forward = ErgoMLP(config, f"{prefix}.feed_forward")
@@ -243,6 +249,8 @@ class ErgoForCausalLM(nn.Module):
             ".shared_down_proj": ".shared_down_proj.weight",
             ".feed_forward.up_proj": ".feed_forward.experts.up_proj",
             ".feed_forward.down_proj": ".feed_forward.experts.down_proj",
+            ".feed_forward.up_proj_scale": ".feed_forward.experts.up_proj_scale",
+            ".feed_forward.down_proj_scale": ".feed_forward.experts.down_proj_scale",
         },
     )
 
@@ -283,12 +291,11 @@ class ErgoForCausalLM(nn.Module):
                 "Ergo TPU expects per-expert output norms and no latent MoE "
                 "projection (moe_expert_output_rms_norm=true, moe_latent_size=0)"
             )
-        if vllm_config.model_config.quantization is not None:
-            # TODO: Serve the MXFP4 and MXFP8 checkpoints (Amazon-FMR/Ergo,
-            # Amazon-FMR/Ergo-mxfp8), whose experts carry block scales.
+        quant = vllm_config.model_config.quantization
+        if quant not in (None, "mxfp4"):
             raise NotImplementedError(
-                "Ergo TPU serves the BF16 checkpoint only, got quantization="
-                f"{vllm_config.model_config.quantization}"
+                "Ergo TPU serves the BF16 and MXFP4 checkpoints only, got "
+                f"quantization={quant}"
             )
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
         self.lm_head = ParallelLMHead(
