@@ -41,13 +41,14 @@ class TPUQwen3DSparkModel(Qwen3DSparkModel):
         promote_dspark_config(
             vllm_config.speculative_config.draft_model_config.hf_config
         )
+        # @support_torch_compile keys the on-disk compile cache on self.prefix
+        # during super().__init__.
+        self.prefix = prefix
         super().__init__(
             vllm_config=vllm_config,
             start_layer_id=start_layer_id,
             prefix=prefix,
         )
-        # @support_torch_compile keys the on-disk compile cache on self.prefix.
-        self.prefix = prefix
 
     def _build_context_kv_buffers(
         self,

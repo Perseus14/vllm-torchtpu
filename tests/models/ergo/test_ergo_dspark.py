@@ -506,3 +506,38 @@ def test_released_ergo_dspark_tensors_map_onto_model(dist_ctx, monkeypatch):
             param_name = f"model.{name}"
             assert param_name in params, f"{name} -> {param_name} missing"
             assert params[param_name].shape == shape, (name, params[param_name].shape)
+
+
+def test_tpu_qwen3_dspark_sets_compile_prefix_before_wrapper_init(
+    dist_ctx, monkeypatch, caplog
+):
+    """TPUQwen3DSparkModel sets self.prefix before super().__init__."""
+    import logging
+
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
+    from vllm_torchtpu.models.vllm.qwen3_dspark import TPUQwen3DSparkForCausalLM
+
+    _patch_vllm_compile_prefix_isolation()
+    monkeypatch.setattr(qwen3_dflash, "Attention", _EagerAttention)
+
+    target_hf = _target_hf_config(full_size=False)
+    draft_hf = _draft_hf_config(full_size=False)
+    vllm_cfg = _make_vllm_config(target_hf, draft_hf)
+    vllm_cfg.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        custom_ops=["none"],
+    )
+
+    with (
+        caplog.at_level(logging.WARNING),
+        set_current_vllm_config(vllm_cfg),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        draft = TPUQwen3DSparkForCausalLM(vllm_config=vllm_cfg, prefix="draft_head")
+
+    assert draft.model.prefix == "draft_head.model"
+    assert draft.model._compile_prefix == "draft_head.model"
+    assert not any("compile_prefix isolation" in rec.message for rec in caplog.records)
