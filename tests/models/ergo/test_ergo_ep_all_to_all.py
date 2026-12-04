@@ -229,7 +229,6 @@ def test_prebuild_ergo_ep_all_to_all_wires_mesh_and_rank(monkeypatch):
     monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
     monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 2)
     monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 2, 1, 3))
-    monkeypatch.setattr(a2a_ops, "ep_token_replica_groups", lambda: ((0, 2), (1, 3)))
     monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
     monkeypatch.setattr(a2a_ops, "_OPS", {})
     monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
@@ -241,8 +240,6 @@ def test_prebuild_ergo_ep_all_to_all_wires_mesh_and_rank(monkeypatch):
         rhs_quant_dtype=None,
         topk_weights_float32=False,
         expert_output_norm_eps=1e-6,
-        shared_output_norm_eps=1e-6,
-        tp_size=2,
         has_scales=False,
         device=torch.device("cpu"),
     )
@@ -250,7 +247,7 @@ def test_prebuild_ergo_ep_all_to_all_wires_mesh_and_rank(monkeypatch):
     op, rank_buf = built
     assert rank_buf.tolist() == [[2]]
     assert captured["mesh"] is fake_mesh
-    assert len(captured["in_specs"]) == 11
+    assert len(captured["in_specs"]) == 7
     fake_out = captured["fake_fn"](torch.empty((3, 32), dtype=torch.bfloat16))
     assert fake_out.shape == (3, 32) and fake_out.dtype == torch.bfloat16
 
@@ -486,15 +483,13 @@ def test_ergo_moe_ep_all_to_all_parity_with_ag_rs(
 
 
 def _run_jax_shard_map_case(
-    tp: int,
-    dp: int,
+    ep: int,
     num_experts: int,
-    tokens: int,
+    t_shard: int,
     topk: int,
     mesh_order: tuple[int, ...] | None,
     use_mxfp4: bool,
 ):
-    ep = tp * dp
     devices = jax.devices("cpu")
     if len(devices) < ep:
         flags = [
@@ -517,10 +512,9 @@ def _run_jax_shard_map_case(
             [
                 sys.executable,
                 __file__,
-                str(tp),
-                str(dp),
+                str(ep),
                 str(num_experts),
-                str(tokens),
+                str(t_shard),
                 str(topk),
                 order_arg,
                 str(int(use_mxfp4)),
@@ -536,40 +530,25 @@ def _run_jax_shard_map_case(
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    hidden, inter, shared_inter = 32, 32, 24
+    hidden, inter = 32, 32
     e_local = num_experts // ep
-    t_shard = (tokens + tp - 1) // tp
-    rng = torch.Generator().manual_seed(400 + ep + tp + int(use_mxfp4))
+    rng = torch.Generator().manual_seed(400 + ep + int(use_mxfp4))
 
-    x_dp = (torch.randn(dp, tokens, hidden, generator=rng) / 2).bfloat16()
-    # Select distinct experts per token on each rank; mask padding tokens if any.
+    x_all = (torch.randn(ep, t_shard, hidden, generator=rng) / 2).bfloat16()
+    # Select distinct experts per token, plus leave one masked token on last rank.
     scores = torch.rand(ep, t_shard, num_experts, generator=rng)
     topk_vals, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_weights = torch.softmax(topk_vals, dim=-1).bfloat16().float()
-    for r_idx in range(ep):
-        tp_rank = r_idx % tp
-        for local_t in range(t_shard):
-            global_t = tp_rank * t_shard + local_t
-            if global_t >= tokens:
-                topk_ids[r_idx, local_t] = -1
-                topk_weights[r_idx, local_t] = 0.0
-    if tp == 1 and t_shard > 1:
+    if t_shard > 1:
         topk_ids[-1, -1] = -1
         topk_weights[-1, -1] = 0.0
-
-    # Sharded TP weights for shared_expert:
-    # up [hidden, inter_tp], down [inter_tp, hidden].
-    inter_tp = shared_inter // tp
-    shared_up_full = (torch.randn(hidden, shared_inter, generator=rng) / 8).bfloat16()
-    shared_down_full = (torch.randn(shared_inter, hidden, generator=rng) / 8).bfloat16()
-    shared_norm_scale = (1.0 + 0.1 * torch.randn(hidden, generator=rng)).float()
 
     expert_scale = (1.0 + 0.1 * torch.randn(num_experts, hidden, generator=rng)).float()
     if use_mxfp4:
         config = _tiny_config(
             hidden_size=hidden,
             moe_intermediate_size=inter,
-            shared_intermediate_size=shared_inter,
+            shared_intermediate_size=24,
             num_experts=num_experts,
             num_experts_per_tok=topk,
         )
@@ -597,64 +576,24 @@ def _run_jax_shard_map_case(
         ).bfloat16()
         w1_s_torch = w2_s_torch = None
 
-    # Build per-EP-rank x_shard, x_full, shared weights, and reference output.
-    x_shards_by_ep = []
-    x_full_by_ep = []
-    su_by_ep = []
-    sd_by_ep = []
-    expected_dp = []
-    for dp_r in range(dp):
-        xd = x_dp[dp_r]
-        pad_rows = t_shard * tp - tokens
-        x_pad = torch.nn.functional.pad(xd, (0, 0, 0, pad_rows)) if pad_rows else xd
-        shards = x_pad.reshape(tp, t_shard, hidden)
-        for tp_r in range(tp):
-            x_shards_by_ep.append(shards[tp_r])
-            x_full_by_ep.append(xd)
-            su_by_ep.append(shared_up_full[:, tp_r * inter_tp : (tp_r + 1) * inter_tp])
-            sd_by_ep.append(
-                shared_down_full[tp_r * inter_tp : (tp_r + 1) * inter_tp, :]
-            )
-
-        # Reference routed + shared for this DP group.
-        w_dp = topk_weights[dp_r * tp : (dp_r + 1) * tp].reshape(tp * t_shard, topk)[
-            :tokens
-        ]
-        id_dp = topk_ids[dp_r * tp : (dp_r + 1) * tp].reshape(tp * t_shard, topk)[
-            :tokens
-        ]
-        routed_ref = moe_module.reference_compact_norm_moe(
-            xd, w_dp, id_dp, w1_ref_torch, w2_ref_torch, 0, expert_scale, 1e-6
-        )
-        shared_act = torch.square(torch.relu(torch.matmul(xd, shared_up_full)))
-        shared_sum = torch.matmul(shared_act, shared_down_full)
-        shared_rms = shared_sum.float() * torch.rsqrt(
-            shared_sum.float().square().mean(dim=-1, keepdim=True) + 1e-6
-        )
-        shared_ref = (shared_rms * shared_norm_scale).to(torch.bfloat16)
-        expected_dp.append((routed_ref + shared_ref).to(torch.bfloat16))
-
-    expected = torch.stack(expected_dp, dim=0)
+    expected = moe_module.reference_compact_norm_moe(
+        x_all.reshape(ep * t_shard, hidden),
+        topk_weights.reshape(ep * t_shard, topk),
+        topk_ids.reshape(ep * t_shard, topk),
+        w1_ref_torch,
+        w2_ref_torch,
+        0,
+        expert_scale,
+        1e-6,
+    ).reshape(ep, t_shard, hidden)
 
     order = tuple(range(ep)) if mesh_order is None else mesh_order
-    # Arrange weights/inputs in mesh index order: mesh idx m owns EP rank order[m].
-    perm_ep = list(order)
+    # Arrange weights in mesh index order: mesh idx m owns EP rank order[m].
     perm_e = torch.tensor(
         [ep_r * e_local + le for ep_r in order for le in range(e_local)],
         dtype=torch.long,
     )
     expert_to_slot = a2a_ops.build_expert_to_slot_map(ep, num_experts, order)
-    if tp > 1:
-        ep_to_mesh = [0] * ep
-        for m_idx, ep_r in enumerate(order):
-            ep_to_mesh[ep_r] = m_idx
-        tp_replica_groups: tuple[tuple[int, ...], ...] | None = tuple(
-            tuple(ep_to_mesh[dp_r * tp + tp_r] for tp_r in range(tp))
-            for dp_r in range(dp)
-        )
-    else:
-        tp_replica_groups = None
-
     mesh = Mesh(np.array(devices[:ep]), (a2a_ops.EP_AXIS_NAME,))
     sharding = NamedSharding(mesh, P(a2a_ops.EP_AXIS_NAME))
 
@@ -664,16 +603,7 @@ def _run_jax_shard_map_case(
         )
         return jax.device_put(arr, sharding)
 
-    x_full_j = to_sharded(
-        torch.cat([x_full_by_ep[e] for e in perm_ep], dim=0), jnp.bfloat16
-    )
-    x_shard_j = to_sharded(
-        torch.cat([x_shards_by_ep[e] for e in perm_ep], dim=0), jnp.bfloat16
-    )
-    su_j = to_sharded(torch.cat([su_by_ep[e] for e in perm_ep], dim=0), jnp.bfloat16)
-    sd_j = to_sharded(torch.cat([sd_by_ep[e] for e in perm_ep], dim=0), jnp.bfloat16)
-    sns_j = to_sharded(shared_norm_scale.repeat(ep), jnp.float32)
-
+    x_j = to_sharded(x_all.reshape(ep * t_shard, hidden), jnp.bfloat16)
     if use_mxfp4:
         w1_j = jax.device_put(
             fused_moe_gmm.unpack_fp4_to_e2m1(
@@ -696,8 +626,8 @@ def _run_jax_shard_map_case(
     w2s_j = (
         to_sharded(w2_s_torch[perm_e], jnp.float32) if w2_s_torch is not None else None
     )
-    tw_j = to_sharded(topk_weights[perm_ep].reshape(ep * t_shard, topk), jnp.float32)
-    ti_j = to_sharded(topk_ids[perm_ep].reshape(ep * t_shard, topk), jnp.int32)
+    tw_j = to_sharded(topk_weights.reshape(ep * t_shard, topk), jnp.float32)
+    ti_j = to_sharded(topk_ids.reshape(ep * t_shard, topk), jnp.int32)
     eos_j = to_sharded(expert_scale[perm_e], jnp.float32)
     rank_j = jax.device_put(jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1), sharding)
 
@@ -717,44 +647,21 @@ def _run_jax_shard_map_case(
                 rhs_quant_dtype=jnp.float4_e2m1fn if use_mxfp4 else None,
                 topk_weights_float32=False,
                 expert_output_norm_eps=1e-6,
-                shared_output_norm_eps=1e-6,
-                tp_replica_groups=tp_replica_groups,
             )
-        )(
-            x_full_j,
-            x_shard_j,
-            w1_j,
-            w2_j,
-            w1s_j,
-            w2s_j,
-            tw_j,
-            ti_j,
-            eos_j,
-            su_j,
-            sd_j,
-            sns_j,
-            rank_j,
-        )
+        )(x_j, w1_j, w2_j, w1s_j, w2s_j, tw_j, ti_j, eos_j, rank_j)
         actual_np = np.asarray(jax.device_get(actual_j), dtype=np.float32)
 
-    actual_by_mesh = (
-        torch.from_numpy(actual_np).to(torch.bfloat16).reshape(ep, tokens, hidden)
-    )
-    for m_idx, ep_r in enumerate(order):
-        dp_r = ep_r // tp
-        torch.testing.assert_close(
-            actual_by_mesh[m_idx], expected[dp_r], rtol=2e-2, atol=2**-4
-        )
+    actual = torch.from_numpy(actual_np).to(torch.bfloat16).reshape(ep, t_shard, hidden)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2**-4)
 
 
 @pytest.mark.parametrize(
-    ("tp", "dp", "num_experts", "tokens", "topk", "mesh_order", "use_mxfp4"),
+    ("ep", "num_experts", "t_shard", "topk", "mesh_order", "use_mxfp4"),
     [
-        (1, 2, 8, 3, 2, None, False),
-        (2, 1, 8, 5, 2, (1, 0), True),
-        (2, 2, 16, 3, 4, (2, 0, 3, 1), False),
+        (2, 8, 3, 2, None, False),
+        (2, 8, 3, 2, (1, 0), True),
+        (4, 16, 2, 4, (2, 0, 3, 1), False),
         (
-            1,
             32,
             32,
             2,
@@ -762,37 +669,37 @@ def _run_jax_shard_map_case(
             tuple(reversed(range(32))),
             False,
         ),  # E_local=1 + reversed mesh
-        (4, 8, 256, 5, 8, None, True),
+        (32, 256, 2, 8, None, True),
     ],
     ids=[
-        "jax_ep2_tp1x2_bf16",
-        "jax_ep2_tp2x1_permuted_nondiv_mxfp4",
-        "jax_ep4_tp2x2_permuted_nondiv_bf16",
+        "jax_ep2_bf16",
+        "jax_ep2_permuted_mxfp4",
+        "jax_ep4_permuted_bf16",
         "jax_ep32_elocal1_reversed_bf16",
-        "jax_ep32_tp4x8_e256_nondiv_mxfp4",
+        "jax_ep32_e256_mxfp4",
     ],
 )
 def test_jax_shard_map_ergo_ep_all_to_all_parity(
-    tp: int,
-    dp: int,
+    ep: int,
     num_experts: int,
-    tokens: int,
+    t_shard: int,
     topk: int,
     mesh_order: tuple[int, ...] | None,
     use_mxfp4: bool,
 ):
-    """Real JAX ``shard_map`` A2A + in-graph shared expert matches reference."""
-    _run_jax_shard_map_case(tp, dp, num_experts, tokens, topk, mesh_order, use_mxfp4)
+    """Real JAX ``shard_map`` A2A + permuted mesh + E_local=1 matches reference."""
+    _run_jax_shard_map_case(ep, num_experts, t_shard, topk, mesh_order, use_mxfp4)
 
 
+@pytest.mark.parametrize("m_rows", [512, 1024])
 @pytest.mark.parametrize("valid_count", [0, 1, 130, 512])
 @pytest.mark.parametrize("e_local", [1, 8])
 def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
-    valid_count: int, e_local: int
+    m_rows: int, valid_count: int, e_local: int
 ):
-    """Tiled prefix helpers match full-buffer math on ``[0:valid_count)`` cleanly."""
-    m_rows, cols = 512, 32  # > _PREFIX_TILE_M (128) and divisible by 128
-    rng = np.random.default_rng(700 + valid_count + e_local)
+    """Prefix helpers skip tiling at ``m<=512`` and match on ``[0:valid_count)``."""
+    cols = 32
+    rng = np.random.default_rng(700 + m_rows + valid_count + e_local)
     raw = jnp.asarray(
         rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
     ).astype(jnp.bfloat16)
@@ -800,11 +707,11 @@ def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
     tail_mask = jnp.arange(m_rows)[:, None] < valid_count
     poisoned = jnp.where(tail_mask, raw, jnp.nan)
 
-    act_tiled = jax.jit(a2a_ops._apply_relu2_prefix)(poisoned, jnp.int32(valid_count))
+    act_out = jax.jit(a2a_ops._apply_relu2_prefix)(poisoned, jnp.int32(valid_count))
     act_ref = jnp.square(jax.nn.relu(raw.astype(jnp.float32))).astype(jnp.bfloat16)
     if valid_count > 0:
         np.testing.assert_array_equal(
-            np.asarray(act_tiled[:valid_count].astype(jnp.float32)),
+            np.asarray(act_out[:valid_count].astype(jnp.float32)),
             np.asarray(act_ref[:valid_count].astype(jnp.float32)),
         )
 
@@ -818,7 +725,7 @@ def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
         (1.0 + 0.1 * rng.normal(size=(e_local, cols))).astype(np.float32)
     )
 
-    norm_tiled = jax.jit(
+    norm_out = jax.jit(
         lambda r, gs, s: a2a_ops._apply_expert_output_norm(
             r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
         )
@@ -836,14 +743,37 @@ def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
     )
     if valid_count > 0:
         np.testing.assert_array_equal(
-            np.asarray(norm_tiled[:valid_count].astype(jnp.float32)),
+            np.asarray(norm_out[:valid_count].astype(jnp.float32)),
             np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
         )
     # Check padded slots inside the last active tile are zeroed (not NaN).
     active_tiles_end = ((valid_count + 127) // 128) * 128
     if active_tiles_end > valid_count:
-        tail = np.asarray(norm_tiled[valid_count:active_tiles_end].astype(jnp.float32))
+        tail = np.asarray(norm_out[valid_count:active_tiles_end].astype(jnp.float32))
         assert np.all(tail == 0.0)
+
+
+def test_prefix_threshold_tpu_export_gates_while_loop():
+    """``m<=512`` (T=16) emits flat ops; ``m>512`` (T>=32) emits ``stablehlo.while``."""
+    for m_rows, expect_while in [(512, False), (1024, True)]:
+        exp_relu = jax.export.export(a2a_ops._apply_relu2_prefix, platforms=["tpu"])(
+            jax.ShapeDtypeStruct((m_rows, 32), jnp.bfloat16),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        )
+        exp_norm = jax.export.export(
+            jax.jit(
+                lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+                    r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((m_rows, 32), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8,), jnp.int32),
+            jax.ShapeDtypeStruct((8, 32), jnp.float32),
+        )
+        assert ("stablehlo.while" in exp_relu.mlir_module()) is expect_while
+        assert ("stablehlo.while" in exp_norm.mlir_module()) is expect_while
 
 
 def test_cpu_ep_all_to_all_gloo_multiprocessing(tmp_path):
@@ -943,15 +873,12 @@ def _gloo_worker(rank: int, store_file: str, config, tensors, x, out_q):
 
 
 if __name__ == "__main__":
-    tp_arg = int(sys.argv[1])
-    dp_arg = int(sys.argv[2])
-    n_exp_arg = int(sys.argv[3])
-    tok_arg = int(sys.argv[4])
-    k_arg = int(sys.argv[5])
+    ep_arg = int(sys.argv[1])
+    n_exp_arg = int(sys.argv[2])
+    t_arg = int(sys.argv[3])
+    k_arg = int(sys.argv[4])
     order_arg = (
-        None if sys.argv[6] == "none" else tuple(map(int, sys.argv[6].split(",")))
+        None if sys.argv[5] == "none" else tuple(map(int, sys.argv[5].split(",")))
     )
-    mxfp4_arg = bool(int(sys.argv[7]))
-    _run_jax_shard_map_case(
-        tp_arg, dp_arg, n_exp_arg, tok_arg, k_arg, order_arg, mxfp4_arg
-    )
+    mxfp4_arg = bool(int(sys.argv[6]))
+    _run_jax_shard_map_case(ep_arg, n_exp_arg, t_arg, k_arg, order_arg, mxfp4_arg)
