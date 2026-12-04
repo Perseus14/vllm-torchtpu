@@ -38,9 +38,13 @@ logger = init_logger(__name__)
 
 ERGO_EP_A2A_OP_NAME = "pallas::ergo_ep_all_to_all"
 _PREFIX_TILE_M = 128
-# Below this capacity (e.g. T=16 where m=512), un-tiled elementwise norm/relu2
-# is faster than a lax.fori_loop; above it (T>=32, m>=1024), tiling saves ~12 ms.
+# Below this capacity (e.g. T=16 where m=512), a single-tile lax.cond avoids
+# lax.fori_loop overhead while still cutting work to 128 rows when active.
 _PREFIX_MIN_ROWS = 512
+# XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
+# T(2,128). Producing (M, 2, hidden // 2) per active tile inside norm avoids the
+# full-buffer T(8,128)->T(2,128) HBM reshape copy before combine.
+_RAGGED_A2A_CHUNK_COLS = 4096
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -126,12 +130,27 @@ def _relu2_tile_step(tile_idx: jax.Array, buf: jax.Array, *, cols: int) -> jax.A
     return lax.dynamic_update_slice(buf, act, (start, 0))
 
 
+def _relu2_full(x: jax.Array) -> jax.Array:
+    return jnp.square(jax.nn.relu(x.astype(jnp.float32))).astype(x.dtype)
+
+
+def _relu2_single_tile(x: jax.Array, *, cols: int) -> jax.Array:
+    return _relu2_tile_step(jnp.int32(0), x, cols=cols)
+
+
 @jax.jit
 def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
     """Apply ``relu(x) ** 2`` only over the valid ``[0:valid_count)`` prefix."""
     m, cols = x.shape
-    if m <= _PREFIX_MIN_ROWS or m % _PREFIX_TILE_M != 0:
-        return jnp.square(jax.nn.relu(x.astype(jnp.float32))).astype(x.dtype)
+    if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+        return _relu2_full(x)
+    if m <= _PREFIX_MIN_ROWS:
+        return lax.cond(
+            valid_count <= _PREFIX_TILE_M,
+            functools.partial(_relu2_single_tile, cols=cols),
+            _relu2_full,
+            x,
+        )
     num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
     return lax.fori_loop(
         0, num_tiles, functools.partial(_relu2_tile_step, cols=cols), x
@@ -166,8 +185,9 @@ def _norm_prefix_rows(
 
 def _norm_tile_step(
     tile_idx: jax.Array,
-    buf: jax.Array,
+    dst_buf: jax.Array,
     *,
+    src: jax.Array,
     valid_count: jax.Array,
     ends: jax.Array | None,
     expert_output_scale: jax.Array,
@@ -177,7 +197,7 @@ def _norm_tile_step(
     out_dtype: jnp.dtype,
 ) -> jax.Array:
     start = tile_idx * _PREFIX_TILE_M
-    tile = lax.dynamic_slice(buf, (start, 0), (_PREFIX_TILE_M, scale_hidden))
+    tile = lax.dynamic_slice(src, (start, 0), (_PREFIX_TILE_M, scale_hidden))
     normed_tile = _norm_prefix_rows(
         tile,
         start,
@@ -188,37 +208,32 @@ def _norm_tile_step(
         eps=eps,
         out_dtype=out_dtype,
     )
-    return lax.dynamic_update_slice(buf, normed_tile, (start, 0))
+    if dst_buf.ndim == 3:
+        split_tile = normed_tile.reshape((_PREFIX_TILE_M, 2, scale_hidden // 2))
+        return lax.dynamic_update_slice(dst_buf, split_tile, (start, 0, 0))
+    return lax.dynamic_update_slice(dst_buf, normed_tile, (start, 0))
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "out_dtype"))
-def _apply_expert_output_norm(
-    gmm2_res: jax.Array,
-    group_sizes: jax.Array,
-    expert_output_scale: jax.Array,
+def _norm_single_tile_branch(
+    operands: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array],
     *,
+    m: int,
+    e_local: int,
+    scale_hidden: int,
+    split_combine: bool,
     eps: float,
     out_dtype: jnp.dtype,
 ) -> jax.Array:
-    """Compact FP32 RMSNorm + per-expert scale over ``[0:valid_count)``."""
-    e_local, scale_hidden = expert_output_scale.shape
-    m, cols = gmm2_res.shape
-    valid_count = group_sizes.sum(dtype=jnp.int32)
-    ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
-    if m <= _PREFIX_MIN_ROWS or m % _PREFIX_TILE_M != 0 or scale_hidden != cols:
-        return _norm_prefix_rows(
-            gmm2_res[:, :scale_hidden],
-            0,
-            valid_count,
-            ends,
-            expert_output_scale,
-            e_local,
-            eps=eps,
-            out_dtype=out_dtype,
-        )
-    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
-    step = functools.partial(
-        _norm_tile_step,
+    gmm2_res, valid_count, ends, expert_output_scale = operands
+    dst_buf = (
+        jnp.empty((m, 2, scale_hidden // 2), dtype=out_dtype)
+        if split_combine
+        else gmm2_res
+    )
+    return _norm_tile_step(
+        jnp.int32(0),
+        dst_buf,
+        src=gmm2_res,
         valid_count=valid_count,
         ends=ends,
         expert_output_scale=expert_output_scale,
@@ -227,7 +242,96 @@ def _apply_expert_output_norm(
         eps=eps,
         out_dtype=out_dtype,
     )
-    return lax.fori_loop(0, num_tiles, step, gmm2_res)
+
+
+def _norm_full_branch(
+    operands: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array],
+    *,
+    m: int,
+    e_local: int,
+    scale_hidden: int,
+    split_combine: bool,
+    eps: float,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    gmm2_res, valid_count, ends, expert_output_scale = operands
+    out = _norm_prefix_rows(
+        gmm2_res[:, :scale_hidden],
+        0,
+        valid_count,
+        ends,
+        expert_output_scale,
+        e_local,
+        eps=eps,
+        out_dtype=out_dtype,
+    )
+    if split_combine:
+        return out.reshape((m, 2, scale_hidden // 2))
+    return out
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "out_dtype", "combine_chunk_cols"))
+def _apply_expert_output_norm(
+    gmm2_res: jax.Array,
+    group_sizes: jax.Array,
+    expert_output_scale: jax.Array,
+    *,
+    eps: float,
+    out_dtype: jnp.dtype,
+    combine_chunk_cols: int | None = None,
+) -> jax.Array:
+    """Compact FP32 RMSNorm + per-expert scale over ``[0:valid_count)``."""
+    e_local, scale_hidden = expert_output_scale.shape
+    m, cols = gmm2_res.shape
+    chunk_cols = (
+        _RAGGED_A2A_CHUNK_COLS if combine_chunk_cols is None else combine_chunk_cols
+    )
+    split_combine = scale_hidden == cols and cols > chunk_cols and cols % 2 == 0
+    valid_count = group_sizes.sum(dtype=jnp.int32)
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
+    if scale_hidden != cols or m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+        return _norm_full_branch(
+            (gmm2_res, valid_count, ends, expert_output_scale),
+            m=m,
+            e_local=e_local,
+            scale_hidden=scale_hidden,
+            split_combine=split_combine,
+            eps=eps,
+            out_dtype=out_dtype,
+        )
+    if m <= _PREFIX_MIN_ROWS:
+        branch_kw = dict(
+            m=m,
+            e_local=e_local,
+            scale_hidden=scale_hidden,
+            split_combine=split_combine,
+            eps=eps,
+            out_dtype=out_dtype,
+        )
+        return lax.cond(
+            valid_count <= _PREFIX_TILE_M,
+            functools.partial(_norm_single_tile_branch, **branch_kw),
+            functools.partial(_norm_full_branch, **branch_kw),
+            (gmm2_res, valid_count, ends, expert_output_scale),
+        )
+    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
+    init_buf = (
+        jnp.empty((m, 2, scale_hidden // 2), dtype=out_dtype)
+        if split_combine
+        else gmm2_res
+    )
+    step = functools.partial(
+        _norm_tile_step,
+        src=gmm2_res,
+        valid_count=valid_count,
+        ends=ends,
+        expert_output_scale=expert_output_scale,
+        e_local=e_local,
+        scale_hidden=scale_hidden,
+        eps=eps,
+        out_dtype=out_dtype,
+    )
+    return lax.fori_loop(0, num_tiles, step, init_buf)
 
 
 def ergo_ep_all_to_all_local(
@@ -344,6 +448,7 @@ def ergo_ep_all_to_all_local(
         expert_output_scale,
         eps=expert_output_norm_eps,
         out_dtype=x_shard.dtype,
+        combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
     )
 
     input_offsets_2 = (
@@ -356,13 +461,13 @@ def ergo_ep_all_to_all_local(
     ).reshape((num_experts,))
     combine_out = lax.ragged_all_to_all(
         normed,
-        jnp.empty((n_routes, hidden_size), dtype=x_shard.dtype),
+        jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
         input_offsets_2,
         recv_sizes_1,
         output_offsets_2,
         send_sizes_1,
         axis_name=axis_name,
-    )
+    ).reshape((n_routes, hidden_size))
 
     unpermuted = combine_out[inv_perm].reshape((t_shard, topk, hidden_size))
     unpermuted = jnp.where(valid_2d[:, :, None], unpermuted, 0)

@@ -754,7 +754,7 @@ def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
 
 
 def test_prefix_threshold_tpu_export_gates_while_loop():
-    """``m<=512`` (T=16) emits flat ops; ``m>512`` (T>=32) emits ``stablehlo.while``."""
+    """``m<=512`` emits flat/cond ops; ``m>512`` (T>=32) emits ``stablehlo.while``."""
     for m_rows, expect_while in [(512, False), (1024, True)]:
         exp_relu = jax.export.export(a2a_ops._apply_relu2_prefix, platforms=["tpu"])(
             jax.ShapeDtypeStruct((m_rows, 32), jnp.bfloat16),
@@ -774,6 +774,89 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         )
         assert ("stablehlo.while" in exp_relu.mlir_module()) is expect_while
         assert ("stablehlo.while" in exp_norm.mlir_module()) is expect_while
+
+    # Verify Ergo hidden_size=8192 emits (m, 2, 4096) with stablehlo.if at m=512
+    # and stablehlo.while at m=1024 (avoiding full-buffer T(8,128)->T(2,128) copy).
+    for m_rows, expect_while in [(512, False), (1024, True)]:
+        exp_norm_8k = jax.export.export(
+            jax.jit(
+                lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+                    r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((m_rows, 8192), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8,), jnp.int32),
+            jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+        )
+        mlir = exp_norm_8k.mlir_module()
+        assert f"tensor<{m_rows}x2x4096xbf16>" in mlir
+        assert ("stablehlo.while" in mlir) is expect_while
+        assert ("stablehlo.case" in mlir) is (not expect_while)
+
+
+@pytest.mark.parametrize("m_rows", [512, 1024])
+@pytest.mark.parametrize("valid_count", [0, 1, 128, 130])
+@pytest.mark.parametrize("e_local", [1, 8])
+def test_combine_chunked_norm_matches_reference_at_8192(
+    m_rows: int, valid_count: int, e_local: int
+):
+    """8192-wide norm emits ``(m, 2, 4096)`` matching flat ref with zeroed tile tail."""
+    cols = 8192
+    rng = np.random.default_rng(900 + m_rows + valid_count + e_local)
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    tail_mask = jnp.arange(m_rows)[:, None] < valid_count
+    poisoned = jnp.where(tail_mask, raw, jnp.nan)
+
+    counts = np.zeros((e_local,), dtype=np.int32)
+    if valid_count > 0:
+        base, rem = divmod(valid_count, e_local)
+        counts[:] = base
+        counts[:rem] += 1
+    group_sizes = jnp.asarray(counts, dtype=jnp.int32)
+    scale = jnp.asarray(
+        (1.0 + 0.1 * rng.normal(size=(e_local, cols))).astype(np.float32)
+    )
+
+    norm_out = jax.jit(
+        lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+            r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
+        )
+    )(poisoned, group_sizes, scale)
+    assert norm_out.shape == (m_rows, 2, 4096)
+
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
+    norm_ref = a2a_ops._norm_prefix_rows(
+        raw,
+        0,
+        jnp.int32(valid_count),
+        ends,
+        scale,
+        e_local,
+        eps=1e-6,
+        out_dtype=jnp.bfloat16,
+    )
+    flat_out = norm_out.reshape((m_rows, cols))
+    if valid_count > 0:
+        np.testing.assert_array_equal(
+            np.asarray(flat_out[:valid_count].astype(jnp.float32)),
+            np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
+        )
+    active_tiles_end = ((valid_count + 127) // 128) * 128
+    if active_tiles_end > valid_count:
+        tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
+        assert np.all(tail == 0.0)
+
+
+def test_jax_shard_map_combine_chunked_3d_parity(monkeypatch):
+    """End-to-end A2A parity when norm splits combine into ``(M, 2, H//2)``."""
+    monkeypatch.setattr(a2a_ops, "_RAGGED_A2A_CHUNK_COLS", 16)
+    _run_jax_shard_map_case(
+        ep=4, num_experts=16, t_shard=2, topk=4, mesh_order=(2, 0, 3, 1), use_mxfp4=True
+    )
 
 
 def test_cpu_ep_all_to_all_gloo_multiprocessing(tmp_path):
