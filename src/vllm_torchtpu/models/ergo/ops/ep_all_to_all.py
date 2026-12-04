@@ -90,7 +90,9 @@ def compute_a2a_routing_tables(
     perm = jnp.argsort(flat_slots, stable=True)
     inv_perm = jnp.empty_like(perm).at[perm].set(jnp.arange(n_routes, dtype=jnp.int32))
 
-    all_counts = lax.all_gather(slot_counts, axis_name=axis_name, axis=0, tiled=False)
+    all_counts = lax.all_gather(
+        slot_counts[None, :], axis_name=axis_name, axis=0, tiled=True
+    )
     all_send_offsets = jnp.cumsum(all_counts, axis=1, dtype=jnp.int32) - all_counts
 
     e_local = num_experts // ep_size

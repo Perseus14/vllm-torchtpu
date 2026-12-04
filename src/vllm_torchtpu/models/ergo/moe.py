@@ -834,6 +834,10 @@ class ErgoMoE(nn.Module):
             x_shard = x
             weights, ids = self.route(x_shard)
 
+        # Run the independent local/TP shared expert before entering the EP
+        # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.
+        shared_out = self.shared_expert(x)
+
         if x.device.type == "tpu":
             routed_shard = self._call_ep_a2a_op(x_shard, weights, ids)
         else:
@@ -845,7 +849,7 @@ class ErgoMoE(nn.Module):
             ]
         else:
             routed = routed_shard
-        return routed.to(x.dtype) + self.shared_expert(x)
+        return routed.to(x.dtype) + shared_out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_ep_all_to_all:
