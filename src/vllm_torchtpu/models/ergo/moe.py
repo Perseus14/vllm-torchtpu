@@ -72,6 +72,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
 )
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedLinearMethod,
@@ -198,6 +199,7 @@ class ErgoRoutedExperts(nn.Module):
         *,
         ep_size: int,
         ep_rank: int,
+        tp_size: int = 1,
         quantization: str | None = None,
         norm_eps: float | None = None,
     ):
@@ -209,6 +211,7 @@ class ErgoRoutedExperts(nn.Module):
         self.is_mxfp4 = quantization == "mxfp4"
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
+        self.tp_size = tp_size
         self.use_ep = ep_size > 1
         local_ids = compute_local_expert_ids(self.num_experts, ep_size, ep_rank)
         owned = range(self.num_experts) if local_ids is None else sorted(local_ids)
@@ -334,6 +337,8 @@ class ErgoRoutedExperts(nn.Module):
                 rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
                 topk_weights_float32=self.topk_weights_float32,
                 expert_output_norm_eps=self.norm_eps,
+                shared_output_norm_eps=self.norm_eps,
+                tp_size=self.tp_size,
                 has_scales=self.is_mxfp4,
                 device=self.up_proj.device,
             )
@@ -585,6 +590,7 @@ class ErgoMoE(nn.Module):
             dtype,
             ep_size=ep_size,
             ep_rank=ep_rank if use_ep else 0,
+            tp_size=tp_size if use_ep else 1,
             quantization=quantization,
             norm_eps=config.rms_norm_eps,
         )
@@ -671,6 +677,7 @@ class ErgoMoE(nn.Module):
 
     def _call_ep_a2a_op(
         self,
+        x_full: torch.Tensor,
         x_shard: torch.Tensor,
         weights: torch.Tensor,
         ids: torch.Tensor,
@@ -682,8 +689,15 @@ class ErgoMoE(nn.Module):
                 "VLLM_TPU_ERGO_EP_ALL_TO_ALL requires "
                 "ErgoRoutedExperts.process_weights_after_loading() before forward"
             )
+        shared_up_w = cast(torch.Tensor, self.shared_up_proj.weight)
+        shared_down_w = cast(torch.Tensor, self.shared_down_proj.weight)
+        if not getattr(self.shared_up_proj, WEIGHT_FLIPPED_ATTR, False):
+            shared_up_w = shared_up_w.t().contiguous()
+        if not getattr(self.shared_down_proj, WEIGHT_FLIPPED_ATTR, False):
+            shared_down_w = shared_down_w.t().contiguous()
         if self.experts.is_mxfp4:
             return op(
+                x_full,
                 x_shard,
                 self.experts.up_proj,
                 self.experts.down_proj,
@@ -692,15 +706,22 @@ class ErgoMoE(nn.Module):
                 weights,
                 ids,
                 self.expert_output_norm.scale,
+                shared_up_w,
+                shared_down_w,
+                self.shared_expert_output_norm.scale,
                 rank_buf,
             )
         return op(
+            x_full,
             x_shard,
             self.experts.up_proj,
             self.experts.down_proj,
             weights,
             ids,
             self.expert_output_norm.scale,
+            shared_up_w,
+            shared_down_w,
+            self.shared_expert_output_norm.scale,
             rank_buf,
         )
 
@@ -834,14 +855,11 @@ class ErgoMoE(nn.Module):
             x_shard = x
             weights, ids = self.route(x_shard)
 
-        # Run the independent local/TP shared expert before entering the EP
-        # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.
-        shared_out = self.shared_expert(x)
-
         if x.device.type == "tpu":
-            routed_shard = self._call_ep_a2a_op(x_shard, weights, ids)
-        else:
-            routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
+            return self._call_ep_a2a_op(x, x_shard, weights, ids)
+
+        shared_out = self.shared_expert(x)
+        routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
 
         if self.tp_size > 1:
             routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[
