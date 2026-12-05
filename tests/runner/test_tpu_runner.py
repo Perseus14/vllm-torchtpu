@@ -2179,7 +2179,7 @@ class TestInitializeAttentionKernelsThreshold:
     local RPA kernel are pinned to 1, which pulls the shared threshold down
     to 1. A tp=1 draft under a tp=1 target keeps the target's kernel and its
     K+1-wide tile on a seq-along-lane or block-major pool, which the local
-    kernel refuses when it is built."""
+    kernel refuses when it is built, and whenever its tile is K+1 wide."""
 
     def _make_runner(
         self,
@@ -2252,21 +2252,21 @@ class TestInitializeAttentionKernelsThreshold:
         assert runner.reorder_batch_threshold == 1
 
     @pytest.mark.parametrize("pp", [1, 8])
-    def test_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_local_kernel(self, pp):
-        """On a pool the local kernel reads, a tp=1 draft under a tp=1 target
-        keeps the local kernel and its 1-wide tile, as on main, on one stage
-        and on a pipeline stage alike."""
+    @pytest.mark.parametrize("width,uses_local", [(1, True), (4, False)])
+    def test_draft_under_a_tp1_target_on_a_flat_pool(self, pp, width, uses_local):
+        """Under a tp=1 target on a flat pool, a 1-wide draft uses the local
+        kernel while a K+1-wide draft keeps the target kernel."""
         runner, layers = self._make_runner(
-            {"target": 4, "draft": 4},
+            {"target": width, "draft": width},
             draft_names=("draft",),
             draft_tp=1,
             target_tp=1,
             pp=pp,
         )
         self._run(runner, layers)
-        assert layers["draft"].impl.decode_query_size == 1
-        assert "_kernel_entry" in vars(layers["draft"].impl)
-        assert runner.reorder_batch_threshold == 1
+        assert layers["draft"].impl.decode_query_size == width
+        assert ("_kernel_entry" in vars(layers["draft"].impl)) is uses_local
+        assert runner.reorder_batch_threshold == width
 
     @pytest.mark.parametrize("pp", [1, 8])
     @pytest.mark.parametrize(
