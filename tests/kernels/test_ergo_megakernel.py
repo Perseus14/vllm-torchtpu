@@ -735,16 +735,16 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
             (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
         ),
         "e_up": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h // 2, i_moe), jnp.uint8, sharding=sp_tp
+            (tp, l_moe, er, h, i_moe), jnp.float4_e2m1fn, sharding=sp_tp
         ),
         "e_down": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe // 2, h), jnp.uint8, sharding=sp_tp
+            (tp, l_moe, er, i_moe, h), jnp.float4_e2m1fn, sharding=sp_tp
         ),
         "e_up_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h // 32, i_moe), jnp.uint8, sharding=sp_tp
+            (tp, l_moe, er, h // 32, 1, i_moe), jnp.float32, sharding=sp_tp
         ),
         "e_down_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe // 32, h), jnp.uint8, sharding=sp_tp
+            (tp, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_tp
         ),
     }
     kv_s = jax.ShapeDtypeStruct(
@@ -793,22 +793,10 @@ def test_residual_gate_and_mxfp4_packing_parity() -> None:
         .contiguous()
     )
     w_k, s_k = pack_mxfp4_kmajor(w_q.numpy(), s_u8.numpy())
-    assert w_k.shape == (2, 64, 128)
-    assert s_k.shape == (2, 4, 128)
-    # Match in-kernel nibble & E8M0 bitcast decoding directly on NumPy.
-    lo = w_k & np.uint8(0x0F)
-    hi = (w_k >> np.uint8(4)) & np.uint8(0x0F)
-    vals = np.zeros((2, 128, 128), dtype=np.float32)
-    lut = np.array(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6],
-        dtype=np.float32,
-    )
-    vals[:, 0::2, :] = lut[lo]
-    vals[:, 1::2, :] = lut[hi]
-    u = s_k.astype(np.int32)
-    bits = np.where(u == 0, np.int32(1 << 22), u << 23)
-    sc = bits.view(np.float32)
-    deq = (vals.reshape(2, 4, 32, 128) * sc[:, :, None, :]).reshape(2, 128, 128)
+    assert w_k.shape == (2, 128, 128)
+    assert s_k.shape == (2, 4, 1, 128)
+    assert s_k.dtype == np.float32
+    deq = (w_k.astype(np.float32).reshape(2, 4, 32, 128) * s_k).reshape(2, 128, 128)
     np.testing.assert_allclose(deq, ref_bf16.float().numpy(), rtol=1e-2, atol=1e-2)
 
 
@@ -871,6 +859,50 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
         assert b["steps"] == 4.0
         assert b["finite_ok"] == 1.0
         assert 0.0 < b["min_ms"] <= b["p50_ms"] <= b["p99_ms"] <= b["max_ms"]
+
+
+def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
+    import json
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    script = os.path.join(repo_root, "scripts", "benchmark_ergo_megakernel_m1b.py")
+    out_dir = os.path.join(str(tmp_path), "m1b_expert_only_dry")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        MALLOC_ARENA_MAX="2",
+        PYTHONPATH=f"{os.path.join(repo_root, 'src')}:{repo_root}",
+        XLA_FLAGS=f"{_DEVICE_FLAG}=2",
+    )
+    res = subprocess.run(
+        [
+            sys.executable or "python3",
+            script,
+            "--dry-run-cpu",
+            "--expert-only",
+            "--out-dir",
+            out_dir,
+            "--expert-only-rows",
+            "8",
+            "--expert-only-occupancy",
+            "1,2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-4000:]
+    with open(os.path.join(out_dir, "m1b_results.json"), encoding="utf-8") as f:
+        report = json.load(f)
+    assert report["status"] == "OK"
+    exp = report["expert_only"]
+    assert exp["bodies"] == ["baseline", "r1"]
+    for key in ("baseline_r8_occ1", "baseline_r8_occ2", "r1_r8_occ1", "r1_r8_occ2"):
+        c = exp["cases"][key]
+        assert c["bytes_per_expert"] > 0
+        assert c["us_per_expert"] > 0.0
+        assert c["eff_hbm_gbs"] > 0.0
 
 
 @pytest.mark.parametrize("max_reqs", [1, 4])
@@ -967,16 +999,16 @@ def test_tpu7x_abstract_mesh_lowering(tp: int) -> None:
                 (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
             ),
             "e_up": jax.ShapeDtypeStruct(
-                (tp, l_moe, er, h // 2, i_moe), jnp.uint8, sharding=sp_tp
+                (tp, l_moe, er, h, i_moe), jnp.float4_e2m1fn, sharding=sp_tp
             ),
             "e_down": jax.ShapeDtypeStruct(
-                (tp, l_moe, er, i_moe // 2, h), jnp.uint8, sharding=sp_tp
+                (tp, l_moe, er, i_moe, h), jnp.float4_e2m1fn, sharding=sp_tp
             ),
             "e_up_s": jax.ShapeDtypeStruct(
-                (tp, l_moe, er, h // 32, i_moe), jnp.uint8, sharding=sp_tp
+                (tp, l_moe, er, h // 32, 1, i_moe), jnp.float32, sharding=sp_tp
             ),
             "e_down_s": jax.ShapeDtypeStruct(
-                (tp, l_moe, er, i_moe // 32, h), jnp.uint8, sharding=sp_tp
+                (tp, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_tp
             ),
         }
         kv_s = jax.ShapeDtypeStruct(

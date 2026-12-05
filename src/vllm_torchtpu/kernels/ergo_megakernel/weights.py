@@ -29,6 +29,28 @@ import numpy as np
 from .config import ErgoMegakernelConfig
 
 _BF16_NP = np.dtype(jnp.bfloat16)
+_FP4_NP = np.dtype(jnp.float4_e2m1fn)
+_FP4_LUT = np.array(
+    [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ],
+    dtype=_FP4_NP,
+)
 
 
 def residual_gate_coeffs(scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -40,28 +62,34 @@ def residual_gate_coeffs(scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return branch.astype(np.float32), residual.astype(np.float32)
 
 
+def _decode_e8m0_scale_kmajor(scale_u8: np.ndarray) -> np.ndarray:
+    """Decode `[..., N, K // 32]` E8M0 `uint8` -> `[..., K // 32, 1, N]` FP32."""
+    s_arr = np.asarray(scale_u8, dtype=np.uint8)
+    scale_k = np.swapaxes(s_arr, -1, -2)  # [..., K // 32, N]
+    u = scale_k.astype(np.int32)
+    bits = np.where(u == 0, np.int32(1 << 22), u << 23)
+    scale_f32 = bits.view(np.float32)[..., :, None, :]
+    return np.ascontiguousarray(scale_f32)
+
+
 def pack_mxfp4_kmajor(
     w_u8: np.ndarray, scale_u8: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Repack `[..., N, K // 2]` E2M1 + `[..., N, K // 32]` E8M0 to K-major.
+    """Unpack `[..., N, K // 2]` E2M1 + `[..., N, K // 32]` E8M0 for `gmm_v2`.
 
-    `pltpu.bitcast(u8[K // 2, N], float4_e2m1fn)` maps byte `i`'s low nibble to
-    row `2 * i` and high nibble to row `2 * i + 1`, so packing pairs along `K`
-    produces `[..., K // 2, N]` `uint8` and `[..., K // 32, N]` `uint8`.
+    Returns native `float4_e2m1fn` `[..., K, N]` (K-major) and pre-decoded
+    `float32` block-32 scales `[..., K // 32, 1, N]`.
     """
     w_arr = np.asarray(w_u8, dtype=np.uint8)
-    s_arr = np.asarray(scale_u8, dtype=np.uint8)
     n_dim = w_arr.shape[-2]
     k_half = w_arr.shape[-1]
     low = w_arr & np.uint8(0x0F)
     high = (w_arr >> np.uint8(4)) & np.uint8(0x0F)
-    unpacked = np.stack((low, high), axis=-1).reshape(
+    unpacked = np.stack((_FP4_LUT[low], _FP4_LUT[high]), axis=-1).reshape(
         *w_arr.shape[:-2], n_dim, 2 * k_half
     )
-    k_major = np.swapaxes(unpacked, -1, -2)  # [..., K, N]
-    packed_k = k_major[..., 0::2, :] | (k_major[..., 1::2, :] << np.uint8(4))
-    scale_k = np.swapaxes(s_arr, -1, -2)  # [..., K // 32, N]
-    return np.ascontiguousarray(packed_k), np.ascontiguousarray(scale_k)
+    w_kmajor = np.swapaxes(unpacked, -1, -2)  # [..., K, N]
+    return np.ascontiguousarray(w_kmajor), _decode_e8m0_scale_kmajor(scale_u8)
 
 
 def _tensor_to_bf16_np(t: Any) -> np.ndarray:
@@ -321,8 +349,8 @@ def prepare_ergo_weights_from_state(
                 [np.stack(e_down_s_ranks[r], axis=0) for r in range(tp_size)], axis=0
             )
         else:
-            out["e_up_s"] = np.zeros((tp_size, 1, 1, 8, 128), dtype=np.uint8)
-            out["e_down_s"] = np.zeros((tp_size, 1, 1, 8, 128), dtype=np.uint8)
+            out["e_up_s"] = np.zeros((tp_size, 1, 1, 8, 1, 128), dtype=np.float32)
+            out["e_down_s"] = np.zeros((tp_size, 1, 1, 8, 1, 128), dtype=np.float32)
     else:
         raise ValueError(
             "ErgoMegakernelConfig requires num_hidden_layers > num_dense_blocks"
@@ -480,21 +508,23 @@ def load_ergo_mxfp4_safetensors_sharded(
         "expert_scale": np.empty((n_loc, l_moe, er, h), dtype=np.float32),
     }
     if is_mxfp4:
-        host_arrs["e_up"] = np.empty((n_loc, l_moe, er, h // 2, i_moe), dtype=np.uint8)
+        # Store raw packed [..., N, K // 2] uint8 on host to avoid doubling host RAM,
+        # then unpack to native float4_e2m1fn [..., K, N] on each device during upload.
+        host_arrs["e_up"] = np.empty((n_loc, l_moe, er, i_moe, h // 2), dtype=np.uint8)
         host_arrs["e_down"] = np.empty(
-            (n_loc, l_moe, er, i_moe // 2, h), dtype=np.uint8
+            (n_loc, l_moe, er, h, i_moe // 2), dtype=np.uint8
         )
         host_arrs["e_up_s"] = np.empty(
-            (n_loc, l_moe, er, h // 32, i_moe), dtype=np.uint8
+            (n_loc, l_moe, er, h // 32, 1, i_moe), dtype=np.float32
         )
         host_arrs["e_down_s"] = np.empty(
-            (n_loc, l_moe, er, i_moe // 32, h), dtype=np.uint8
+            (n_loc, l_moe, er, i_moe // 32, 1, h), dtype=np.float32
         )
     else:
         host_arrs["e_up"] = np.empty((n_loc, l_moe, er, h, i_moe), dtype=_BF16_NP)
         host_arrs["e_down"] = np.empty((n_loc, l_moe, er, i_moe, h), dtype=_BF16_NP)
-        host_arrs["e_up_s"] = np.zeros((n_loc, 1, 1, 8, 128), dtype=np.uint8)
-        host_arrs["e_down_s"] = np.zeros((n_loc, 1, 1, 8, 128), dtype=np.uint8)
+        host_arrs["e_up_s"] = np.zeros((n_loc, 1, 1, 8, 1, 128), dtype=np.float32)
+        host_arrs["e_down_s"] = np.zeros((n_loc, 1, 1, 8, 1, 128), dtype=np.float32)
 
     def _load_globals() -> None:
         with ExitStack() as stack:
@@ -653,16 +683,14 @@ def load_ergo_mxfp4_safetensors_sharded(
                 host_arrs["expert_scale"][i, mi] = _slice_f32(es_sl[e0:e1])
                 if is_mxfp4:
                     assert up_s_sl is not None and dn_s_sl is not None
-                    up_k, up_sk = pack_mxfp4_kmajor(
-                        _slice_u8(up_sl[e0:e1]), _slice_u8(up_s_sl[e0:e1])
+                    host_arrs["e_up"][i, mi] = _slice_u8(up_sl[e0:e1])
+                    host_arrs["e_up_s"][i, mi] = _decode_e8m0_scale_kmajor(
+                        _slice_u8(up_s_sl[e0:e1])
                     )
-                    dn_k, dn_sk = pack_mxfp4_kmajor(
-                        _slice_u8(dn_sl[e0:e1]), _slice_u8(dn_s_sl[e0:e1])
+                    host_arrs["e_down"][i, mi] = _slice_u8(dn_sl[e0:e1])
+                    host_arrs["e_down_s"][i, mi] = _decode_e8m0_scale_kmajor(
+                        _slice_u8(dn_s_sl[e0:e1])
                     )
-                    host_arrs["e_up"][i, mi] = up_k
-                    host_arrs["e_up_s"][i, mi] = up_sk
-                    host_arrs["e_down"][i, mi] = dn_k
-                    host_arrs["e_down_s"][i, mi] = dn_sk
                 else:
                     host_arrs["e_up"][i, mi] = _slice_bf16(up_sl[e0:e1])
                     host_arrs["e_down"][i, mi] = _slice_bf16(dn_sl[e0:e1])
@@ -675,16 +703,29 @@ def load_ergo_mxfp4_safetensors_sharded(
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             list(pool.map(_load_layer, range(l_tot)))
 
+    @jax.jit
+    def _unpack_fp4_kmajor_dev(w_u8: jax.Array) -> jax.Array:
+        fp4 = jax.lax.bitcast_convert_type(w_u8, jnp.float4_e2m1fn)
+        fp4 = fp4.reshape(*w_u8.shape[:-1], 2 * w_u8.shape[-1])
+        return jnp.swapaxes(fp4, -1, -2)
+
     spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
     out_jax: dict[str, jax.Array] = {}
     for k in list(host_arrs.keys()):
         arr = host_arrs.pop(k)
-        g_shape = (tp_size, *arr.shape[1:])
+        if is_mxfp4 and k in ("e_up", "e_down"):
+            g_shape = (tp_size, *arr.shape[1:-2], 2 * arr.shape[-1], arr.shape[-2])
+        else:
+            g_shape = (tp_size, *arr.shape[1:])
         dev_bufs = []
         for i, (_, dev) in enumerate(local_pairs):
             sl_arr = arr[i : i + 1]
             if sl_arr.dtype == _BF16_NP:
                 j_arr = jax.device_put(sl_arr.view(np.uint16), dev).view(jnp.bfloat16)
+            elif is_mxfp4 and k in ("e_up", "e_down"):
+                j_u8 = jax.device_put(sl_arr, dev)
+                j_arr = _unpack_fp4_kmajor_dev(j_u8)
+                j_u8.delete()
             else:
                 j_arr = jax.device_put(sl_arr, dev)
             dev_bufs.append(j_arr)
