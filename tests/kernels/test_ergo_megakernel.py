@@ -1,0 +1,687 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU parity, race detection, and TPU7x lowering tests for Ergo megakernel."""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import (
+    AbstractDevice,
+    AbstractMesh,
+    Mesh,
+    NamedSharding,
+    use_abstract_mesh,
+)
+from jax.sharding import PartitionSpec as P
+from torch import nn
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.ergo_megakernel import (
+    ErgoMegakernelConfig,
+    make_ergo_decode_step,
+    pack_mxfp4_kmajor,
+    prepare_ergo_weights_from_state,
+    residual_gate_coeffs,
+    shard_weights_on_mesh,
+)
+from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
+from vllm_torchtpu.models.ergo.config import ErgoConfig
+from vllm_torchtpu.models.ergo.layers import ErgoResidualGate
+
+_DEVICE_FLAG = "--xla_force_host_platform_device_count"
+_TIMEOUT_S = 180
+
+
+def _tiny_cfg(
+    *,
+    hidden_size: int = 256,
+    num_attention_heads: int = 2,
+    num_key_value_heads: int = 2,
+    quantization: str | None = "mxfp4",
+    aux_layers: tuple[int, ...] = (0, 1, 2, 3, 4),
+) -> ErgoMegakernelConfig:
+    return ErgoMegakernelConfig(
+        vocab_size=512,
+        hidden_size=hidden_size,
+        num_hidden_layers=4,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=128,
+        local_attention_window=8,
+        global_attention_every_n_layers=4,
+        global_attention_scale=1.25,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=hidden_size,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_intermediate_size=hidden_size,
+        quantization=quantization,
+        aux_layers=aux_layers,
+    )
+
+
+def _build_ckpt(cfg: ErgoMegakernelConfig, seed: int = 42) -> dict[str, torch.Tensor]:
+    rng = torch.Generator().manual_seed(seed)
+    h, hd = cfg.hidden_size, cfg.head_dim
+    heads, kvh = cfg.num_attention_heads, cfg.num_key_value_heads
+
+    def mat(*s: int, fan_in: int) -> torch.Tensor:
+        return (torch.randn(s, generator=rng) / math.sqrt(fan_in)).to(torch.bfloat16)
+
+    def gain(*s: int) -> torch.Tensor:
+        return 1.0 + 0.1 * torch.randn(s, generator=rng)
+
+    ckpt: dict[str, torch.Tensor] = {
+        "tok_embeddings.weight": torch.randn(cfg.vocab_size, h, generator=rng),
+        "norm.weight": gain(h),
+        "output.weight": mat(cfg.vocab_size, h, fan_in=h),
+    }
+    for li in range(cfg.num_hidden_layers):
+        p = f"layers.{li}"
+        qkv_rows = (heads + 2 * kvh) * hd
+        ckpt |= {
+            f"{p}.attention_norm.weight": gain(h),
+            f"{p}.attention.wqkv.weight": mat(qkv_rows, h, fan_in=h),
+            f"{p}.attention.q_norm.weight": gain(hd),
+            f"{p}.attention.k_norm.weight": gain(hd),
+            f"{p}.attention.wo.weight": mat(h, heads * hd, fan_in=heads * hd),
+            f"{p}.post_attention_norm.weight": gain(h),
+            f"{p}.post_attention_residual.scale": 0.2 * torch.randn(h, generator=rng),
+            f"{p}.ffn_norm.weight": gain(h),
+            f"{p}.post_ffn_norm.weight": gain(h),
+            f"{p}.post_ffn_residual.scale": 0.2 * torch.randn(h, generator=rng),
+        }
+        ff = f"{p}.feed_forward"
+        if not cfg.is_moe_layer(li):
+            ckpt[f"{ff}.up.weight"] = mat(
+                cfg.first_dense_intermediate_size, h, fan_in=h
+            )
+            ckpt[f"{ff}.down.weight"] = mat(
+                h,
+                cfg.first_dense_intermediate_size,
+                fan_in=cfg.first_dense_intermediate_size,
+            )
+        else:
+            ckpt |= {
+                f"{ff}.gate_kernel": mat(h, cfg.num_experts, fan_in=h),
+                f"{ff}.router_bias": 0.2 * torch.randn(cfg.num_experts, generator=rng),
+                f"{ff}.expert_output_norm.scale": gain(cfg.num_experts, h),
+                f"{ff}.shared_up_proj": mat(h, cfg.shared_intermediate_size, fan_in=h),
+                f"{ff}.shared_down_proj": mat(
+                    cfg.shared_intermediate_size,
+                    h,
+                    fan_in=cfg.shared_intermediate_size,
+                ),
+                f"{ff}.shared_expert_output_norm.scale": gain(h),
+            }
+            if cfg.quantization == "mxfp4":
+                e_n = cfg.num_experts
+                i_m = cfg.moe_intermediate_size
+                ckpt[f"{ff}.up_proj"] = torch.randint(
+                    0, 256, (e_n, i_m, h // 2), generator=rng, dtype=torch.uint8
+                )
+                ckpt[f"{ff}.up_proj_scale"] = torch.randint(
+                    121, 125, (e_n, i_m, h // 32), generator=rng, dtype=torch.uint8
+                )
+                ckpt[f"{ff}.down_proj"] = torch.randint(
+                    0, 256, (e_n, h, i_m // 2), generator=rng, dtype=torch.uint8
+                )
+                ckpt[f"{ff}.down_proj_scale"] = torch.randint(
+                    121, 125, (e_n, h, i_m // 32), generator=rng, dtype=torch.uint8
+                )
+            else:
+                ckpt[f"{ff}.up_proj"] = mat(
+                    cfg.num_experts, h, cfg.moe_intermediate_size, fan_in=h
+                )
+                ckpt[f"{ff}.down_proj"] = mat(
+                    cfg.num_experts,
+                    cfg.moe_intermediate_size,
+                    h,
+                    fan_in=cfg.moe_intermediate_size,
+                )
+    return ckpt
+
+
+class _Fp8KvEagerAttention(nn.Module):
+    """Single-sequence causal GQA simulating FP8 KV cache quantization on CPU."""
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        num_kv_heads: int,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = scale
+        self.num_kv_heads = num_kv_heads
+        self.window = kwargs["per_layer_sliding_window"]
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        tokens = q.shape[0]
+        q = q.reshape(tokens, self.num_heads, self.head_size).transpose(0, 1)
+        k_fp8 = k.to(torch.float8_e4m3fn).to(q.dtype)
+        v_fp8 = v.to(torch.float8_e4m3fn).to(q.dtype)
+        k_t = k_fp8.reshape(tokens, self.num_kv_heads, self.head_size).transpose(0, 1)
+        v_t = v_fp8.reshape(tokens, self.num_kv_heads, self.head_size).transpose(0, 1)
+        groups = self.num_heads // self.num_kv_heads
+        k_t = k_t.repeat_interleave(groups, 0)
+        v_t = v_t.repeat_interleave(groups, 0)
+        scores = torch.matmul(q.float(), k_t.float().transpose(1, 2)) * self.scale
+        pos = torch.arange(tokens)
+        mask = pos[None, :] <= pos[:, None]
+        if self.window is not None:
+            mask &= pos[:, None] - pos[None, :] < self.window
+        scores = scores.masked_fill(~mask, float("-inf"))
+        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+        return torch.matmul(probs, v_t).transpose(0, 1).reshape(tokens, -1)
+
+
+def _run_ergo_stack_cpu(
+    cfg: ErgoMegakernelConfig,
+    ckpt: dict[str, torch.Tensor],
+    token_batches: list[list[int]],
+) -> list[tuple[list[np.ndarray], np.ndarray]]:
+    """Run the existing `ErgoForCausalLM` / `ErgoDecoderLayer` stack on CPU."""
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.config.compilation import CompilationMode
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu.models.ergo import model as ergo_model
+
+    hf_cfg = ErgoConfig(
+        vocab_size=cfg.vocab_size,
+        hidden_size=cfg.hidden_size,
+        num_hidden_layers=cfg.num_hidden_layers,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        max_position_embeddings=256,
+        rope_theta=cfg.rope_theta,
+        rms_norm_eps=cfg.rms_norm_eps,
+        global_attention_every_n_layers=cfg.global_attention_every_n_layers,
+        local_attention_window=cfg.local_attention_window,
+        global_attention_scale=cfg.global_attention_scale,
+        num_dense_blocks=cfg.num_dense_blocks,
+        first_dense_intermediate_size=cfg.first_dense_intermediate_size,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        moe_intermediate_size=cfg.moe_intermediate_size,
+        shared_intermediate_size=cfg.shared_intermediate_size,
+        moe_routed_scaling_factor=cfg.moe_routed_scaling_factor,
+    )
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=hf_cfg,
+            dtype=torch.bfloat16,
+            max_model_len=256,
+            quantization=cfg.quantization,
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_eplb=False,
+            enable_expert_parallel=False,
+            data_parallel_size=1,
+            expert_placement_strategy="linear",
+        ),
+        load_config=SimpleNamespace(load_format="safetensors"),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        cache_config=None,
+        quant_config=None,
+    )
+
+    orig_attn = ergo_model.Attention
+    orig_dev_name = current_platform.device_name
+    orig_dev_type = current_platform.device_type
+    try:
+        torch.device("tpu")
+    except RuntimeError:
+        current_platform.device_name = "cpu"
+        current_platform.device_type = "cpu"
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29591"
+    destroy_model_parallel()
+    destroy_distributed_environment()
+    ergo_model.Attention = _Fp8KvEagerAttention  # type: ignore[misc]
+    try:
+        with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                distributed_init_method="env://",
+                local_rank=0,
+                backend="gloo",
+            )
+            initialize_model_parallel(tensor_model_parallel_size=1)
+            with set_default_torch_dtype(torch.bfloat16), torch.no_grad():
+                lm = ergo_model.ErgoForCausalLM(vllm_config=vllm_cfg)
+                loaded = lm.load_weights(ckpt.items())
+                assert loaded == {n for n, _ in lm.named_parameters()}
+                for child in lm.modules():
+                    qm = getattr(child, "quant_method", None)
+                    if qm is not None:
+                        qm.process_weights_after_loading(child)
+
+                results: list[tuple[list[np.ndarray], np.ndarray]] = []
+                for tokens in token_batches:
+                    ids_t = torch.tensor(tokens, dtype=torch.long)
+                    pos_t = torch.arange(len(tokens), dtype=torch.long)
+                    stream = lm.embed_input_ids(ids_t)
+                    streams = [stream.detach().cpu().numpy()]
+                    for layer in lm.model.layers:
+                        stream = layer(pos_t, stream)
+                        streams.append(stream.detach().cpu().numpy())
+                    normed = lm.model.norm(stream, out_dtype=torch.bfloat16)
+                    logits = lm.compute_logits(normed).detach().cpu().numpy()
+                    results.append((streams, logits))
+                return results
+    finally:
+        ergo_model.Attention = orig_attn
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        current_platform.device_name = orig_dev_name
+        current_platform.device_type = orig_dev_type
+
+
+def _spawn_cpu_subtest(num_devices: int, tag: str) -> None:
+    if jax.device_count() == num_devices:
+        _SUBTESTS[tag]()
+        return
+    flags = [
+        f
+        for f in os.environ.get("XLA_FLAGS", "").split()
+        if not f.startswith(_DEVICE_FLAG)
+    ]
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        MALLOC_ARENA_MAX="2",
+        XLA_FLAGS=" ".join([*flags, f"{_DEVICE_FLAG}={num_devices}"]),
+    )
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, tag],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+
+
+def _inproc_tp2_multistep_parity() -> None:
+    mesh = Mesh(np.array(jax.devices()), ("tp",))
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    seq_tokens = [12, 45, 78, 199, 3, 210, 88, 5, 17, 64, 102, 230]
+
+    for quant, seed in ((None, 42), ("mxfp4", 42)):
+        cfg = _tiny_cfg(quantization=quant)
+        ckpt = _build_ckpt(cfg, seed=seed)
+        [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_tokens])
+
+        w_jax = shard_weights_on_mesh(
+            prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
+        )
+        step = make_ergo_decode_step(
+            mesh,
+            cfg,
+            T=4,
+            max_reqs=2,
+            page_size=8,
+            hier=0,
+            interpret=pltpu.InterpretParams(detect_races=(quant == "mxfp4")),
+            return_logits=True,
+            k_tile=128,
+            n_tile=128,
+        )
+        kv = jax.device_put(
+            jnp.zeros(
+                (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_tp,
+        )
+        pt = jax.device_put(jnp.array([[2, 5, 0, 0], [3, 6, 0, 0]], jnp.int32), sp_rep)
+
+        mk_lgs = []
+        mk_auxs = []
+        mk_nexts = []
+        for blk in range(3):
+            ctrl = np.full((3, 8), -1, np.int32)
+            ctrl[0, :4] = seq_tokens[blk * 4 : (blk + 1) * 4]
+            ctrl[1, :4] = list(range(blk * 4, (blk + 1) * 4))
+            nxt, kv, aux, lg = step(
+                jax.device_put(jnp.array(ctrl), sp_rep), pt, w_jax, kv
+            )
+            mk_lgs.append(
+                np.concatenate([np.asarray(lg[r, :4]) for r in range(2)], axis=-1)
+            )
+            mk_auxs.append(np.asarray(aux[0, :, :4]))
+            mk_nexts.append(np.asarray(nxt[0, :4]))
+
+        if quant == "mxfp4":
+            assert ipc.races is not None and not ipc.races.races_found
+
+        mk_logits = np.concatenate(mk_lgs, axis=0)
+        mk_next = np.concatenate(mk_nexts, axis=0)
+
+        for ai, lidx in enumerate(cfg.aux_layers):
+            mk_a = np.concatenate([ax[ai] for ax in mk_auxs], axis=0)
+            ref_a = ref_streams[lidx]
+            rel = float(np.linalg.norm(mk_a - ref_a) / (np.linalg.norm(ref_a) + 1e-8))
+            assert rel < 0.03, f"quant={quant} aux layer {lidx}: rel={rel:.5f}"
+
+        max_diff = float(np.max(np.abs(mk_logits - ref_logits)))
+        assert max_diff < 0.35, f"quant={quant}: logits max_diff={max_diff:.5f}"
+        # Every position where top-2 logits are non-degenerate matches greedy argmax.
+        sorted_ref = np.sort(ref_logits, axis=-1)
+        clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+        assert np.any(clear)
+        assert np.array_equal(mk_next[clear], np.argmax(ref_logits, axis=-1)[clear])
+        # Verify KV cache stayed zero for inactive request 1 (pages 3 and 6).
+        kv_np = np.asarray(kv)
+        assert np.all(kv_np[:, :, [3, 6]] == 0)
+
+
+def _inproc_tp4_r4_sparse_and_r16() -> None:
+    """Test TP4 with NKV=2<TP=4 (2x KV replication), R=4 sparse, and R=16."""
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        quantization="mxfp4",
+        aux_layers=(0, 1, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=7)
+    mesh = Mesh(np.array(jax.devices()), ("tp",))
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    w_jax = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=4), mesh
+    )
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=4,
+        page_size=8,
+        hier=0,
+        interpret=pltpu.InterpretParams(detect_races=False),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt = jax.device_put(
+        jnp.array(
+            [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15]],
+            jnp.int32,
+        ),
+        sp_rep,
+    )
+
+    # Subtest A: R=4 active tokens (1 req) inside MR=16 (EP=4 > active tokens).
+    seqs = [
+        [10, 20, 30, 40],
+        [50, 60, 70, 80],
+        [90, 100, 110, 120],
+        [130, 140, 150, 160],
+    ]
+    kv_a = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    ctrl_a = np.full((3, 16), -1, np.int32)
+    ctrl_a[0, :4] = seqs[0]
+    ctrl_a[1, :4] = [0, 1, 2, 3]
+    nxt_a, kv_a, aux_a, lg_a = step(
+        jax.device_put(jnp.array(ctrl_a), sp_rep), pt, w_jax, kv_a
+    )
+    assert np.all(np.asarray(kv_a)[:, :, 4:] == 0)
+
+    # Subtest B: R=16 (all 4 requests active simultaneously).
+    kv_b = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    ctrl_b = np.full((3, 16), -1, np.int32)
+    for b in range(4):
+        ctrl_b[0, b * 4 : (b + 1) * 4] = seqs[b]
+        ctrl_b[1, b * 4 : (b + 1) * 4] = [0, 1, 2, 3]
+    nxt_b, _, aux_b, lg_b = step(
+        jax.device_put(jnp.array(ctrl_b), sp_rep), pt, w_jax, kv_b
+    )
+    lg_b_full = np.concatenate([np.asarray(lg_b[r]) for r in range(4)], axis=-1)
+    lg_a_req0 = np.concatenate([np.asarray(lg_a[r, :4]) for r in range(4)], axis=-1)
+    assert np.allclose(lg_a_req0, lg_b_full[:4], atol=1e-5)
+    assert np.array_equal(np.asarray(nxt_a[0, :4]), np.asarray(nxt_b[0, :4]))
+
+    refs = _run_ergo_stack_cpu(cfg, ckpt, seqs)
+    for b in range(4):
+        ref_streams, ref_l = refs[b]
+        mk_l = lg_b_full[b * 4 : (b + 1) * 4]
+        assert float(np.max(np.abs(mk_l - ref_l))) < 0.25
+        for ai, lidx in enumerate(cfg.aux_layers):
+            mk_aux_b = np.asarray(aux_b[0, ai, b * 4 : (b + 1) * 4])
+            ref_aux_b = ref_streams[lidx]
+            rel = float(
+                np.linalg.norm(mk_aux_b - ref_aux_b)
+                / (np.linalg.norm(ref_aux_b) + 1e-8)
+            )
+            assert rel < 0.03, f"req={b} aux layer {lidx}: rel={rel:.5f}"
+        sorted_ref = np.sort(ref_l, axis=-1)
+        clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+        assert np.array_equal(
+            np.asarray(nxt_b[0, b * 4 : (b + 1) * 4])[clear],
+            np.argmax(ref_l, axis=-1)[clear],
+        )
+
+
+_SUBTESTS = {
+    "tp2_multistep_parity": _inproc_tp2_multistep_parity,
+    "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
+}
+
+
+def test_env_flag_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VLLM_TPU_ERGO_MEGAKERNEL", raising=False)
+    assert envs.VLLM_TPU_ERGO_MEGAKERNEL is False
+    monkeypatch.setenv("VLLM_TPU_ERGO_MEGAKERNEL", "1")
+    assert envs.VLLM_TPU_ERGO_MEGAKERNEL is True
+    monkeypatch.setenv("VLLM_TPU_ERGO_MEGAKERNEL", "0")
+    assert envs.VLLM_TPU_ERGO_MEGAKERNEL is False
+
+
+def test_residual_gate_and_mxfp4_packing_parity() -> None:
+    rng = torch.Generator().manual_seed(0)
+    scale = torch.randn(128, generator=rng)
+    gate = ErgoResidualGate(128)
+    gate.load_weights([("scale", scale)])
+    b_np, r_np = residual_gate_coeffs(scale.numpy())
+    np.testing.assert_allclose(b_np, gate.branch_coeff.numpy(), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(r_np, gate.residual_coeff.numpy(), rtol=1e-6, atol=1e-6)
+
+    w_q = torch.randint(0, 256, (2, 128, 64), generator=rng, dtype=torch.uint8)
+    s_u8 = torch.randint(120, 127, (2, 128, 4), generator=rng, dtype=torch.uint8)
+    s_u8[0, 0, 0] = 0
+    ref_bf16 = (
+        dequantize_mxfp4_packed(w_q, s_u8, out_dtype=torch.bfloat16)
+        .transpose(-1, -2)
+        .contiguous()
+    )
+    w_k, s_k = pack_mxfp4_kmajor(w_q.numpy(), s_u8.numpy())
+    assert w_k.shape == (2, 64, 128)
+    assert s_k.shape == (2, 4, 128)
+    # Match in-kernel nibble & E8M0 bitcast decoding directly on NumPy.
+    lo = w_k & np.uint8(0x0F)
+    hi = (w_k >> np.uint8(4)) & np.uint8(0x0F)
+    vals = np.zeros((2, 128, 128), dtype=np.float32)
+    lut = np.array(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6],
+        dtype=np.float32,
+    )
+    vals[:, 0::2, :] = lut[lo]
+    vals[:, 1::2, :] = lut[hi]
+    u = s_k.astype(np.int32)
+    bits = np.where(u == 0, np.int32(1 << 22), u << 23)
+    sc = bits.view(np.float32)
+    deq = (vals.reshape(2, 4, 32, 128) * sc[:, :, None, :]).reshape(2, 128, 128)
+    np.testing.assert_allclose(deq, ref_bf16.float().numpy(), rtol=1e-2, atol=1e-2)
+
+
+def test_tp2_multistep_parity_and_race_free() -> None:
+    _spawn_cpu_subtest(2, "tp2_multistep_parity")
+
+
+def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
+    _spawn_cpu_subtest(4, "tp4_r4_and_r16")
+
+
+@pytest.mark.parametrize("tp", [2, 32])
+def test_tpu7x_abstract_mesh_lowering(tp: int) -> None:
+    cfg = (
+        ErgoMegakernelConfig()
+        if tp == 32
+        else _tiny_cfg(quantization="mxfp4", aux_layers=(0, 1, 4))
+    )
+    hier = 6 if tp == 32 else 0
+    page_size = 128 if tp == 32 else 8
+    max_reqs = 4
+    t_tok = 4
+    mr = 16
+    h = cfg.hidden_size
+    nh = cfg.num_attention_heads // tp
+    qkv_w = (nh + 2) * cfg.head_dim
+    l_tot = cfg.num_hidden_layers
+    l_dense = cfg.num_dense_blocks
+    l_moe = cfg.num_moe_layers
+    er = cfg.num_experts // tp
+    i_moe = cfg.moe_intermediate_size
+    is_r = cfg.shared_intermediate_size // tp
+    i_dense_r = cfg.first_dense_intermediate_size // tp
+    v_r = cfg.vocab_size // tp
+
+    mesh = AbstractMesh(
+        (tp,), ("tp",), abstract_device=AbstractDevice("TPU7x", 2, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        step = make_ergo_decode_step(
+            mesh,
+            cfg,
+            T=t_tok,
+            max_reqs=max_reqs,
+            page_size=page_size,
+            hier=hier,
+            interpret=False,
+            return_logits=False,
+            k_tile=1024 if tp == 32 else 128,
+            n_tile=1024 if tp == 32 else 128,
+        )
+        sp_rep = NamedSharding(mesh, P())
+        sp_tp = NamedSharding(mesh, P("tp"))
+        ctrl_s = jax.ShapeDtypeStruct((3, mr), jnp.int32, sharding=sp_rep)
+        pt_s = jax.ShapeDtypeStruct((max_reqs, 32), jnp.int32, sharding=sp_rep)
+        w_s = {
+            "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_tp),
+            "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_tp),
+            "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_tp),
+            "wqkv": jax.ShapeDtypeStruct(
+                (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_tp
+            ),
+            "wo": jax.ShapeDtypeStruct(
+                (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_tp
+            ),
+            "smalls": jax.ShapeDtypeStruct(
+                (tp, l_tot, 9, h), jnp.float32, sharding=sp_tp
+            ),
+            "qk_norms": jax.ShapeDtypeStruct(
+                (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_tp
+            ),
+            "dense_up": jax.ShapeDtypeStruct(
+                (tp, l_dense, h, i_dense_r), jnp.bfloat16, sharding=sp_tp
+            ),
+            "dense_down": jax.ShapeDtypeStruct(
+                (tp, l_dense, i_dense_r, h), jnp.bfloat16, sharding=sp_tp
+            ),
+            "sh_up": jax.ShapeDtypeStruct(
+                (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_tp
+            ),
+            "sh_down": jax.ShapeDtypeStruct(
+                (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_tp
+            ),
+            "router_w": jax.ShapeDtypeStruct(
+                (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_tp
+            ),
+            "router_bias": jax.ShapeDtypeStruct(
+                (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_tp
+            ),
+            "expert_scale": jax.ShapeDtypeStruct(
+                (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
+            ),
+            "e_up": jax.ShapeDtypeStruct(
+                (tp, l_moe, er, h // 2, i_moe), jnp.uint8, sharding=sp_tp
+            ),
+            "e_down": jax.ShapeDtypeStruct(
+                (tp, l_moe, er, i_moe // 2, h), jnp.uint8, sharding=sp_tp
+            ),
+            "e_up_s": jax.ShapeDtypeStruct(
+                (tp, l_moe, er, h // 32, i_moe), jnp.uint8, sharding=sp_tp
+            ),
+            "e_down_s": jax.ShapeDtypeStruct(
+                (tp, l_moe, er, i_moe // 32, h), jnp.uint8, sharding=sp_tp
+            ),
+        }
+        kv_s = jax.ShapeDtypeStruct(
+            (tp, l_tot, 64, page_size, 1, 4, cfg.head_dim),
+            jnp.float8_e4m3fn,
+            sharding=sp_tp,
+        )
+        exp = jax.export.export(step, platforms=["tpu"])(ctrl_s, pt_s, w_s, kv_s)
+        mlir = exp.mlir_module()
+        assert "tpu_custom_call" in mlir
+
+
+if __name__ == "__main__":
+    _SUBTESTS[sys.argv[1]]()

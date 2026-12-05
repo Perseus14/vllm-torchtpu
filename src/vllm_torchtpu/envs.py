@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
+    VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
 def env_with_choices(
@@ -1349,6 +1350,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
         "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
     ),
+    "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }
 
 
