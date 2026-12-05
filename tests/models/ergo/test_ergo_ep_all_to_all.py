@@ -777,9 +777,10 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         assert ("stablehlo.while" in exp_relu.mlir_module()) is expect_while
         assert ("stablehlo.while" in exp_norm.mlir_module()) is expect_while
 
-    # Verify Ergo hidden_size=8192 gates dispatch retile to m>512 (flat reshape
-    # at m=512, stablehlo.while at m=1024) and emits 64/128/full switch for norm.
+    # Verify Ergo hidden_size=8192 uses 64-row while retile at m=512 (128-row at
+    # m=1024) and emits 64/128/full switch for norm at m=512 (while at m=1024).
     for m_rows, expect_while in [(512, False), (1024, True)]:
+        retile_tile_m = 64 if not expect_while else 128
         exp_retile_8k = jax.export.export(
             a2a_ops._retile_dispatch_prefix, platforms=["tpu"]
         )(
@@ -788,7 +789,8 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         )
         retile_mlir = exp_retile_8k.mlir_module()
         assert f"tensor<{m_rows}x8192xbf16>" in retile_mlir
-        assert ("stablehlo.while" in retile_mlir) is expect_while
+        assert f"tensor<{retile_tile_m}x8192xbf16>" in retile_mlir
+        assert "stablehlo.while" in retile_mlir
         assert "stablehlo.case" not in retile_mlir
 
         exp_norm_8k = jax.export.export(
@@ -813,7 +815,7 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
 
 
 @pytest.mark.parametrize("m_rows", [512, 1024])
-@pytest.mark.parametrize("valid_count", [0, 1, 128, 130])
+@pytest.mark.parametrize("valid_count", [0, 1, 64, 65, 128, 130])
 def test_dispatch_retile_matches_reference_at_8192(m_rows: int, valid_count: int):
     """Dispatch ``(m, 2, 4096)`` prefix re-tile matches flat ``[0:valid_count)``."""
     cols = 8192
@@ -889,8 +891,8 @@ def test_combine_chunked_norm_matches_reference_at_8192(
         assert np.all(tail == 0.0)
 
 
-def test_small_m_mx_tiling_uses_single_bucket():
-    """Small-M MXFP4 tiling keeps single-bucket ``tm=64`` while preserving ``tk/tn``."""
+def test_tiered_mx_tiling_caps_buckets():
+    """Tiered MXFP4 tiling keeps ``tm=64`` for small M and ``tm=128`` for mid M."""
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.kernels.megablox import gmm_v2
@@ -932,10 +934,10 @@ def test_small_m_mx_tiling_uses_single_bucket():
             size_lhs_sublane=4,
         )
         default2 = gmm_v2.calculate_tiling(gmm2_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
-        small2 = a2a_ops._small_m_mx_tiling(gmm2_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        mid2 = a2a_ops._mid_m_mx_tiling(gmm2_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
         assert (default2.tile_m, default2.bucket_base) == (256, 64)
-        assert small2 == gmm_v2.TileSizes(
-            tile_m=64, tile_k=default2.tile_k, tile_n=default2.tile_n, bucket_base=64
+        assert mid2 == gmm_v2.TileSizes(
+            tile_m=128, tile_k=default2.tile_k, tile_n=default2.tile_n, bucket_base=64
         )
 
         tiny_dims = gmm_v2.Dimensions(
@@ -951,20 +953,21 @@ def test_small_m_mx_tiling_uses_single_bucket():
 
 
 @pytest.mark.parametrize(
-    ("ep_size", "t_shard", "rhs_quant_dtype", "expect_small_tile"),
+    ("ep_size", "t_shard", "rhs_quant_dtype", "expected_tile_info"),
     [
-        (32, 2, jnp.float4_e2m1fn, True),  # recv_capacity=512 -> tm=64
-        (32, 8, jnp.float4_e2m1fn, True),  # recv_capacity=2048 -> tm=64
-        (32, 16, jnp.float4_e2m1fn, True),  # recv_capacity=4096 -> tm=64
-        (32, 32, jnp.float4_e2m1fn, False),  # recv_capacity=8192 -> default tm=256
-        (32, 2, None, False),  # BF16 keeps default tiling
+        (32, 2, jnp.float4_e2m1fn, a2a_ops._small_m_mx_tiling),  # m=512 -> tm=64
+        (32, 4, jnp.float4_e2m1fn, a2a_ops._small_m_mx_tiling),  # m=1024 -> tm=64
+        (32, 8, jnp.float4_e2m1fn, a2a_ops._mid_m_mx_tiling),  # m=2048 -> tm=128
+        (32, 16, jnp.float4_e2m1fn, a2a_ops._mid_m_mx_tiling),  # m=4096 -> tm=128
+        (32, 32, jnp.float4_e2m1fn, None),  # m=8192 -> default tm=256
+        (32, 2, None, None),  # BF16 keeps default tiling
     ],
 )
 def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
     ep_size: int,
     t_shard: int,
     rhs_quant_dtype: jnp.dtype | None,
-    expect_small_tile: bool,
+    expected_tile_info: object,
 ):
     """Wire ``tile_info`` only for small quantized ``recv_capacity`` batches."""
     num_experts = 256
@@ -1032,8 +1035,7 @@ def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
             rank_s,
         )
 
-    expected = a2a_ops._small_m_mx_tiling if expect_small_tile else None
-    assert seen_tile_infos == [expected, expected]
+    assert seen_tile_infos == [expected_tile_info, expected_tile_info]
 
 
 def test_jax_shard_map_combine_chunked_3d_parity(monkeypatch):

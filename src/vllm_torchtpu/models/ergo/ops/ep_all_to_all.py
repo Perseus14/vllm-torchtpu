@@ -48,14 +48,17 @@ _PREFIX_TILE_M = 128
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
-# For small quantized GMM buffers (<=4096 rows, e.g. T<=128 on EP32), keep a
-# single-bucket tile_m (64 for MXFP4) instead of scaling to 4x buckets (tm=256).
-# Larger batches (e.g. prefill m>=8192) keep default tm=256.
-_SMALL_GMM_MAX_ROWS = 4096
+# Tiered bucket caps for quantized GMM on TPU:
+# - m <= 1024 (T<=32 on EP32): single-bucket tm=64 (at HBM SOL, zero reload risk).
+# - 1024 < m <= 4096 (T=64/128): 2-bucket tm=128 (halves VMEM spills vs tm=256
+#   while preserving 128-row hot-expert headroom before weight reloads).
+# - m > 4096 (prefill) or BF16: keep default calculate_tiling (tm=256).
+_SMALL_GMM_MAX_ROWS = 1024
+_MID_GMM_MAX_ROWS = 4096
 # XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
 # T(2,128). Convert dispatch (M, 2, hidden // 2) -> (M, hidden) and combine norm
-# (M, hidden) -> (M, 2, hidden // 2) only over active 128-row prefix tiles so
-# XLA skips the full-capacity T(8,128)<->T(2,128) HBM/SparseCore copies.
+# (M, hidden) -> (M, 2, hidden // 2) only over active prefix tiles (64 rows at
+# m <= _PREFIX_MIN_ROWS, 128 rows above) so XLA skips full-capacity copies.
 _RAGGED_A2A_CHUNK_COLS = 4096
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
@@ -147,13 +150,16 @@ def compute_a2a_routing_tables(
 
 
 def _retile_tile_step(
-    tile_idx: jax.Array, dst: jax.Array, *, src: jax.Array, cols: int
+    tile_idx: jax.Array,
+    dst: jax.Array,
+    *,
+    src: jax.Array,
+    cols: int,
+    tile_m: int = _PREFIX_TILE_M,
 ) -> jax.Array:
-    start = tile_idx * _PREFIX_TILE_M
-    tile = lax.dynamic_slice(src, (start, 0, 0), (_PREFIX_TILE_M, 2, cols // 2))
-    return lax.dynamic_update_slice(
-        dst, tile.reshape((_PREFIX_TILE_M, cols)), (start, 0)
-    )
+    start = tile_idx * tile_m
+    tile = lax.dynamic_slice(src, (start, 0, 0), (tile_m, 2, cols // 2))
+    return lax.dynamic_update_slice(dst, tile.reshape((tile_m, cols)), (start, 0))
 
 
 def _retile_full(recv_buf: jax.Array, *, cols: int) -> jax.Array:
@@ -167,12 +173,16 @@ def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.
         return recv_buf
     m = recv_buf.shape[0]
     cols = recv_buf.shape[1] * recv_buf.shape[2]
-    if m <= _PREFIX_MIN_ROWS or m % _PREFIX_TILE_M != 0:
+    tile_m = _PREFIX_FAST_TILE_M if m <= _PREFIX_MIN_ROWS else _PREFIX_TILE_M
+    if m <= _PREFIX_TILE_M or m % tile_m != 0:
         return _retile_full(recv_buf, cols=cols)
-    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
+    num_tiles = (valid_count + (tile_m - 1)) // tile_m
     dst = jnp.empty((m, cols), dtype=recv_buf.dtype)
     return lax.fori_loop(
-        0, num_tiles, functools.partial(_retile_tile_step, src=recv_buf, cols=cols), dst
+        0,
+        num_tiles,
+        functools.partial(_retile_tile_step, src=recv_buf, cols=cols, tile_m=tile_m),
+        dst,
     )
 
 
@@ -417,28 +427,41 @@ def _apply_expert_output_norm(
     return lax.fori_loop(0, num_tiles, step, dst_buf)
 
 
-def _small_m_mx_tiling(
+def _capped_bucket_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
     rhs_cfgs: InputConfigs,
     vmem_limit_bytes: int,
     fuse_act: str | None = None,
+    *,
+    max_buckets: int,
 ) -> TileSizes:
-    """Keep single-bucket ``tile_m`` for small quantized batches on TPU.
-
-    ``calculate_tiling`` scales MXFP4 ``tile_m`` by up to 4 buckets (64 -> 256),
-    which bloats VMEM past 40 MiB, forces register spills, and compiles 4 unrolled
-    branches when each local expert only receives ~2-32 rows.
-    """
+    """Cap ``calculate_tiling`` bucket count to bound VMEM spills and reloads."""
     base = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
     if base.bucket_base is not None:
         return TileSizes(
-            tile_m=base.bucket_base,
+            tile_m=min(base.tile_m, max_buckets * base.bucket_base),
             tile_k=base.tile_k,
             tile_n=base.tile_n,
             bucket_base=base.bucket_base,
         )
     return base
+
+
+_small_m_mx_tiling = functools.partial(_capped_bucket_tiling, max_buckets=1)
+_mid_m_mx_tiling = functools.partial(_capped_bucket_tiling, max_buckets=2)
+
+
+def _select_mx_tile_info(
+    recv_capacity: int, rhs_quant_dtype: jnp.dtype | None
+) -> dict[str, Any]:
+    if rhs_quant_dtype is None:
+        return {}
+    if recv_capacity <= _SMALL_GMM_MAX_ROWS:
+        return {"tile_info": _small_m_mx_tiling}
+    if recv_capacity <= _MID_GMM_MAX_ROWS:
+        return {"tile_info": _mid_m_mx_tiling}
+    return {}
 
 
 def ergo_ep_all_to_all_local(
@@ -504,7 +527,7 @@ def ergo_ep_all_to_all_local(
     # global_tokens * min(topk, e_local) without dropping tokens.
     recv_capacity = ep_size * t_shard * min(topk, e_local)
     split_dispatch = (
-        recv_capacity > _PREFIX_MIN_ROWS
+        recv_capacity > _PREFIX_TILE_M
         and hidden_size > _RAGGED_A2A_CHUNK_COLS
         and hidden_size % 2 == 0
     )
@@ -537,11 +560,7 @@ def ergo_ep_all_to_all_local(
         gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
 
     group_offset = jnp.array([0], dtype=jnp.int32)
-    gmm_tile_kw: dict[str, Any] = (
-        {"tile_info": _small_m_mx_tiling}
-        if rhs_quant_dtype is not None and recv_capacity <= _SMALL_GMM_MAX_ROWS
-        else {}
-    )
+    gmm_tile_kw = _select_mx_tile_info(recv_capacity, rhs_quant_dtype)
     gmm1_res = fused_moe_gmm.gmm_wrapper(
         gmm1_in,
         w1,
