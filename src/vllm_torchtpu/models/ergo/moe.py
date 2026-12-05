@@ -62,7 +62,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 )
 
 from vllm_torchtpu import envs, utils
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
     fp32_matmul,
     prebuild_fp32_matmul_op,
@@ -802,6 +802,14 @@ class ErgoMoE(nn.Module):
 
     def _ep_all_to_all_forward(self, x: torch.Tensor) -> torch.Tensor:
         tokens = x.shape[0]
+        padding_state = token_padding._padding_state
+        is_padding = (
+            padding_state.get_local_padding_mask(tokens)
+            if padding_state is not None
+            and padding_state.local_padding_mask.shape[0] >= tokens
+            else None
+        )
+        valid_2d: torch.Tensor | None = None
         if self.tp_size > 1:
             t_shard = (tokens + self.tp_size - 1) // self.tp_size
             pad_rows = t_shard * self.tp_size - tokens
@@ -813,9 +821,16 @@ class ErgoMoE(nn.Module):
                 .squeeze(0)
             )
             weights, ids = self.route(x_shard)
-            if pad_rows:
-                valid_tok = (
-                    (
+            if is_padding is not None or pad_rows:
+                if is_padding is not None:
+                    valid_full = ~is_padding
+                    if pad_rows:
+                        pad_false = torch.zeros(
+                            pad_rows, device=x.device, dtype=torch.bool
+                        )
+                        valid_full = torch.cat([valid_full, pad_false], dim=0)
+                else:
+                    valid_full = (
                         torch.arange(
                             t_shard * self.tp_size,
                             device=x.device,
@@ -823,16 +838,21 @@ class ErgoMoE(nn.Module):
                         )
                         < tokens
                     )
-                    .reshape(self.tp_size, t_shard)
+                valid_tok = (
+                    valid_full.reshape(self.tp_size, t_shard)
                     .index_select(0, tp_rank_buf)
                     .squeeze(0)
                 )
                 valid_2d = valid_tok[:, None]
-                weights = torch.where(valid_2d, weights, torch.zeros_like(weights))
-                ids = torch.where(valid_2d, ids, torch.full_like(ids, -1))
         else:
             x_shard = x
             weights, ids = self.route(x_shard)
+            if is_padding is not None:
+                valid_2d = (~is_padding)[:, None]
+
+        if valid_2d is not None:
+            weights = torch.where(valid_2d, weights, torch.zeros_like(weights))
+            ids = torch.where(valid_2d, ids, torch.full_like(ids, -1))
 
         # Run the independent local/TP shared expert before entering the EP
         # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.

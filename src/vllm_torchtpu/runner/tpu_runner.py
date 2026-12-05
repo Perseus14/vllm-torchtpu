@@ -6595,6 +6595,7 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
             VllmCompressedTensorsW4ANMxfp4MoEMethod,
         )
+        from vllm_torchtpu.models.ergo.moe import ErgoMoE
 
         uses_mxfp4_moe = any(
             isinstance(
@@ -6603,7 +6604,11 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        uses_ergo_a2a_moe = any(
+            isinstance(module, ErgoMoE) and module.use_ep_all_to_all
+            for module in self.model.modules()
+        )
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or uses_ergo_a2a_moe:
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target

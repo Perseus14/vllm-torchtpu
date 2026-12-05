@@ -974,8 +974,16 @@ def test_tiered_mx_tiling_caps_buckets():
             jnp.float4_e2m1fn,
             [a2a_ops._mid_m_mx_tiling] * 2 + [a2a_ops._small_m_mx_tiling] * 2,
         ),  # m=4096 -> lax.cond(tm=64, tm=128)
-        (32, 32, jnp.float4_e2m1fn, [None, None]),  # m=8192 -> default tm=256
+        (
+            32,
+            32,
+            jnp.float4_e2m1fn,
+            [a2a_ops._small_m_mx_tiling] * 6
+            + [a2a_ops._mid_m_mx_tiling] * 2
+            + [None, None],
+        ),  # tiered (512, 1024, 4096, 8192)
         (32, 2, None, [None, None]),  # BF16 keeps default tiling
+        (32, 32, None, [None] * 8),  # BF16 tiered keeps default tiling across 4 tiers
     ],
 )
 def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
@@ -1143,6 +1151,239 @@ def test_jax_shard_map_dispatch_and_combine_chunked_3d_parity(monkeypatch):
     _run_jax_shard_map_case(
         ep=4, num_experts=16, t_shard=3, topk=4, mesh_order=(2, 0, 3, 1), use_mxfp4=True
     )
+
+
+def test_select_recv_capacity_tiers_and_chunk_rows():
+    """Capacity tiers activate above ``_MID_GMM_MAX_ROWS`` and bound min/max."""
+    assert a2a_ops._select_recv_capacity_tiers(512, min_cap=128) == (512,)
+    assert a2a_ops._select_recv_capacity_tiers(4096, min_cap=128) == (4096,)
+    assert a2a_ops._select_recv_capacity_tiers(8192, min_cap=128) == (
+        512,
+        1024,
+        4096,
+        8192,
+    )
+    assert a2a_ops._select_recv_capacity_tiers(32768, min_cap=128) == (
+        512,
+        1024,
+        4096,
+        8192,
+        32768,
+    )
+    tiers_64k = a2a_ops._select_recv_capacity_tiers(65536, min_cap=128)
+    assert tiers_64k == (512, 1024, 4096, 8192, 65536)
+
+    expected_idx = [
+        (0, 0),
+        (512, 0),
+        (513, 1),
+        (1024, 1),
+        (1025, 2),
+        (4096, 2),
+        (4097, 3),
+        (8192, 3),
+        (8193, 4),
+        (65536, 4),
+    ]
+    for val, idx in expected_idx:
+        got = int(a2a_ops._select_tier_branch_idx(jnp.int32(val), tiers_64k))
+        assert got == idx, f"max_recv={val}: expected {idx}, got {got}"
+
+    # Verify end-to-end branch selection inside ergo_ep_all_to_all_local (not
+    # just StableHLO emission): masked routes select tier 0 (512).
+    ep_size, num_experts, t_shard, topk = 32, 256, 256, 8
+    e_local = num_experts // ep_size
+    hidden, inter = 64, 32
+    seen_caps: list[int] = []
+    real_switch = jax.lax.switch
+
+    def _recording_switch(index, branches, operand):
+        if operand is None and not isinstance(index, jax.core.Tracer):
+            seen_caps.append(int(index))
+        return real_switch(index, branches, operand)
+
+    with (
+        patch.object(jax.lax, "switch", _recording_switch),
+        patch.object(jax.lax, "ragged_all_to_all", lambda x, out, *a, **kw: out),
+        patch.object(
+            fused_moe_gmm,
+            "gmm_wrapper",
+            lambda lhs, rhs, *a, **kw: jnp.zeros(
+                (lhs.shape[0], rhs.shape[-1]), dtype=lhs.dtype
+            ),
+        ),
+    ):
+        a2a_ops.ergo_ep_all_to_all_local(
+            jnp.zeros((t_shard, hidden), jnp.bfloat16),
+            jnp.zeros((e_local, hidden, inter), jnp.bfloat16),
+            jnp.zeros((e_local, inter, hidden), jnp.bfloat16),
+            None,
+            None,
+            jnp.zeros((t_shard, topk), jnp.float32),
+            jnp.full((t_shard, topk), -1, jnp.int32),
+            jnp.ones((e_local, hidden), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            ep_size=ep_size,
+            num_experts=num_experts,
+            topk=topk,
+            activation="relu2_no_mul",
+            expert_to_slot=tuple(range(num_experts)),
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+        )
+    assert seen_caps == [0]
+
+
+def test_ergo_ep_all_to_all_local_tiered_switch_emits_case():
+    """Large ``recv_capacity`` emits ``stablehlo.case`` with 512..full tiers."""
+    ep_size, num_experts, t_shard, topk = 32, 256, 256, 8
+    e_local = num_experts // ep_size
+    hidden, inter = 8192, 4096
+    seen_r2a_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _recording_r2a(x, out, *a, **kw):
+        del a, kw
+        seen_r2a_shapes.append((x.shape, out.shape))
+        return out + x[:1].sum().astype(out.dtype) * 0
+
+    def _recording_gmm(lhs, rhs, *a, **kw):
+        del a, kw
+        return jnp.zeros((lhs.shape[0], rhs.shape[-1]), dtype=lhs.dtype) + (
+            lhs[:, :1].astype(lhs.dtype) * 0
+        )
+
+    with (
+        patch.object(jax.lax, "ragged_all_to_all", _recording_r2a),
+        patch.object(fused_moe_gmm, "gmm_wrapper", _recording_gmm),
+    ):
+        exp = jax.export.export(
+            jax.jit(
+                lambda x, w1, w2, w1s, w2s, tw, ti, eos, rk: (
+                    a2a_ops.ergo_ep_all_to_all_local(
+                        x,
+                        w1,
+                        w2,
+                        w1s,
+                        w2s,
+                        tw,
+                        ti,
+                        eos,
+                        rk,
+                        ep_size=ep_size,
+                        num_experts=num_experts,
+                        topk=topk,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                    )
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((t_shard, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_local, hidden, inter), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, inter, hidden), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, hidden // 32, 1, inter), jnp.float32),
+            jax.ShapeDtypeStruct((e_local, inter // 32, 1, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.int32),
+            jax.ShapeDtypeStruct((e_local, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((1, 1), jnp.int32),
+        )
+    assert [
+        out_s[0] for x_s, out_s in seen_r2a_shapes if len(out_s) == 3 and x_s[0] == 2048
+    ] == [512, 1024, 4096, 8192, 65536]
+    mlir = exp.mlir_module()
+    assert "stablehlo.case" in mlir
+    for cap in (512, 1024, 4096, 8192, 65536):
+        assert f"tensor<{cap}x2x4096xbf16>" in mlir
+    # Combine stays in (2, 4096) until the post-reduction reshape to hidden=8192.
+    assert "tensor<2048x8192xbf16>" not in mlir
+
+
+@pytest.mark.parametrize("chunk_rows", [5, 8])
+def test_jax_shard_map_tiered_and_chunked_gather_parity(monkeypatch, chunk_rows: int):
+    """Tiered ``lax.switch`` + non-divisible chunked gather/reduce matches ref."""
+    monkeypatch.setattr(a2a_ops, "_RAGGED_A2A_CHUNK_COLS", 16)
+    monkeypatch.setattr(a2a_ops, "_PREFIX_MIN_ROWS", 16)
+    monkeypatch.setattr(a2a_ops, "_PREFIX_TILE_M", 8)
+    monkeypatch.setattr(a2a_ops, "_MID_GMM_MAX_ROWS", 16)
+    monkeypatch.setattr(a2a_ops, "_RECV_CAPACITY_TIERS", (12, 24))
+    # chunk_rows=5 -> n_routes=12 (5+5+2); chunk_rows=8 -> chunk_tok=2 (2+1 tokens).
+    monkeypatch.setattr(a2a_ops, "_GATHER_CHUNK_ROWS", chunk_rows)
+    _run_jax_shard_map_case(
+        ep=4, num_experts=16, t_shard=3, topk=4, mesh_order=(2, 0, 3, 1), use_mxfp4=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("tp", "dp", "tp_rank", "tokens", "num_valid"),
+    [(1, 2, 0, 6, 2), (2, 1, 0, 8, 3), (2, 1, 0, 7, 3), (2, 1, 1, 7, 5)],
+)
+@torch.inference_mode()
+def test_ergo_moe_token_padding_mask_clears_padded_routes(
+    monkeypatch, tp: int, dp: int, tp_rank: int, tokens: int, num_valid: int
+):
+    """Active ``TokenPaddingState`` masks padded rows before EP A2A dispatch."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    hidden = 32
+    config = _tiny_config(
+        hidden_size=hidden,
+        moe_intermediate_size=32,
+        shared_intermediate_size=24,
+        num_experts=8,
+        num_experts_per_tok=2,
+    )
+    tensors = _moe_checkpoint(
+        config, torch.bfloat16, seed=911 + tp + dp, quantization=None
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_ALL_TO_ALL", True)
+    moe, tp_group, _ = _make_rank_moe(
+        monkeypatch,
+        config,
+        tensors,
+        tp=tp,
+        dp=dp,
+        tp_rank=tp_rank,
+        dp_rank=0,
+        quantization=None,
+    )
+    x = torch.randn(
+        tokens, hidden, generator=torch.Generator().manual_seed(912)
+    ).bfloat16()
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _capture_a2a(x_shard, weights, ids):
+        seen.append((weights.clone(), ids.clone()))
+        return torch.zeros_like(x_shard)
+
+    monkeypatch.setattr(moe, "_cpu_ep_all_to_all", _capture_a2a)
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", lambda v: v)
+    tp_group.all_gather = lambda val, dim: val.repeat(tp, 1)
+
+    state = token_padding.TokenPaddingState.create(16, torch.device("cpu"))
+    state.update(num_valid, tokens)
+    token_padding.set_padding_state(state)
+    try:
+        moe(x)
+    finally:
+        token_padding.set_padding_state(None)
+
+    assert len(seen) == 1
+    w_seen, ids_seen = seen[0]
+    t_shard = (tokens + tp - 1) // tp
+    for row in range(t_shard):
+        global_idx = tp_rank * t_shard + row
+        if global_idx < num_valid:
+            assert (ids_seen[row] >= 0).all()
+            assert (w_seen[row] > 0).all()
+        else:
+            assert (ids_seen[row] == -1).all()
+            assert (w_seen[row] == 0).all()
 
 
 def test_cpu_ep_all_to_all_gloo_multiprocessing(tmp_path):

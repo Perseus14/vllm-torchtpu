@@ -61,6 +61,13 @@ _MID_GMM_MAX_ROWS = 4096
 # (M, hidden) -> (M, 2, hidden // 2) only over active prefix tiles (64 rows at
 # m <= _PREFIX_MIN_ROWS, 128 rows above) so XLA skips full-capacity copies.
 _RAGGED_A2A_CHUNK_COLS = 4096
+# Keep dispatch/combine gathers at <=16 MiB (1024 x 8192 x 2 B) so XLA keeps
+# them on TC/VPU instead of contending on SparseCore alongside ragged_all_to_all.
+_GATHER_CHUNK_ROWS = 1024
+# Dynamic receive capacity tiers selected from global max_recv for large
+# buckets (full_cap > _MID_GMM_MAX_ROWS), avoiding 1 GiB+ HBM transfers when
+# live rows per core are small (e.g. steady-state single-prompt prefill).
+_RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -546,6 +553,79 @@ def _run_moe_gmm_ffn(
     )
 
 
+def _gather_rows_chunked(src: jax.Array, indices: jax.Array) -> jax.Array:
+    """Gather rows in ``_GATHER_CHUNK_ROWS`` slices to avoid SC gather offload."""
+    n = indices.shape[0]
+    if n <= _GATHER_CHUNK_ROWS:
+        return src[indices]
+    return jnp.concatenate(
+        [
+            src[indices[s : min(s + _GATHER_CHUNK_ROWS, n)]]
+            for s in range(0, n, _GATHER_CHUNK_ROWS)
+        ],
+        axis=0,
+    )
+
+
+def _select_recv_capacity_tiers(full_cap: int, *, min_cap: int) -> tuple[int, ...]:
+    """Return ascending receive capacity tiers for large buckets."""
+    if full_cap <= _MID_GMM_MAX_ROWS:
+        return (full_cap,)
+    return tuple(c for c in _RECV_CAPACITY_TIERS if min_cap < c < full_cap) + (
+        full_cap,
+    )
+
+
+def _select_tier_branch_idx(max_recv: jax.Array, tiers: tuple[int, ...]) -> jax.Array:
+    """Map scalar ``max_recv`` to the smallest tier index ``tiers[i] >= max_recv``."""
+    bounds = jnp.asarray(tiers[:-1], dtype=jnp.int32)
+    return jnp.sum(max_recv > bounds, dtype=jnp.int32)
+
+
+def _reduce_combine_outputs(
+    combine_out: jax.Array,
+    inv_perm: jax.Array,
+    valid_2d: jax.Array,
+    topk_weights: jax.Array,
+    *,
+    t_shard: int,
+    topk: int,
+    hidden_size: int,
+    topk_weights_float32: bool,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Unpermute combined rows in their native shape, weight, and sum in chunks."""
+    out_tail = combine_out.shape[1:]
+    bcast_tail = (1,) * len(out_tail)
+    weight_dtype = jnp.float32 if topk_weights_float32 else out_dtype
+    w = jnp.where(valid_2d, topk_weights.astype(weight_dtype), 0)
+    n_routes = t_shard * topk
+    chunk_tok = max(1, _GATHER_CHUNK_ROWS // topk)
+    if n_routes <= _GATHER_CHUNK_ROWS or t_shard <= chunk_tok:
+        unpermuted = combine_out[inv_perm].reshape((t_shard, topk, *out_tail))
+        valid_mask = valid_2d.reshape((t_shard, topk, *bcast_tail))
+        unpermuted = jnp.where(valid_mask, unpermuted, 0)
+        summed = (
+            (unpermuted * w.reshape((t_shard, topk, *bcast_tail)))
+            .sum(axis=1)
+            .astype(out_dtype)
+        )
+        return summed.reshape((t_shard, hidden_size))
+
+    inv_2d = inv_perm.reshape((t_shard, topk))
+    chunks = []
+    for s in range(0, t_shard, chunk_tok):
+        e = min(s + chunk_tok, t_shard)
+        rows = e - s
+        sub_inv = inv_2d[s:e].reshape((-1,))
+        sub_unperm = combine_out[sub_inv].reshape((rows, topk, *out_tail))
+        sub_valid = valid_2d[s:e].reshape((rows, topk, *bcast_tail))
+        sub_unperm = jnp.where(sub_valid, sub_unperm, 0)
+        sub_w = w[s:e].reshape((rows, topk, *bcast_tail))
+        chunks.append((sub_unperm * sub_w).sum(axis=1).astype(out_dtype))
+    return jnp.concatenate(chunks, axis=0).reshape((t_shard, hidden_size))
+
+
 def ergo_ep_all_to_all_local(
     x_shard: jax.Array,
     w1: jax.Array,
@@ -589,9 +669,6 @@ def ergo_ep_all_to_all_local(
         topk_ids, slot_map, ep_size, num_experts, axis_name, me=me
     )
 
-    pair_tok = jnp.arange(n_routes, dtype=jnp.int32) // topk
-    send_buf = x_shard[pair_tok[perm]]
-
     input_offsets_1 = lax.dynamic_slice(
         all_send_offsets, (me, 0), (1, num_experts)
     ).reshape((num_experts,))
@@ -607,26 +684,19 @@ def ergo_ep_all_to_all_local(
 
     # Distinct top-k experts per token bound any rank's received rows to
     # global_tokens * min(topk, e_local) without dropping tokens.
-    recv_capacity = ep_size * t_shard * min(topk, e_local)
+    full_recv_capacity = ep_size * t_shard * min(topk, e_local)
     split_dispatch = (
-        recv_capacity > _PREFIX_TILE_M
+        full_recv_capacity > _PREFIX_TILE_M
         and hidden_size > _RAGGED_A2A_CHUNK_COLS
         and hidden_size % 2 == 0
     )
-    dispatch_buf = (
-        send_buf.reshape((n_routes, 2, hidden_size // 2))
-        if split_dispatch
-        else send_buf
+    # Compute token index directly from sorted route index:
+    # pair_tok[perm] == perm // topk, avoiding a gather on SC.
+    tok_idx = perm // topk
+    dispatch_src = (
+        x_shard.reshape((t_shard, 2, hidden_size // 2)) if split_dispatch else x_shard
     )
-    recv_buf = lax.ragged_all_to_all(
-        dispatch_buf,
-        jnp.empty((recv_capacity, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
-        input_offsets_1,
-        send_sizes_1,
-        output_offsets_1,
-        recv_sizes_1,
-        axis_name=axis_name,
-    )
+    dispatch_buf = _gather_rows_chunked(dispatch_src, tok_idx)
 
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
@@ -637,34 +707,7 @@ def ergo_ep_all_to_all_local(
         all_counts, (0, me * e_local), (ep_size, e_local)
     ).sum(axis=0, dtype=jnp.int32)
     valid_count = group_sizes.sum(dtype=jnp.int32)
-    gmm1_in = _retile_dispatch_prefix(recv_buf, valid_count)
-    if padded_hidden_size > hidden_size:
-        gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
-
     group_offset = jnp.array([0], dtype=jnp.int32)
-    gmm2_res = _run_moe_gmm_ffn(
-        (
-            gmm1_in,
-            w1,
-            w1_scale,
-            w2,
-            w2_scale,
-            group_sizes,
-            group_offset,
-            valid_count,
-        ),
-        recv_capacity=recv_capacity,
-        out_dtype=x_shard.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    normed = _apply_expert_output_norm(
-        gmm2_res,
-        group_sizes,
-        expert_output_scale,
-        eps=expert_output_norm_eps,
-        out_dtype=x_shard.dtype,
-        combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
-    )
 
     input_offsets_2 = (
         lax.dynamic_slice(dst_offsets_by_dst_e_src, (me, 0, 0), (1, e_local, ep_size))
@@ -674,21 +717,81 @@ def ergo_ep_all_to_all_local(
     output_offsets_2 = lax.dynamic_slice(
         all_send_offsets, (0, me * e_local), (ep_size, e_local)
     ).reshape((num_experts,))
-    combine_out = lax.ragged_all_to_all(
-        normed,
-        jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
-        input_offsets_2,
-        recv_sizes_1,
-        output_offsets_2,
-        send_sizes_1,
-        axis_name=axis_name,
-    ).reshape((n_routes, hidden_size))
 
-    unpermuted = combine_out[inv_perm].reshape((t_shard, topk, hidden_size))
-    unpermuted = jnp.where(valid_2d[:, :, None], unpermuted, 0)
-    weight_dtype = jnp.float32 if topk_weights_float32 else x_shard.dtype
-    w = jnp.where(valid_2d, topk_weights.astype(weight_dtype), 0)
-    return (unpermuted * jnp.expand_dims(w, axis=-1)).sum(axis=1).astype(x_shard.dtype)
+    def run_tier(_unused: None = None, *, tier_cap: int) -> jax.Array:
+        recv_buf = lax.ragged_all_to_all(
+            dispatch_buf,
+            jnp.empty((tier_cap, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+            input_offsets_1,
+            send_sizes_1,
+            output_offsets_1,
+            recv_sizes_1,
+            axis_name=axis_name,
+        )
+        gmm1_in = _retile_dispatch_prefix(recv_buf, valid_count)
+        if padded_hidden_size > hidden_size:
+            gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
+        gmm2_res = _run_moe_gmm_ffn(
+            (
+                gmm1_in,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                group_sizes,
+                group_offset,
+                valid_count,
+            ),
+            recv_capacity=tier_cap,
+            out_dtype=x_shard.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        normed = _apply_expert_output_norm(
+            gmm2_res,
+            group_sizes,
+            expert_output_scale,
+            eps=expert_output_norm_eps,
+            out_dtype=x_shard.dtype,
+            combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
+        )
+        return lax.ragged_all_to_all(
+            normed,
+            jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
+            input_offsets_2,
+            recv_sizes_1,
+            output_offsets_2,
+            send_sizes_1,
+            axis_name=axis_name,
+        )
+
+    tiers = _select_recv_capacity_tiers(
+        full_recv_capacity, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+    )
+    if len(tiers) == 1:
+        combine_out = run_tier(tier_cap=tiers[0])
+    else:
+        recv_by_rank = all_counts.reshape((ep_size, ep_size, e_local)).sum(
+            axis=(0, 2), dtype=jnp.int32
+        )
+        max_recv = jnp.max(recv_by_rank)
+        branch_idx = _select_tier_branch_idx(max_recv, tiers)
+        combine_out = lax.switch(
+            branch_idx,
+            [functools.partial(run_tier, tier_cap=c) for c in tiers],
+            None,
+        )
+
+    return _reduce_combine_outputs(
+        combine_out,
+        inv_perm,
+        valid_2d,
+        topk_weights,
+        t_shard=t_shard,
+        topk=topk,
+        hidden_size=hidden_size,
+        topk_weights_float32=topk_weights_float32,
+        out_dtype=x_shard.dtype,
+    )
 
 
 def ergo_ep_all_to_all(
