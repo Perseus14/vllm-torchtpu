@@ -42,7 +42,10 @@ from torch import nn
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.ergo_megakernel import (
     ErgoMegakernelConfig,
+    load_ergo_config_from_dir,
+    load_ergo_mxfp4_safetensors_sharded,
     make_ergo_decode_step,
+    make_ergo_tp_mesh,
     pack_mxfp4_kmajor,
     prepare_ergo_weights_from_state,
     residual_gate_coeffs,
@@ -519,9 +522,149 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
         )
 
 
+def _inproc_tp2_safetensors_and_single_tok() -> None:
+    import json
+    import tempfile
+
+    import safetensors.numpy as st_np
+
+    cfg = _tiny_cfg(quantization="mxfp4", aux_layers=(4,))
+    ckpt = _build_ckpt(cfg, seed=77)
+    mesh = make_ergo_tp_mesh(jax.devices("cpu"))
+    assert mesh.size == 2
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_json = {
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "local_attention_window": cfg.local_attention_window,
+            "global_attention_every_n_layers": cfg.global_attention_every_n_layers,
+            "global_attention_scale": cfg.global_attention_scale,
+            "num_dense_blocks": cfg.num_dense_blocks,
+            "first_dense_intermediate_size": cfg.first_dense_intermediate_size,
+            "num_experts": cfg.num_experts,
+            "num_experts_per_tok": cfg.num_experts_per_tok,
+            "moe_intermediate_size": cfg.moe_intermediate_size,
+            "shared_intermediate_size": cfg.shared_intermediate_size,
+            "rope_theta": cfg.rope_theta,
+            "rms_norm_eps": cfg.rms_norm_eps,
+            "moe_routed_scaling_factor": cfg.moe_routed_scaling_factor,
+            "quantization_config": {"quant_method": "mxfp4"},
+        }
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg_json, f)
+
+        shard0: dict[str, np.ndarray] = {}
+        shard1: dict[str, np.ndarray] = {}
+        weight_map: dict[str, str] = {}
+        import ml_dtypes
+
+        bf16_np = ml_dtypes.bfloat16
+        for k, t in ckpt.items():
+            if t.dtype == torch.bfloat16:
+                arr = t.detach().cpu().float().numpy().astype(bf16_np)
+            else:
+                arr = t.detach().cpu().numpy()
+            if k.startswith("layers.2.") or k.startswith("layers.3."):
+                shard1[k] = arr
+                weight_map[k] = "model-00002-of-00002.safetensors"
+            else:
+                shard0[k] = arr
+                weight_map[k] = "model-00001-of-00002.safetensors"
+
+        st_np.save_file(
+            shard0, os.path.join(tmpdir, "model-00001-of-00002.safetensors")
+        )
+        st_np.save_file(
+            shard1, os.path.join(tmpdir, "model-00002-of-00002.safetensors")
+        )
+        with open(
+            os.path.join(tmpdir, "model.safetensors.index.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump({"weight_map": weight_map}, f)
+
+        loaded_cfg = load_ergo_config_from_dir(tmpdir, aux_layers=(4,))
+        assert loaded_cfg == cfg
+
+        w_stream = load_ergo_mxfp4_safetensors_sharded(
+            tmpdir, mesh, loaded_cfg, num_workers=2
+        )
+        w_ref = prepare_ergo_weights_from_state(ckpt, loaded_cfg, tp_size=2)
+        for key, ref_arr in w_ref.items():
+            got = np.asarray(w_stream[key])
+            if np.issubdtype(ref_arr.dtype, np.floating):
+                np.testing.assert_allclose(
+                    got.astype(np.float32),
+                    ref_arr.astype(np.float32),
+                    rtol=0.0,
+                    atol=0.0,
+                    err_msg=f"mismatch for {key}",
+                )
+            else:
+                assert np.array_equal(got, ref_arr), f"mismatch for {key}"
+
+    # Verify partial chunk [2 toks, -1, -1] + 2 single-token decode steps.
+    seq_full = [12, 45, 78, 199]
+    [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_full])
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=1,
+        page_size=8,
+        hier=0,
+        interpret=pltpu.InterpretParams(detect_races=False),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    kv = jax.device_put(
+        jnp.zeros(
+            (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    pt = jax.device_put(jnp.arange(8, dtype=jnp.int32)[None, :], sp_rep)
+
+    # Step 1: 2-token partial chunk [12, 45, -1, -1] at [0, 1, -1, -1].
+    ctrl0 = np.full((3, 8), -1, dtype=np.int32)
+    ctrl0[2, :] = 0
+    ctrl0[0, :2] = [12, 45]
+    ctrl0[1, :2] = [0, 1]
+    nxt0, kv, aux0, lg0 = step(jax.device_put(ctrl0, sp_rep), pt, w_stream, kv)
+    del nxt0, aux0, lg0
+
+    # Step 2 & 3: single-token decode [78] @ pos=2, [199] @ pos=3.
+    mk_logits_tail = []
+    for pos, tid in ((2, 78), (3, 199)):
+        ctrl_s = np.full((3, 8), -1, dtype=np.int32)
+        ctrl_s[2, :] = 0
+        ctrl_s[0, 0] = tid
+        ctrl_s[1, 0] = pos
+        nxt_s, kv, aux_s, lg_s = step(jax.device_put(ctrl_s, sp_rep), pt, w_stream, kv)
+        lg_full = np.concatenate([np.asarray(lg_s[r, 0]) for r in range(2)], axis=-1)
+        mk_logits_tail.append(lg_full)
+        rel = float(
+            np.linalg.norm(np.asarray(aux_s[0, 0, 0]) - ref_streams[4][pos])
+            / (np.linalg.norm(ref_streams[4][pos]) + 1e-8)
+        )
+        assert rel < 0.03, f"pos={pos} aux rel={rel:.5f}"
+        assert int(nxt_s[0, 0]) == int(np.argmax(lg_full))
+
+    for idx, pos in enumerate((2, 3)):
+        assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
+
+
 _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
+    "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
 }
 
 
@@ -577,6 +720,56 @@ def test_tp2_multistep_parity_and_race_free() -> None:
 
 def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
     _spawn_cpu_subtest(4, "tp4_r4_and_r16")
+
+
+def test_tp2_safetensors_and_single_tok() -> None:
+    _spawn_cpu_subtest(2, "tp2_safetensors_and_single_tok")
+
+
+def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
+    import json
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    script = os.path.join(repo_root, "scripts", "benchmark_ergo_megakernel_m1b.py")
+    out_dir = os.path.join(str(tmp_path), "m1b_dry")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        MALLOC_ARENA_MAX="2",
+        PYTHONPATH=f"{os.path.join(repo_root, 'src')}:{repo_root}",
+        XLA_FLAGS=f"{_DEVICE_FLAG}=2",
+    )
+    res = subprocess.run(
+        [
+            sys.executable or "python3",
+            script,
+            "--dry-run-cpu",
+            "--out-dir",
+            out_dir,
+            "--steps",
+            "4",
+            "--warmup",
+            "2",
+            "--max-seq-pages",
+            "32",
+            "--page-size",
+            "8",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-4000:]
+    with open(os.path.join(out_dir, "m1b_results.json"), encoding="utf-8") as f:
+        report = json.load(f)
+    assert report["status"] == "OK"
+    assert report["tp_size"] == 2
+    for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
+        b = report["benchmarks"][key]
+        assert b["steps"] == 4.0
+        assert b["finite_ok"] == 1.0
+        assert 0.0 < b["min_ms"] <= b["p50_ms"] <= b["p99_ms"] <= b["max_ms"]
 
 
 @pytest.mark.parametrize("tp", [2, 32])

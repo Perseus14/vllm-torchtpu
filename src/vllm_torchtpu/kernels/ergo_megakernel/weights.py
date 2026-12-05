@@ -15,7 +15,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+import os
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Any
 
 import jax
@@ -324,3 +328,366 @@ def prepare_ergo_weights_from_state(
             "ErgoMegakernelConfig requires num_hidden_layers > num_dense_blocks"
         )
     return out
+
+
+def make_ergo_tp_mesh(devices: Sequence[Any] | None = None) -> jax.sharding.Mesh:
+    """Build a 1D `tp` Mesh ordered `(z, y, x, core)` for `HIER=6` collectives.
+
+    Falls back to `(process_index, device_id)` ordering on CPU / hosts without
+    3D torus `coords`.
+    """
+    devs = list(jax.devices("tpu") if devices is None else devices)
+
+    def _sort_key(dev: Any) -> tuple[int, int, int, int, int]:
+        coords = getattr(dev, "coords", None)
+        if coords is not None and len(coords) >= 3:
+            core = int(getattr(dev, "core_on_chip", 0))
+            return (int(coords[2]), int(coords[1]), int(coords[0]), core, int(dev.id))
+        return (int(getattr(dev, "process_index", 0)), 0, 0, int(dev.id), int(dev.id))
+
+    ordered = sorted(devs, key=_sort_key)
+    return jax.sharding.Mesh(np.array(ordered), ("tp",))
+
+
+def _slice_bf16(sl: Any) -> np.ndarray:
+    arr = np.asarray(sl)
+    if arr.dtype == _BF16_NP:
+        return arr
+    return arr.astype(_BF16_NP)
+
+
+def _slice_f32(sl: Any) -> np.ndarray:
+    return np.asarray(sl, dtype=np.float32)
+
+
+def _slice_u8(sl: Any) -> np.ndarray:
+    return np.asarray(sl, dtype=np.uint8)
+
+
+def load_ergo_config_from_dir(
+    weights_dir: str, *, aux_layers: tuple[int, ...] = ()
+) -> ErgoMegakernelConfig:
+    """Construct `ErgoMegakernelConfig` directly from a checkpoint `config.json`."""
+    with open(os.path.join(weights_dir, "config.json"), encoding="utf-8") as f:
+        raw = json.load(f)
+    q_cfg = raw.get("quantization_config") or {}
+    quant = q_cfg.get("quant_method") if isinstance(q_cfg, dict) else None
+    if quant is None and "mxfp4" in os.path.basename(os.path.normpath(weights_dir)):
+        quant = "mxfp4"
+    return ErgoMegakernelConfig(
+        vocab_size=int(raw["vocab_size"]),
+        hidden_size=int(raw["hidden_size"]),
+        num_hidden_layers=int(raw["num_hidden_layers"]),
+        num_attention_heads=int(raw["num_attention_heads"]),
+        num_key_value_heads=int(raw["num_key_value_heads"]),
+        head_dim=int(raw["head_dim"]),
+        local_attention_window=int(raw["local_attention_window"]),
+        global_attention_every_n_layers=int(raw["global_attention_every_n_layers"]),
+        global_attention_scale=raw.get("global_attention_scale"),
+        num_dense_blocks=int(raw["num_dense_blocks"]),
+        first_dense_intermediate_size=int(raw["first_dense_intermediate_size"]),
+        num_experts=int(raw["num_experts"]),
+        num_experts_per_tok=int(raw["num_experts_per_tok"]),
+        moe_intermediate_size=int(raw["moe_intermediate_size"]),
+        shared_intermediate_size=int(raw["shared_intermediate_size"]),
+        rope_theta=float(raw.get("rope_theta", 1_000_000.0)),
+        rms_norm_eps=float(raw.get("rms_norm_eps", 1e-12)),
+        moe_routed_scaling_factor=float(raw.get("moe_routed_scaling_factor", 8.0**0.5)),
+        quantization=quant,
+        aux_layers=aux_layers,
+    )
+
+
+def load_ergo_mxfp4_safetensors_sharded(
+    weights_dir: str,
+    mesh: jax.sharding.Mesh,
+    cfg: ErgoMegakernelConfig,
+    *,
+    num_workers: int = 8,
+) -> dict[str, jax.Array]:
+    """Stream per-host slices from safetensors shards onto `mesh` layer by layer.
+
+    Each host reads only the TP/EP slices owned by its local devices, keeping
+    host RAM small and avoiding co-residency with stock PyTorch weights.
+    """
+    import safetensors
+
+    tp_size = mesh.size
+    cfg.validate(tp_size, page_size=8)
+    my_pid = jax.process_index()
+    mesh_devs = list(mesh.devices.flat)
+    local_pairs = [
+        (rank, dev) for rank, dev in enumerate(mesh_devs) if dev.process_index == my_pid
+    ]
+    n_loc = len(local_pairs)
+    local_ranks = [r for r, _ in local_pairs]
+
+    idx_path = os.path.join(weights_dir, "model.safetensors.index.json")
+    if os.path.exists(idx_path):
+        with open(idx_path, encoding="utf-8") as f:
+            weight_map: dict[str, str] = json.load(f)["weight_map"]
+    else:
+        single_name = "model.safetensors"
+        with safetensors.safe_open(
+            os.path.join(weights_dir, single_name), framework="numpy"
+        ) as sf:
+            weight_map = {k: single_name for k in sf}
+
+    h = cfg.hidden_size
+    l_tot = cfg.num_hidden_layers
+    l_dense = cfg.num_dense_blocks
+    l_moe = cfg.num_moe_layers
+    nh = cfg.num_attention_heads // tp_size
+    rep_kv = tp_size // cfg.num_key_value_heads
+    hd = cfg.head_dim
+    qkv_w = (nh + 2) * hd
+    i_dense_r = cfg.first_dense_intermediate_size // tp_size
+    is_r = cfg.shared_intermediate_size // tp_size
+    er = cfg.num_experts // tp_size
+    i_moe = cfg.moe_intermediate_size
+    v_r = cfg.vocab_size // tp_size
+    q_tot = cfg.num_attention_heads * hd
+    k_tot = cfg.num_key_value_heads * hd
+    is_mxfp4 = cfg.quantization == "mxfp4"
+    if l_moe <= 0:
+        raise ValueError(
+            "ErgoMegakernelConfig requires num_hidden_layers > num_dense_blocks"
+        )
+
+    # Pre-allocate ONLY this host's rank slices before streaming shard reads.
+    host_arrs: dict[str, np.ndarray] = {
+        "emb": np.empty((n_loc, v_r, h), dtype=np.float32),
+        "lmw": np.empty((n_loc, h, v_r), dtype=_BF16_NP),
+        "fnorm": np.empty((n_loc, h), dtype=np.float32),
+        "wqkv": np.empty((n_loc, l_tot, h, qkv_w), dtype=_BF16_NP),
+        "wo": np.empty((n_loc, l_tot, nh * hd, h), dtype=_BF16_NP),
+        "smalls": np.empty((n_loc, l_tot, 9, h), dtype=np.float32),
+        "qk_norms": np.empty((n_loc, l_tot, 2, hd), dtype=np.float32),
+        "dense_up": (
+            np.empty((n_loc, l_dense, h, i_dense_r), dtype=_BF16_NP)
+            if l_dense > 0
+            else np.zeros((n_loc, 1, 8, 128), dtype=_BF16_NP)
+        ),
+        "dense_down": (
+            np.empty((n_loc, l_dense, i_dense_r, h), dtype=_BF16_NP)
+            if l_dense > 0
+            else np.zeros((n_loc, 1, 8, 128), dtype=_BF16_NP)
+        ),
+        "sh_up": np.empty((n_loc, l_moe, h, is_r), dtype=_BF16_NP),
+        "sh_down": np.empty((n_loc, l_moe, is_r, h), dtype=_BF16_NP),
+        "router_w": np.empty((n_loc, l_moe, h, cfg.num_experts), dtype=np.float32),
+        "router_bias": np.empty((n_loc, l_moe, cfg.num_experts), dtype=np.float32),
+        "expert_scale": np.empty((n_loc, l_moe, er, h), dtype=np.float32),
+    }
+    if is_mxfp4:
+        host_arrs["e_up"] = np.empty((n_loc, l_moe, er, h // 2, i_moe), dtype=np.uint8)
+        host_arrs["e_down"] = np.empty(
+            (n_loc, l_moe, er, i_moe // 2, h), dtype=np.uint8
+        )
+        host_arrs["e_up_s"] = np.empty(
+            (n_loc, l_moe, er, h // 32, i_moe), dtype=np.uint8
+        )
+        host_arrs["e_down_s"] = np.empty(
+            (n_loc, l_moe, er, i_moe // 32, h), dtype=np.uint8
+        )
+    else:
+        host_arrs["e_up"] = np.empty((n_loc, l_moe, er, h, i_moe), dtype=_BF16_NP)
+        host_arrs["e_down"] = np.empty((n_loc, l_moe, er, i_moe, h), dtype=_BF16_NP)
+        host_arrs["e_up_s"] = np.zeros((n_loc, 1, 1, 8, 128), dtype=np.uint8)
+        host_arrs["e_down_s"] = np.zeros((n_loc, 1, 1, 8, 128), dtype=np.uint8)
+
+    def _load_globals() -> None:
+        with ExitStack() as stack:
+            handles: dict[str, Any] = {}
+
+            def _g_sl(tensor_name: str) -> Any:
+                sh = weight_map[tensor_name]
+                if sh not in handles:
+                    handles[sh] = stack.enter_context(
+                        safetensors.safe_open(
+                            os.path.join(weights_dir, sh), framework="numpy"
+                        )
+                    )
+                return handles[sh].get_slice(tensor_name)
+
+            emb_sl = _g_sl("tok_embeddings.weight")
+            lmw_sl = _g_sl("output.weight")
+            fnorm = _slice_f32(_g_sl("norm.weight")[:])
+            for i, r in enumerate(local_ranks):
+                host_arrs["emb"][i] = _slice_f32(emb_sl[r * v_r : (r + 1) * v_r])
+                host_arrs["lmw"][i] = _slice_bf16(lmw_sl[r * v_r : (r + 1) * v_r]).T
+                host_arrs["fnorm"][i] = fnorm
+
+    def _load_layer(li: int) -> None:
+        p = f"layers.{li}"
+        needed = [
+            f"{p}.attention_norm.weight",
+            f"{p}.post_attention_norm.weight",
+            f"{p}.post_attention_residual.scale",
+            f"{p}.ffn_norm.weight",
+            f"{p}.post_ffn_norm.weight",
+            f"{p}.post_ffn_residual.scale",
+            f"{p}.attention.q_norm.weight",
+            f"{p}.attention.k_norm.weight",
+            f"{p}.attention.wqkv.weight",
+            f"{p}.attention.wo.weight",
+        ]
+        ff = f"{p}.feed_forward"
+        if not cfg.is_moe_layer(li):
+            needed.extend([f"{ff}.up.weight", f"{ff}.down.weight"])
+        else:
+            needed.extend(
+                [
+                    f"{ff}.shared_expert_output_norm.scale",
+                    f"{ff}.gate_kernel",
+                    f"{ff}.router_bias",
+                    f"{ff}.shared_up_proj",
+                    f"{ff}.shared_down_proj",
+                    f"{ff}.expert_output_norm.scale",
+                    f"{ff}.up_proj",
+                    f"{ff}.down_proj",
+                ]
+            )
+            if is_mxfp4:
+                needed.extend([f"{ff}.up_proj_scale", f"{ff}.down_proj_scale"])
+
+        shards = {weight_map[n] for n in needed}
+        with ExitStack() as stack:
+            handles = {
+                sh: stack.enter_context(
+                    safetensors.safe_open(
+                        os.path.join(weights_dir, sh), framework="numpy"
+                    )
+                )
+                for sh in shards
+            }
+
+            def _sl(name: str) -> Any:
+                return handles[weight_map[name]].get_slice(name)
+
+            attn_b, attn_r = residual_gate_coeffs(
+                _slice_f32(_sl(f"{p}.post_attention_residual.scale")[:])
+            )
+            ffn_b, ffn_r = residual_gate_coeffs(
+                _slice_f32(_sl(f"{p}.post_ffn_residual.scale")[:])
+            )
+            sh_norm = (
+                _slice_f32(_sl(f"{ff}.shared_expert_output_norm.scale")[:])
+                if cfg.is_moe_layer(li)
+                else np.zeros((h,), dtype=np.float32)
+            )
+            smalls_row = np.stack(
+                (
+                    _slice_f32(_sl(f"{p}.attention_norm.weight")[:]),
+                    _slice_f32(_sl(f"{p}.post_attention_norm.weight")[:]),
+                    attn_b,
+                    attn_r,
+                    _slice_f32(_sl(f"{p}.ffn_norm.weight")[:]),
+                    _slice_f32(_sl(f"{p}.post_ffn_norm.weight")[:]),
+                    ffn_b,
+                    ffn_r,
+                    sh_norm,
+                ),
+                axis=0,
+            )
+            qk_row = np.stack(
+                (
+                    _slice_f32(_sl(f"{p}.attention.q_norm.weight")[:]),
+                    _slice_f32(_sl(f"{p}.attention.k_norm.weight")[:]),
+                ),
+                axis=0,
+            )
+            wqkv_sl = _sl(f"{p}.attention.wqkv.weight")
+            wo_sl = _sl(f"{p}.attention.wo.weight")
+            for i, r in enumerate(local_ranks):
+                host_arrs["smalls"][i, li] = smalls_row
+                host_arrs["qk_norms"][i, li] = qk_row
+                kv_idx = r // rep_kv
+                q_sl = _slice_bf16(wqkv_sl[r * nh * hd : (r + 1) * nh * hd])
+                k_sl = _slice_bf16(
+                    wqkv_sl[q_tot + kv_idx * hd : q_tot + (kv_idx + 1) * hd]
+                )
+                v_sl = _slice_bf16(
+                    wqkv_sl[
+                        q_tot + k_tot + kv_idx * hd : q_tot + k_tot + (kv_idx + 1) * hd
+                    ]
+                )
+                host_arrs["wqkv"][i, li] = np.concatenate((q_sl, k_sl, v_sl), axis=0).T
+                host_arrs["wo"][i, li] = _slice_bf16(
+                    wo_sl[:, r * nh * hd : (r + 1) * nh * hd]
+                ).T
+
+            if not cfg.is_moe_layer(li):
+                up_sl = _sl(f"{ff}.up.weight")
+                dn_sl = _sl(f"{ff}.down.weight")
+                for i, r in enumerate(local_ranks):
+                    host_arrs["dense_up"][i, li] = _slice_bf16(
+                        up_sl[r * i_dense_r : (r + 1) * i_dense_r]
+                    ).T
+                    host_arrs["dense_down"][i, li] = _slice_bf16(
+                        dn_sl[:, r * i_dense_r : (r + 1) * i_dense_r]
+                    ).T
+                return
+
+            mi = li - l_dense
+            rw = _slice_f32(_sl(f"{ff}.gate_kernel")[:])
+            rb = _slice_f32(_sl(f"{ff}.router_bias")[:])
+            sh_up_sl = _sl(f"{ff}.shared_up_proj")
+            sh_dn_sl = _sl(f"{ff}.shared_down_proj")
+            es_sl = _sl(f"{ff}.expert_output_norm.scale")
+            up_sl = _sl(f"{ff}.up_proj")
+            dn_sl = _sl(f"{ff}.down_proj")
+            up_s_sl = _sl(f"{ff}.up_proj_scale") if is_mxfp4 else None
+            dn_s_sl = _sl(f"{ff}.down_proj_scale") if is_mxfp4 else None
+
+            for i, r in enumerate(local_ranks):
+                host_arrs["router_w"][i, mi] = rw
+                host_arrs["router_bias"][i, mi] = rb
+                host_arrs["sh_up"][i, mi] = _slice_bf16(
+                    sh_up_sl[:, r * is_r : (r + 1) * is_r]
+                )
+                host_arrs["sh_down"][i, mi] = _slice_bf16(
+                    sh_dn_sl[r * is_r : (r + 1) * is_r, :]
+                )
+                e0, e1 = r * er, (r + 1) * er
+                host_arrs["expert_scale"][i, mi] = _slice_f32(es_sl[e0:e1])
+                if is_mxfp4:
+                    assert up_s_sl is not None and dn_s_sl is not None
+                    up_k, up_sk = pack_mxfp4_kmajor(
+                        _slice_u8(up_sl[e0:e1]), _slice_u8(up_s_sl[e0:e1])
+                    )
+                    dn_k, dn_sk = pack_mxfp4_kmajor(
+                        _slice_u8(dn_sl[e0:e1]), _slice_u8(dn_s_sl[e0:e1])
+                    )
+                    host_arrs["e_up"][i, mi] = up_k
+                    host_arrs["e_up_s"][i, mi] = up_sk
+                    host_arrs["e_down"][i, mi] = dn_k
+                    host_arrs["e_down_s"][i, mi] = dn_sk
+                else:
+                    host_arrs["e_up"][i, mi] = _slice_bf16(up_sl[e0:e1])
+                    host_arrs["e_down"][i, mi] = _slice_bf16(dn_sl[e0:e1])
+
+    _load_globals()
+    if num_workers <= 1:
+        for li in range(l_tot):
+            _load_layer(li)
+    else:
+        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+            list(pool.map(_load_layer, range(l_tot)))
+
+    spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+    out_jax: dict[str, jax.Array] = {}
+    for k in list(host_arrs.keys()):
+        arr = host_arrs.pop(k)
+        g_shape = (tp_size, *arr.shape[1:])
+        dev_bufs = []
+        for i, (_, dev) in enumerate(local_pairs):
+            sl_arr = arr[i : i + 1]
+            if sl_arr.dtype == _BF16_NP:
+                j_arr = jax.device_put(sl_arr.view(np.uint16), dev).view(jnp.bfloat16)
+            else:
+                j_arr = jax.device_put(sl_arr, dev)
+            dev_bufs.append(j_arr)
+        out_jax[k] = jax.make_array_from_single_device_arrays(g_shape, spec, dev_bufs)
+        del arr
+    return out_jax
