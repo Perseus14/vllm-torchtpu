@@ -30,7 +30,13 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    Dimensions,
+    InputConfigs,
+    TileSizes,
+    calculate_tiling,
+    get_packing_factor,
+)
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.logger import init_logger
 
@@ -42,6 +48,10 @@ _PREFIX_TILE_M = 128
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
+# For small quantized GMM buffers (<=1024 rows, e.g. T<=32 on EP32), keep a
+# single-bucket tile_m (64 for MXFP4) instead of scaling to 4x buckets (tm=256).
+# Larger batches (e.g. T=128 with m=4096, or prefill) keep default tm=256.
+_SMALL_GMM_MAX_ROWS = 1024
 # XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
 # T(2,128). Convert dispatch (M, 2, hidden // 2) -> (M, hidden) and combine norm
 # (M, hidden) -> (M, 2, hidden // 2) only over active 128-row prefix tiles so
@@ -275,22 +285,15 @@ def _norm_tile_step(
 
 
 def _norm_single_tile_branch(
-    operands: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array],
+    operands: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array],
     *,
-    m: int,
     e_local: int,
     scale_hidden: int,
-    split_combine: bool,
     eps: float,
     out_dtype: jnp.dtype,
     tile_m: int,
 ) -> jax.Array:
-    gmm2_res, valid_count, ends, expert_output_scale = operands
-    dst_buf = (
-        jnp.empty((m, 2, scale_hidden // 2), dtype=out_dtype)
-        if split_combine
-        else gmm2_res
-    )
+    dst_buf, gmm2_res, valid_count, ends, expert_output_scale = operands
     return _norm_tile_step(
         jnp.int32(0),
         dst_buf,
@@ -307,7 +310,9 @@ def _norm_single_tile_branch(
 
 
 def _norm_full_branch(
-    operands: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array],
+    operands: tuple[
+        jax.Array | None, jax.Array, jax.Array, jax.Array | None, jax.Array
+    ],
     *,
     m: int,
     e_local: int,
@@ -316,7 +321,7 @@ def _norm_full_branch(
     eps: float,
     out_dtype: jnp.dtype,
 ) -> jax.Array:
-    gmm2_res, valid_count, ends, expert_output_scale = operands
+    _, gmm2_res, valid_count, ends, expert_output_scale = operands
     out = _norm_prefix_rows(
         gmm2_res[:, :scale_hidden],
         0,
@@ -353,7 +358,7 @@ def _apply_expert_output_norm(
     ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
     if scale_hidden != cols or m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
         return _norm_full_branch(
-            (gmm2_res, valid_count, ends, expert_output_scale),
+            (None, gmm2_res, valid_count, ends, expert_output_scale),
             m=m,
             e_local=e_local,
             scale_hidden=scale_hidden,
@@ -361,12 +366,18 @@ def _apply_expert_output_norm(
             eps=eps,
             out_dtype=out_dtype,
         )
+    # Allocate split_combine output buffer outside lax.switch so XLA keeps it
+    # in HBM S(0) for downstream ragged_all_to_all instead of promoting the
+    # conditional output to VMEM S(1) and inserting a full-buffer S(1)->HBM copy.
+    dst_buf = (
+        jnp.empty((m, 2, scale_hidden // 2), dtype=out_dtype)
+        if split_combine
+        else gmm2_res
+    )
     if m <= _PREFIX_MIN_ROWS:
-        branch_kw = dict(
-            m=m,
+        tile_kw = dict(
             e_local=e_local,
             scale_hidden=scale_hidden,
-            split_combine=split_combine,
             eps=eps,
             out_dtype=out_dtype,
         )
@@ -374,21 +385,24 @@ def _apply_expert_output_norm(
             _small_batch_branch_idx(valid_count),
             [
                 functools.partial(
-                    _norm_single_tile_branch, tile_m=_PREFIX_FAST_TILE_M, **branch_kw
+                    _norm_single_tile_branch, tile_m=_PREFIX_FAST_TILE_M, **tile_kw
                 ),
                 functools.partial(
-                    _norm_single_tile_branch, tile_m=_PREFIX_TILE_M, **branch_kw
+                    _norm_single_tile_branch, tile_m=_PREFIX_TILE_M, **tile_kw
                 ),
-                functools.partial(_norm_full_branch, **branch_kw),
+                functools.partial(
+                    _norm_full_branch,
+                    m=m,
+                    e_local=e_local,
+                    scale_hidden=scale_hidden,
+                    split_combine=split_combine,
+                    eps=eps,
+                    out_dtype=out_dtype,
+                ),
             ],
-            (gmm2_res, valid_count, ends, expert_output_scale),
+            (dst_buf, gmm2_res, valid_count, ends, expert_output_scale),
         )
     num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
-    init_buf = (
-        jnp.empty((m, 2, scale_hidden // 2), dtype=out_dtype)
-        if split_combine
-        else gmm2_res
-    )
     step = functools.partial(
         _norm_tile_step,
         src=gmm2_res,
@@ -400,7 +414,31 @@ def _apply_expert_output_norm(
         eps=eps,
         out_dtype=out_dtype,
     )
-    return lax.fori_loop(0, num_tiles, step, init_buf)
+    return lax.fori_loop(0, num_tiles, step, dst_buf)
+
+
+def _small_m_mx_tiling(
+    dims: Dimensions,
+    lhs_cfgs: InputConfigs,
+    rhs_cfgs: InputConfigs,
+    vmem_limit_bytes: int,
+    fuse_act: str | None = None,
+) -> TileSizes:
+    """Keep single-bucket ``tile_m`` for small quantized batches on TPU.
+
+    ``calculate_tiling`` scales MXFP4 ``tile_m`` by up to 4 buckets (64 -> 256),
+    which bloats VMEM past 40 MiB, forces register spills, and compiles 4 unrolled
+    branches when each local expert only receives ~2-32 rows.
+    """
+    base = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+    if base.bucket_base is not None:
+        return TileSizes(
+            tile_m=base.bucket_base,
+            tile_k=base.tile_k,
+            tile_n=base.tile_n,
+            bucket_base=base.bucket_base,
+        )
+    return base
 
 
 def ergo_ep_all_to_all_local(
@@ -499,6 +537,11 @@ def ergo_ep_all_to_all_local(
         gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
 
     group_offset = jnp.array([0], dtype=jnp.int32)
+    gmm_tile_kw: dict[str, Any] = (
+        {"tile_info": _small_m_mx_tiling}
+        if rhs_quant_dtype is not None and recv_capacity <= _SMALL_GMM_MAX_ROWS
+        else {}
+    )
     gmm1_res = fused_moe_gmm.gmm_wrapper(
         gmm1_in,
         w1,
@@ -509,6 +552,7 @@ def ergo_ep_all_to_all_local(
         zero_initialize=False,
         preferred_element_type=x_shard.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        **gmm_tile_kw,
     )
     gmm1_act = _apply_relu2_prefix(gmm1_res, valid_count)
     gmm2_res = fused_moe_gmm.gmm_wrapper(
@@ -521,6 +565,7 @@ def ergo_ep_all_to_all_local(
         zero_initialize=False,
         preferred_element_type=x_shard.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        **gmm_tile_kw,
     )
     normed = _apply_expert_output_norm(
         gmm2_res,

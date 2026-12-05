@@ -149,9 +149,10 @@ def _semantic_gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    tile_info=None,
 ):
     """Pure-JAX grouped matmul matching ``gmm_wrapper`` semantics on CPU."""
-    del rhs_bias, group_offset, zero_initialize, fuse_act, rhs_quant_dtype
+    del rhs_bias, group_offset, zero_initialize, fuse_act, rhs_quant_dtype, tile_info
     if rhs_scale is not None:
         e_local, k_dim, n_dim = rhs.shape
         blocks = rhs_scale.shape[1]
@@ -886,6 +887,152 @@ def test_combine_chunked_norm_matches_reference_at_8192(
     if active_tiles_end > valid_count:
         tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
         assert np.all(tail == 0.0)
+
+
+def test_small_m_mx_tiling_uses_single_bucket():
+    """Small-M MXFP4 tiling keeps single-bucket ``tm=64`` while preserving ``tk/tn``."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.megablox import gmm_v2
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    vmem_limit = int(info.vmem_capacity_bytes * 0.9)
+    lhs_cfgs = gmm_v2.InputConfigs(
+        quant_dtype=None, quant_block_size=1, dtype=jnp.bfloat16
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        quant_dtype=jnp.float4_e2m1fn,
+        quant_block_size=32,
+        dtype=jnp.uint8,
+        has_scale=True,
+        has_compact_scale=False,
+    )
+    with patch.object(pltpu, "get_tpu_info", return_value=info):
+        gmm1_dims = gmm_v2.Dimensions(
+            size_m=512,
+            size_k=8192,
+            size_n=4096,
+            size_group=8,
+            size_lhs_group=8,
+            size_lhs_sublane=4,
+        )
+        default1 = gmm_v2.calculate_tiling(gmm1_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        small1 = a2a_ops._small_m_mx_tiling(gmm1_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        assert (default1.tile_m, default1.bucket_base) == (256, 64)
+        assert small1 == gmm_v2.TileSizes(
+            tile_m=64, tile_k=default1.tile_k, tile_n=default1.tile_n, bucket_base=64
+        )
+
+        gmm2_dims = gmm_v2.Dimensions(
+            size_m=1024,
+            size_k=4096,
+            size_n=8192,
+            size_group=8,
+            size_lhs_group=8,
+            size_lhs_sublane=4,
+        )
+        default2 = gmm_v2.calculate_tiling(gmm2_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        small2 = a2a_ops._small_m_mx_tiling(gmm2_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        assert (default2.tile_m, default2.bucket_base) == (256, 64)
+        assert small2 == gmm_v2.TileSizes(
+            tile_m=64, tile_k=default2.tile_k, tile_n=default2.tile_n, bucket_base=64
+        )
+
+        tiny_dims = gmm_v2.Dimensions(
+            size_m=32,
+            size_k=4096,
+            size_n=8192,
+            size_group=8,
+            size_lhs_group=8,
+            size_lhs_sublane=4,
+        )
+        tiny = a2a_ops._small_m_mx_tiling(tiny_dims, lhs_cfgs, rhs_cfgs, vmem_limit)
+        assert (tiny.tile_m, tiny.bucket_base) == (32, 32)
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "t_shard", "rhs_quant_dtype", "expect_small_tile"),
+    [
+        (32, 2, jnp.float4_e2m1fn, True),  # recv_capacity=512 -> tm=64
+        (32, 4, jnp.float4_e2m1fn, True),  # recv_capacity=1024 -> tm=64
+        (32, 8, jnp.float4_e2m1fn, False),  # recv_capacity=2048 -> default tm=256
+        (32, 2, None, False),  # BF16 keeps default tiling
+    ],
+)
+def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
+    ep_size: int,
+    t_shard: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    expect_small_tile: bool,
+):
+    """Wire ``tile_info`` only for small quantized ``recv_capacity`` batches."""
+    num_experts = 256
+    e_local = num_experts // ep_size
+    topk = 8
+    hidden = 64
+    inter = 32
+    seen_tile_infos: list[object] = []
+
+    def _recording_gmm(lhs, rhs, *args, tile_info=None, **kwargs):
+        del args, kwargs
+        seen_tile_infos.append(tile_info)
+        return jnp.zeros((lhs.shape[0], rhs.shape[-1]), dtype=lhs.dtype)
+
+    x_s = jax.ShapeDtypeStruct((t_shard, hidden), jnp.bfloat16)
+    if rhs_quant_dtype is not None:
+        w1_s = jax.ShapeDtypeStruct((e_local, hidden // 2, inter), jnp.uint8)
+        w2_s = jax.ShapeDtypeStruct((e_local, inter // 2, hidden), jnp.uint8)
+        w1_sc = jax.ShapeDtypeStruct((e_local, hidden // 32, inter), jnp.float8_e8m0fnu)
+        w2_sc = jax.ShapeDtypeStruct((e_local, inter // 32, hidden), jnp.float8_e8m0fnu)
+    else:
+        w1_s = jax.ShapeDtypeStruct((e_local, hidden, inter), jnp.bfloat16)
+        w2_s = jax.ShapeDtypeStruct((e_local, inter, hidden), jnp.bfloat16)
+        w1_sc = None
+        w2_sc = None
+    tw_s = jax.ShapeDtypeStruct((t_shard, topk), jnp.float32)
+    ti_s = jax.ShapeDtypeStruct((t_shard, topk), jnp.int32)
+    eos_s = jax.ShapeDtypeStruct((e_local, hidden), jnp.float32)
+    rank_s = jax.ShapeDtypeStruct((1, 1), jnp.int32)
+
+    with (
+        patch.object(jax.lax, "ragged_all_to_all", lambda x, out, *a, **kw: out),
+        patch.object(fused_moe_gmm, "gmm_wrapper", _recording_gmm),
+    ):
+        jax.eval_shape(
+            lambda x, w1, w2, w1sc, w2sc, tw, ti, eos, rk: (
+                a2a_ops.ergo_ep_all_to_all_local(
+                    x,
+                    w1,
+                    w2,
+                    w1sc,
+                    w2sc,
+                    tw,
+                    ti,
+                    eos,
+                    rk,
+                    ep_size=ep_size,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=tuple(range(num_experts)),
+                    rhs_quant_dtype=rhs_quant_dtype,
+                    topk_weights_float32=True,
+                    expert_output_norm_eps=1e-6,
+                )
+            ),
+            x_s,
+            w1_s,
+            w2_s,
+            w1_sc,
+            w2_sc,
+            tw_s,
+            ti_s,
+            eos_s,
+            rank_s,
+        )
+
+    expected = a2a_ops._small_m_mx_tiling if expect_small_tile else None
+    assert seen_tile_infos == [expected, expected]
 
 
 def test_jax_shard_map_combine_chunked_3d_parity(monkeypatch):
