@@ -132,7 +132,7 @@ def make_ergo_decode_step(
     return_logits: bool = False,
     k_tile: int = 1024,
     n_tile: int = 1024,
-    vmem_limit_mib: int = 60,
+    vmem_limit_mib: int = 62,
 ) -> Callable[..., tuple[Any, ...]]:
     """Build an SPMD `jit(shard_map(...))` decode/verify step for Ergo."""
     tp = mesh.size
@@ -852,7 +852,10 @@ def make_ergo_decode_step(
             pltpu.make_async_copy(
                 w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
             ).wait()
-            scores = jax.nn.sigmoid(rtr_logits)  # [mr, e_tot] F32
+            q_active_f = jnp.where(q_pos_all >= 0, jnp.float32(1.0), jnp.float32(0.0))
+            scores = jax.nn.sigmoid(rtr_logits) * lax.broadcast_in_dim(
+                q_active_f, (mr, e_tot), (0,)
+            )  # [mr, e_tot] F32
             ranked = scores + scr["rbias"][slot][None, :]
             iota_e = lax.broadcasted_iota(I32, (mr, e_tot), 1)
             chosen_ids_l = []
@@ -877,7 +880,6 @@ def make_ergo_decode_step(
 
             # 3. EP-local routed experts (`e_loc in 0..er-1`).
             scr["routed_acc"][...] = jnp.zeros((mr, h), F32)
-            row_active = (q_pos_all >= 0)[:, None]  # [mr, 1]
             e_base = me * er
 
             def _expert_gemm_kn(
@@ -888,7 +890,7 @@ def make_ergo_decode_step(
                 w_p_buf: Any,
                 w_s_buf: Any,
                 mi_idx: Any,
-                e_loc_idx: int,
+                e_loc_idx: Any,
                 k_tot: int,
                 n_tot: int,
                 ek: int,
@@ -1003,16 +1005,13 @@ def make_ergo_decode_step(
                     val = _relu2_bf16(acc) if apply_relu2 else round_bf16(acc)
                     out_vmem[:, nc * en : (nc + 1) * en] = val
 
-            for e_loc in range(er):
+            def _expert_step(e_loc: Any, _: Any) -> None:
                 g_e = e_base + e_loc
-                tok_w_col = jnp.sum(
-                    jnp.where(topk_ids == g_e, topk_w, 0.0), axis=1, keepdims=True
-                )
-                tok_w_col = jnp.where(row_active, tok_w_col, 0.0)
-                is_hit = jnp.sum(jnp.where(row_active & (topk_ids == g_e), 1, 0)) > 0
+                tok_w_1d = jnp.sum(jnp.where(topk_ids == g_e, topk_w, 0.0), axis=1)
+                is_hit = jnp.max(tok_w_1d) > 0.0
 
                 @pl.when(is_hit)
-                def _run_local_expert(e_loc=e_loc, tok_w_col=tok_w_col):
+                def _run_local_expert():
                     pltpu.make_async_copy(
                         w["expert_scale"].at[mi, e_loc],
                         scr["exp_s"].at[0],
@@ -1059,9 +1058,12 @@ def make_ergo_decode_step(
                     y_norm = _rmsnorm_f32(
                         scr["exp_y"][...], scr["exp_s"][0], eps
                     ).astype(BF16)
+                    tok_w_mat = lax.broadcast_in_dim(tok_w_1d, (mr, h), (0,))
                     scr["routed_acc"][...] = (
-                        scr["routed_acc"][...] + y_norm.astype(F32) * tok_w_col
+                        scr["routed_acc"][...] + y_norm.astype(F32) * tok_w_mat
                     )
+
+            lax.fori_loop(0, er, _expert_step, None)
 
             # Pack routed_acc + shared_part into ONE AllReduceRing collective.
             moe_parts = [round_bf16(scr["routed_acc"][...]), sh_part]

@@ -46,8 +46,6 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     load_ergo_mxfp4_safetensors_sharded,
     make_ergo_decode_step,
     make_ergo_tp_mesh,
-    prepare_ergo_weights_from_state,
-    shard_weights_on_mesh,
 )
 
 _BASELINE_R9_VERIFY_MS = 20.24
@@ -114,25 +112,26 @@ def _gather_hbm_stats(mesh: Mesh) -> dict[str, Any]:
     local_devs = [
         d for d in mesh.devices.flat if d.process_index == jax.process_index()
     ]
-    rows = np.zeros((max(1, len(local_devs)), 3), dtype=np.int64)
+    mib = float(1024**2)
+    rows = np.zeros((max(1, len(local_devs)), 3), dtype=np.float32)
     for idx, dev in enumerate(local_devs):
         stats = dev.memory_stats() if hasattr(dev, "memory_stats") else None
         if stats:
-            rows[idx, 0] = int(stats.get("bytes_in_use", 0))
-            rows[idx, 1] = int(stats.get("peak_bytes_in_use", 0))
-            rows[idx, 2] = int(stats.get("bytes_limit", 0))
+            rows[idx, 0] = float(stats.get("bytes_in_use", 0)) / mib
+            rows[idx, 1] = float(stats.get("peak_bytes_in_use", 0)) / mib
+            rows[idx, 2] = float(stats.get("bytes_limit", 0)) / mib
     if jax.process_count() > 1:
         gathered = np.asarray(multihost_utils.process_allgather(rows))
         flat = gathered.reshape(-1, 3)[: mesh.size]
     else:
         flat = rows[: mesh.size]
-    gib = float(1024**3)
+    k_mib_per_gib = 1024.0
     return {
         "devices": int(flat.shape[0]),
-        "in_use_gib_min": float(flat[:, 0].min()) / gib,
-        "in_use_gib_max": float(flat[:, 0].max()) / gib,
-        "peak_gib_max": float(flat[:, 1].max()) / gib,
-        "limit_gib_min": float(flat[:, 2].min()) / gib,
+        "in_use_gib_min": float(flat[:, 0].min()) / k_mib_per_gib,
+        "in_use_gib_max": float(flat[:, 0].max()) / k_mib_per_gib,
+        "peak_gib_max": float(flat[:, 1].max()) / k_mib_per_gib,
+        "limit_gib_min": float(flat[:, 2].min()) / k_mib_per_gib,
     }
 
 
@@ -558,10 +557,8 @@ def _run_bench_case(
     return stats, kv_caches
 
 
-def _build_dry_run_setup(
-    mesh: Mesh,
-) -> tuple[ErgoMegakernelConfig, dict[str, jax.Array]]:
-    cfg = ErgoMegakernelConfig(
+def _dry_run_cfg() -> ErgoMegakernelConfig:
+    return ErgoMegakernelConfig(
         vocab_size=512,
         hidden_size=256,
         num_hidden_layers=4,
@@ -580,73 +577,152 @@ def _build_dry_run_setup(
         quantization="mxfp4",
         aux_layers=(4,),
     )
+
+
+def _build_weight_and_kv_specs(
+    mesh: Mesh,
+    cfg: ErgoMegakernelConfig,
+    *,
+    num_pages: int,
+    page_size: int,
+) -> tuple[dict[str, jax.ShapeDtypeStruct], jax.ShapeDtypeStruct]:
+    """Build `ShapeDtypeStruct` specs matching `load_ergo_mxfp4_safetensors_sharded`."""
     tp = mesh.size
-    rng = np.random.default_rng(123)
-    bf16_np = ml_dtypes.bfloat16
-
-    def _f(shape: tuple[int, ...], s: float = 0.02) -> np.ndarray:
-        return (rng.standard_normal(shape) * s).astype(np.float32)
-
-    def _bf(shape: tuple[int, ...], s: float = 0.02) -> np.ndarray:
-        return (rng.standard_normal(shape) * s).astype(bf16_np)
-
+    cfg.validate(tp, page_size)
+    sp_tp = NamedSharding(mesh, P("tp"))
     h = cfg.hidden_size
-    qkv_tot = (cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim
-    state: dict[str, Any] = {
-        "tok_embeddings.weight": _f((cfg.vocab_size, h), 0.1),
-        "output.weight": _bf((cfg.vocab_size, h), 0.05),
-        "norm.weight": np.ones((h,), dtype=np.float32),
-    }
-    for li in range(cfg.num_hidden_layers):
-        p = f"layers.{li}"
-        state[f"{p}.attention_norm.weight"] = np.ones((h,), dtype=np.float32)
-        state[f"{p}.post_attention_norm.weight"] = np.ones((h,), dtype=np.float32)
-        state[f"{p}.post_attention_residual.scale"] = np.zeros((h,), dtype=np.float32)
-        state[f"{p}.ffn_norm.weight"] = np.ones((h,), dtype=np.float32)
-        state[f"{p}.post_ffn_norm.weight"] = np.ones((h,), dtype=np.float32)
-        state[f"{p}.post_ffn_residual.scale"] = np.zeros((h,), dtype=np.float32)
-        state[f"{p}.attention.q_norm.weight"] = np.ones((cfg.head_dim,), np.float32)
-        state[f"{p}.attention.k_norm.weight"] = np.ones((cfg.head_dim,), np.float32)
-        state[f"{p}.attention.wqkv.weight"] = _bf((qkv_tot, h))
-        state[f"{p}.attention.wo.weight"] = _bf((h, cfg.num_attention_heads * 128))
-        ff = f"{p}.feed_forward"
-        if not cfg.is_moe_layer(li):
-            state[f"{ff}.up.weight"] = _bf((cfg.first_dense_intermediate_size, h))
-            state[f"{ff}.down.weight"] = _bf((h, cfg.first_dense_intermediate_size))
-        else:
-            state[f"{ff}.shared_expert_output_norm.scale"] = np.ones((h,), np.float32)
-            state[f"{ff}.gate_kernel"] = _f((h, cfg.num_experts), 0.05)
-            state[f"{ff}.router_bias"] = np.zeros((cfg.num_experts,), np.float32)
-            state[f"{ff}.shared_up_proj"] = _bf((h, cfg.shared_intermediate_size))
-            state[f"{ff}.shared_down_proj"] = _bf((cfg.shared_intermediate_size, h))
-            state[f"{ff}.expert_output_norm.scale"] = np.ones(
-                (cfg.num_experts, h), np.float32
-            )
-            state[f"{ff}.up_proj"] = rng.integers(
-                0,
-                256,
-                size=(cfg.num_experts, cfg.moe_intermediate_size, h // 2),
-                dtype=np.uint8,
-            )
-            state[f"{ff}.up_proj_scale"] = np.full(
-                (cfg.num_experts, cfg.moe_intermediate_size, h // 32),
-                124,
-                dtype=np.uint8,
-            )
-            state[f"{ff}.down_proj"] = rng.integers(
-                0,
-                256,
-                size=(cfg.num_experts, h, cfg.moe_intermediate_size // 2),
-                dtype=np.uint8,
-            )
-            state[f"{ff}.down_proj_scale"] = np.full(
-                (cfg.num_experts, h, cfg.moe_intermediate_size // 32),
-                124,
-                dtype=np.uint8,
-            )
+    nh = cfg.num_attention_heads // tp
+    qkv_w = (nh + 2) * cfg.head_dim
+    l_tot = cfg.num_hidden_layers
+    l_dense = cfg.num_dense_blocks
+    l_moe = cfg.num_moe_layers
+    er = cfg.num_experts // tp
+    i_moe = cfg.moe_intermediate_size
+    is_r = cfg.shared_intermediate_size // tp
+    i_dense_r = cfg.first_dense_intermediate_size // tp if l_dense > 0 else 128
+    v_r = cfg.vocab_size // tp
+    is_mxfp4 = cfg.quantization == "mxfp4"
 
-    host_w = prepare_ergo_weights_from_state(state, tp_size=tp, cfg=cfg)
-    return cfg, shard_weights_on_mesh(host_w, mesh)
+    w_specs = {
+        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_tp),
+        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_tp),
+        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_tp),
+        "wqkv": jax.ShapeDtypeStruct(
+            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_tp
+        ),
+        "wo": jax.ShapeDtypeStruct(
+            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_tp
+        ),
+        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_tp),
+        "qk_norms": jax.ShapeDtypeStruct(
+            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_tp
+        ),
+        "dense_up": jax.ShapeDtypeStruct(
+            (tp, max(1, l_dense), h if l_dense > 0 else 8, i_dense_r),
+            jnp.bfloat16,
+            sharding=sp_tp,
+        ),
+        "dense_down": jax.ShapeDtypeStruct(
+            (tp, max(1, l_dense), i_dense_r, h if l_dense > 0 else 128),
+            jnp.bfloat16,
+            sharding=sp_tp,
+        ),
+        "sh_up": jax.ShapeDtypeStruct(
+            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_tp
+        ),
+        "sh_down": jax.ShapeDtypeStruct(
+            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_tp
+        ),
+        "router_w": jax.ShapeDtypeStruct(
+            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_tp
+        ),
+        "router_bias": jax.ShapeDtypeStruct(
+            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_tp
+        ),
+        "expert_scale": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
+        ),
+        "e_up": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h // 2 if is_mxfp4 else h, i_moe),
+            jnp.uint8 if is_mxfp4 else jnp.bfloat16,
+            sharding=sp_tp,
+        ),
+        "e_down": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, i_moe // 2 if is_mxfp4 else i_moe, h),
+            jnp.uint8 if is_mxfp4 else jnp.bfloat16,
+            sharding=sp_tp,
+        ),
+        "e_up_s": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h // 32, i_moe) if is_mxfp4 else (tp, 1, 1, 8, 128),
+            jnp.uint8,
+            sharding=sp_tp,
+        ),
+        "e_down_s": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, i_moe // 32, h) if is_mxfp4 else (tp, 1, 1, 8, 128),
+            jnp.uint8,
+            sharding=sp_tp,
+        ),
+    }
+    kv_spec = jax.ShapeDtypeStruct(
+        (tp, l_tot, num_pages, page_size, 1, 4, cfg.head_dim),
+        jnp.float8_e4m3fn,
+        sharding=sp_tp,
+    )
+    return w_specs, kv_spec
+
+
+def _allocate_random_weights(
+    mesh: Mesh, cfg: ErgoMegakernelConfig, *, seed: int = 123
+) -> dict[str, jax.Array]:
+    """Allocate synthetic MXFP4/BF16/F32 weights directly on TPU HBM via PRNG."""
+    w_specs, _ = _build_weight_and_kv_specs(mesh, cfg, num_pages=4, page_size=128)
+    sp_tp = NamedSharding(mesh, P("tp"))
+    out_specs = {k: P("tp") for k in w_specs}
+    out_shardings = {k: sp_tp for k in w_specs}
+
+    def _init_shard() -> dict[str, jax.Array]:
+        rank = jax.lax.axis_index("tp")
+        key = jax.random.PRNGKey(seed)
+        key = jax.random.fold_in(key, rank)
+        res: dict[str, jax.Array] = {}
+        for idx, (k, spec) in enumerate(w_specs.items()):
+            subk = jax.random.fold_in(key, idx)
+            loc_shape = (1, *spec.shape[1:])
+            if k in ("fnorm", "qk_norms", "expert_scale"):
+                arr = jnp.ones(loc_shape, dtype=jnp.float32)
+            elif k == "router_bias":
+                arr = jnp.zeros(loc_shape, dtype=jnp.float32)
+            elif k == "smalls":
+                # [1, L, 9, H]: norms=1.0, residual gate coeffs=0.5
+                s_row = jnp.array(
+                    [1.0, 1.0, 0.5, 0.5, 1.0, 1.0, 0.5, 0.5, 1.0], dtype=jnp.float32
+                )
+                arr = jnp.broadcast_to(s_row[None, None, :, None], loc_shape)
+            elif k in ("e_up_s", "e_down_s"):
+                arr = jnp.full(loc_shape, 124, dtype=jnp.uint8)
+            elif spec.dtype == jnp.uint8:
+                arr = jax.random.randint(subk, loc_shape, 0, 256, dtype=jnp.uint8)
+            elif spec.dtype == jnp.bfloat16:
+                arr = (jax.random.normal(subk, loc_shape, jnp.float32) * 0.02).astype(
+                    jnp.bfloat16
+                )
+            else:
+                arr = jax.random.normal(subk, loc_shape, jnp.float32) * 0.02
+            res[k] = arr
+        return res
+
+    out = jax.jit(
+        jax.shard_map(
+            _init_shard,
+            mesh=mesh,
+            in_specs=(),
+            out_specs=out_specs,
+            check_vma=False,
+        ),
+        out_shardings=out_shardings,
+    )()
+    jax.block_until_ready(out)
+    return out
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -668,12 +744,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hier", type=int, default=6)
     p.add_argument("--max-seq-pages", type=int, default=72)
     p.add_argument("--page-size", type=int, default=128)
-    p.add_argument("--vmem-limit-mib", type=int, default=60)
+    p.add_argument("--vmem-limit-mib", type=int, default=62)
     p.add_argument("--k-tile", type=int, default=1024)
     p.add_argument("--n-tile", type=int, default=1024)
     p.add_argument("--capture-xprof", action="store_true")
     p.add_argument("--xprof-steps", type=int, default=5)
     p.add_argument("--skip-greedy", action="store_true")
+    p.add_argument("--random-weights", action="store_true")
     p.add_argument("--dry-run-cpu", action="store_true")
     return p.parse_args(argv)
 
@@ -696,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
     mesh = make_ergo_tp_mesh(devs)
     _log(
         f"[init] backend={backend} total_devices={mesh.size} "
-        f"processes={jax.process_count()}"
+        f"processes={jax.process_count()} random_weights={args.random_weights}"
     )
     if jax.process_index() == 0:
         for r, d in enumerate(mesh.devices.flat):
@@ -707,43 +784,26 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     hbm_pre = _gather_hbm_stats(mesh)
-    _log(f"[hbm] pre_load: {json.dumps(hbm_pre)}")
+    _log(f"[hbm] pre_compile: {json.dumps(hbm_pre)}")
 
-    t_load0 = time.perf_counter()
     if args.dry_run_cpu:
-        cfg, weights = _build_dry_run_setup(mesh)
-    else:
-        if not args.weights_dir:
-            raise ValueError("--weights-dir is required unless --dry-run-cpu")
-        cfg = load_ergo_config_from_dir(
-            args.weights_dir,
-            aux_layers=(),
-        )
+        cfg = _dry_run_cfg()
+    elif args.weights_dir:
+        base_cfg = load_ergo_config_from_dir(args.weights_dir, aux_layers=())
         cfg = ErgoMegakernelConfig(
-            **{**asdict(cfg), "aux_layers": (cfg.num_hidden_layers,)}
+            **{**asdict(base_cfg), "aux_layers": (base_cfg.num_hidden_layers,)}
         )
-        weights = load_ergo_mxfp4_safetensors_sharded(
-            args.weights_dir, mesh, cfg, num_workers=args.num_workers
+    elif args.random_weights:
+        cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(64,))
+    else:
+        raise ValueError(
+            "--weights-dir is required unless --random-weights or --dry-run-cpu"
         )
-    jax.block_until_ready(weights)
-    gc.collect()
-    _sync_all("weights_loaded")
-    load_s = time.perf_counter() - t_load0
-
-    hbm_post_load = _gather_hbm_stats(mesh)
-    _log(f"[load] {load_s:.2f}s | hbm_post_load: {json.dumps(hbm_post_load)}")
 
     num_pages = 4 * args.max_seq_pages
-    kv_caches = _allocate_kv_caches(
-        mesh,
-        cfg,
-        num_pages=num_pages,
-        page_size=args.page_size,
-        seed_scale=0.0,
-        seed=0,
+    w_s, kv_s = _build_weight_and_kv_specs(
+        mesh, cfg, num_pages=num_pages, page_size=args.page_size
     )
-    hbm_post_kv = _gather_hbm_stats(mesh)
-    _log(f"[kv] allocated {num_pages} pages | hbm: {json.dumps(hbm_post_kv)}")
 
     interpret: Any = (
         pltpu.InterpretParams(detect_races=False) if args.dry_run_cpu else False
@@ -752,6 +812,7 @@ def main(argv: list[str] | None = None) -> int:
     k_tile = min(args.k_tile, cfg.hidden_size, cfg.moe_intermediate_size)
     n_tile = min(args.n_tile, cfg.hidden_size, cfg.moe_intermediate_size)
 
+    # Compile both buckets BEFORE loading weights so any compile failure exits fast.
     compiled_cases: dict[str, tuple[Any, float, dict[str, Any]]] = {}
     for label, max_reqs in (("r4_mr8", 1), ("r16_mr16", 4)):
         mr = max(8, max_reqs * 4)
@@ -774,13 +835,6 @@ def main(argv: list[str] | None = None) -> int:
         pt_s = jax.ShapeDtypeStruct(
             (max_reqs, args.max_seq_pages), jnp.int32, sharding=NamedSharding(mesh, P())
         )
-        w_s = {
-            k: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=v.sharding)
-            for k, v in weights.items()
-        }
-        kv_s = jax.ShapeDtypeStruct(
-            kv_caches.shape, kv_caches.dtype, sharding=kv_caches.sharding
-        )
         t_c0 = time.perf_counter()
         compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
         compile_s = time.perf_counter() - t_c0
@@ -792,12 +846,44 @@ def main(argv: list[str] | None = None) -> int:
     hbm_post_compile = _gather_hbm_stats(mesh)
     _log(f"[hbm] post_compile: {json.dumps(hbm_post_compile)}")
 
+    t_load0 = time.perf_counter()
+    if args.dry_run_cpu or args.random_weights:
+        weights = _allocate_random_weights(mesh, cfg)
+    else:
+        weights = load_ergo_mxfp4_safetensors_sharded(
+            args.weights_dir, mesh, cfg, num_workers=args.num_workers
+        )
+    jax.block_until_ready(weights)
+    gc.collect()
+    _sync_all("weights_loaded")
+    load_s = time.perf_counter() - t_load0
+
+    hbm_post_load = _gather_hbm_stats(mesh)
+    _log(f"[load] {load_s:.2f}s | hbm_post_load: {json.dumps(hbm_post_load)}")
+
+    kv_caches = _allocate_kv_caches(
+        mesh,
+        cfg,
+        num_pages=num_pages,
+        page_size=args.page_size,
+        seed_scale=0.0,
+        seed=0,
+    )
+    hbm_post_kv = _gather_hbm_stats(mesh)
+    _log(f"[kv] allocated {num_pages} pages | hbm: {json.dumps(hbm_post_kv)}")
+
     sanity_ok = True
     sanity_results: list[dict[str, Any]] = []
     tokenizer_path = (
         os.path.join(args.weights_dir, "tokenizer.json") if args.weights_dir else ""
     )
-    if not args.skip_greedy and tokenizer_path and os.path.exists(tokenizer_path):
+    if (
+        not args.skip_greedy
+        and not args.random_weights
+        and not args.dry_run_cpu
+        and tokenizer_path
+        and os.path.exists(tokenizer_path)
+    ):
         prompts = _load_prompts(args.prompt_file)
         compiled_r4 = compiled_cases["r4_mr8"][0]
         sanity_ok, sanity_results, kv_caches = _run_greedy_sanity(
@@ -816,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "status": "OK" if sanity_ok else "FAILED_SANITY",
         "backend": backend,
+        "random_weights": bool(args.random_weights),
         "tp_size": mesh.size,
         "load_weights_s": load_s,
         "compile": {
@@ -824,9 +911,9 @@ def main(argv: list[str] | None = None) -> int:
         },
         "hbm": {
             "pre_load": hbm_pre,
+            "post_compile": hbm_post_compile,
             "post_load": hbm_post_load,
             "post_kv": hbm_post_kv,
-            "post_compile": hbm_post_compile,
         },
         "sanity_ok": sanity_ok,
         "sanity": sanity_results,

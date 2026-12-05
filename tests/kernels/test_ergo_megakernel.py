@@ -661,10 +661,108 @@ def _inproc_tp2_safetensors_and_single_tok() -> None:
         assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
 
 
+def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
+    from jax.experimental import topologies
+
+    from vllm_torchtpu.kernels.ergo_megakernel import make_ergo_tp_mesh
+
+    topo = topologies.get_topology_desc("tpu7x_2x2x4")
+    mesh = make_ergo_tp_mesh(list(topo.devices))
+    cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(64,))
+    tp = mesh.size
+    mr = max(8, max_reqs * 4)
+    step_fn = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=max_reqs,
+        page_size=128,
+        hier=6,
+        interpret=False,
+        return_logits=False,
+        k_tile=1024,
+        n_tile=1024,
+        vmem_limit_mib=62,
+    )
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    ctrl_s = jax.ShapeDtypeStruct((3, mr), jnp.int32, sharding=sp_rep)
+    pt_s = jax.ShapeDtypeStruct((max_reqs, 72), jnp.int32, sharding=sp_rep)
+    h = cfg.hidden_size
+    nh = cfg.num_attention_heads // tp
+    qkv_w = (nh + 2) * cfg.head_dim
+    l_tot = cfg.num_hidden_layers
+    l_dense = cfg.num_dense_blocks
+    l_moe = cfg.num_moe_layers
+    er = cfg.num_experts // tp
+    i_moe = cfg.moe_intermediate_size
+    is_r = cfg.shared_intermediate_size // tp
+    i_dense_r = cfg.first_dense_intermediate_size // tp
+    v_r = cfg.vocab_size // tp
+    w_s = {
+        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_tp),
+        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_tp),
+        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_tp),
+        "wqkv": jax.ShapeDtypeStruct(
+            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_tp
+        ),
+        "wo": jax.ShapeDtypeStruct(
+            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_tp
+        ),
+        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_tp),
+        "qk_norms": jax.ShapeDtypeStruct(
+            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_tp
+        ),
+        "dense_up": jax.ShapeDtypeStruct(
+            (tp, l_dense, h, i_dense_r), jnp.bfloat16, sharding=sp_tp
+        ),
+        "dense_down": jax.ShapeDtypeStruct(
+            (tp, l_dense, i_dense_r, h), jnp.bfloat16, sharding=sp_tp
+        ),
+        "sh_up": jax.ShapeDtypeStruct(
+            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_tp
+        ),
+        "sh_down": jax.ShapeDtypeStruct(
+            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_tp
+        ),
+        "router_w": jax.ShapeDtypeStruct(
+            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_tp
+        ),
+        "router_bias": jax.ShapeDtypeStruct(
+            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_tp
+        ),
+        "expert_scale": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
+        ),
+        "e_up": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h // 2, i_moe), jnp.uint8, sharding=sp_tp
+        ),
+        "e_down": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, i_moe // 2, h), jnp.uint8, sharding=sp_tp
+        ),
+        "e_up_s": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, h // 32, i_moe), jnp.uint8, sharding=sp_tp
+        ),
+        "e_down_s": jax.ShapeDtypeStruct(
+            (tp, l_moe, er, i_moe // 32, h), jnp.uint8, sharding=sp_tp
+        ),
+    }
+    kv_s = jax.ShapeDtypeStruct(
+        (tp, l_tot, 288, 128, 1, 4, cfg.head_dim),
+        jnp.float8_e4m3fn,
+        sharding=sp_tp,
+    )
+    compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+    mem = compiled.memory_analysis()
+    assert mem is not None and mem.generated_code_size_in_bytes > 0
+
+
 _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
     "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
+    "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
+    "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
 }
 
 
@@ -744,6 +842,7 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
             sys.executable or "python3",
             script,
             "--dry-run-cpu",
+            "--random-weights",
             "--out-dir",
             out_dir,
             "--steps",
@@ -761,15 +860,29 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
         timeout=_TIMEOUT_S,
     )
     assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-4000:]
+    assert res.stdout.index("[compile]") < res.stdout.index("[load]")
     with open(os.path.join(out_dir, "m1b_results.json"), encoding="utf-8") as f:
         report = json.load(f)
     assert report["status"] == "OK"
+    assert report["random_weights"] is True
     assert report["tp_size"] == 2
     for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
         b = report["benchmarks"][key]
         assert b["steps"] == 4.0
         assert b["finite_ok"] == 1.0
         assert 0.0 < b["min_ms"] <= b["p50_ms"] <= b["p99_ms"] <= b["max_ms"]
+
+
+@pytest.mark.parametrize("max_reqs", [1, 4])
+def test_tpu7x_2x2x4_full_mosaic_compile(max_reqs: int) -> None:
+    tag = f"tpu7x_mosaic_r{max_reqs * 4}"
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, tag],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
 
 
 @pytest.mark.parametrize("tp", [2, 32])
