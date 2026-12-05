@@ -47,6 +47,7 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     make_ergo_decode_step,
     make_ergo_tp_mesh,
 )
+from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 
 _BASELINE_R9_VERIFY_MS = 20.24
 _BASELINE_R9_FULL_STEP_MS = 22.0
@@ -741,7 +742,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--greedy-tokens", type=int, default=32)
     p.add_argument("--num-workers", type=int, default=8)
-    p.add_argument("--hier", type=int, default=6)
+    p.add_argument("--hier", type=int, default=None)
+    p.add_argument("--rsag", action="store_true")
+    p.add_argument(
+        "--comm-mode",
+        type=str,
+        default="auto",
+        choices=("auto", "hier_group8", "hier6", "rsag", "flat"),
+    )
     p.add_argument("--max-seq-pages", type=int, default=72)
     p.add_argument("--page-size", type=int, default=128)
     p.add_argument("--vmem-limit-mib", type=int, default=62)
@@ -809,6 +817,8 @@ def main(argv: list[str] | None = None) -> int:
         pltpu.InterpretParams(detect_races=False) if args.dry_run_cpu else False
     )
     hier = 0 if args.dry_run_cpu else args.hier
+    rsag = False if args.dry_run_cpu else args.rsag
+    comm_mode = "flat" if args.dry_run_cpu else args.comm_mode
     k_tile = min(args.k_tile, cfg.hidden_size, cfg.moe_intermediate_size)
     n_tile = min(args.n_tile, cfg.hidden_size, cfg.moe_intermediate_size)
 
@@ -823,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
             max_reqs=max_reqs,
             page_size=args.page_size,
             hier=hier,
+            rsag=rsag,
+            comm_mode=comm_mode,
             interpret=interpret,
             return_logits=False,
             k_tile=k_tile,
@@ -839,6 +851,27 @@ def main(argv: list[str] | None = None) -> int:
         compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
         compile_s = time.perf_counter() - t_c0
         c_info = _extract_compile_info(compiled)
+        r_tok = max_reqs * 4
+        ar_meta = ErgoAllReduce(
+            tp=mesh.size,
+            hier=hier,
+            rsag=rsag,
+            comm_mode=comm_mode,
+            slot0_rows=2 * r_tok,
+            slot1_rows=r_tok,
+            h=cfg.hidden_size,
+        )
+        c_info["comm_slots"] = [
+            {
+                "slot": sp.slot,
+                "mode": sp.mode,
+                "rows": sp.rows,
+                "cols": sp.cols,
+                "n_rounds": sp.n_rounds,
+                "fold_factor": sp.fold_factor,
+            }
+            for sp in ar_meta.slot_specs.values()
+        ]
         compiled_cases[label] = (compiled, compile_s, c_info)
         _log(f"[compile] {label}: {compile_s:.2f}s | info={json.dumps(c_info)}")
 

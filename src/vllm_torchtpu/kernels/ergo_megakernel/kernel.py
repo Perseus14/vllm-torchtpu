@@ -39,15 +39,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.megakernel.core.collectives import (
-    AllReduceRing,
-    comm_params,
-    ring_scratch,
-    stage_scratch,
-)
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, round_bf16, round_up
 
+from .collectives import ErgoAllReduce
 from .config import ErgoMegakernelConfig
 
 U8 = jnp.uint8
@@ -109,17 +103,6 @@ def _dequant_mxfp4_tile(
     )
 
 
-def _resolve_hier(tp: int, h: int, hier: int | None) -> int:
-    if tp == 1:
-        return 0
-    if hier is not None:
-        return hier
-    align = (8 if tp <= 16 else tp) * 128
-    if tp in (8, 16, 32) and h % align == 0:
-        return 6
-    return 0
-
-
 def make_ergo_decode_step(
     mesh: jax.sharding.Mesh,
     cfg: ErgoMegakernelConfig,
@@ -128,6 +111,8 @@ def make_ergo_decode_step(
     max_reqs: int = 4,
     page_size: int = 128,
     hier: int | None = None,
+    rsag: bool = False,
+    comm_mode: str = "auto",
     interpret: bool = False,
     return_logits: bool = False,
     k_tile: int = 1024,
@@ -144,7 +129,6 @@ def make_ergo_decode_step(
 
     r_tok = max_reqs * T
     mr = round_up(r_tok, 8)
-    mr_comm = round_up(2 * mr, 16)
     h = cfg.hidden_size
     hd = cfg.head_dim
     nh = cfg.num_attention_heads // tp
@@ -162,16 +146,15 @@ def make_ergo_decode_step(
     v_r = cfg.vocab_size // tp
     is_mxfp4 = cfg.quantization == "mxfp4"
 
-    eff_hier = _resolve_hier(tp, h, hier)
-    tiles = Tiles(hier=eff_hier, rsag=False, war=1, mb8=2)
-    ex = ExecSpec(B=mr_comm, T=1, R=tp, ctx=page_size, tiles=tiles, interpret=interpret)
-    cp = comm_params(ex, tiles, H=h)
-    ar_scr_spec = {
-        **ring_scratch(cp),
-        **stage_scratch(cp),
-        "res": pltpu.VMEM((mr_comm, h), F32),
-    }
-    ar_scr_names = sorted(ar_scr_spec.keys())
+    ar_engine = ErgoAllReduce(
+        tp=tp,
+        hier=hier,
+        rsag=rsag,
+        comm_mode=comm_mode,
+        slot0_rows=2 * r_tok,
+        slot1_rows=r_tok,
+        h=h,
+    )
 
     # Tile dimensions dividing their respective matrices.
     ck_qkv = min(h, k_tile)
@@ -281,9 +264,16 @@ def make_ergo_decode_step(
                 ("ed_bf", pltpu.VMEM((2, ek_d, en_d), BF16)),
             ]
         )
-    scr_desc.extend((f"ar_{k}", ar_scr_spec[k]) for k in ar_scr_names)
+    scr_desc.extend(ar_engine.scratch_specs())
     scr_names = [name for name, _ in scr_desc]
     scr_specs = [spec for _, spec in scr_desc]
+
+    def _pad_live_rows(x_live: jax.Array) -> jax.Array:
+        if mr == r_tok:
+            return x_live
+        return jnp.concatenate(
+            [x_live, jnp.zeros((mr - r_tok, h), x_live.dtype)], axis=0
+        )
 
     def kernel_body(*all_args: Any) -> None:
         ctrl_ref = all_args[0]
@@ -295,10 +285,9 @@ def make_ergo_decode_step(
             3 + n_w : 7 + n_w
         ]
         scr = dict(zip(scr_names, all_args[7 + n_w :]))
-        ar_scr = {k: scr[f"ar_{k}"] for k in ar_scr_names}
 
         me = lax.axis_index("tp") if tp > 1 else jnp.int32(0)
-        ar = AllReduceRing(cp, ar_scr, me)
+        ar = ar_engine.bind(scr, me)
         ri = lax.broadcasted_iota(I32, (hd, hd), 0)
         ci = lax.broadcasted_iota(I32, (hd, hd), 1)
         scr["rot_swap"][...] = jnp.where(
@@ -351,13 +340,14 @@ def make_ergo_decode_step(
                 )
             pl.semaphore_wait(barrier, tp - 1)
 
-        hi_emb = emb_acc.astype(BF16).astype(F32)
-        lo_emb = round_bf16(emb_acc - hi_emb)
-        emb_parts = [hi_emb, lo_emb]
-        if mr_comm > 2 * mr:
-            emb_parts.append(jnp.zeros((mr_comm - 2 * mr, h), F32))
-        emb_red = ar.allreduce(0, jnp.concatenate(emb_parts, axis=0), jnp.bool_(True))
-        scr["stream"][...] = emb_red[:mr] + emb_red[mr : 2 * mr]
+        hi_emb = emb_acc[:r_tok].astype(BF16).astype(F32)
+        lo_emb = round_bf16(emb_acc[:r_tok] - hi_emb)
+        emb_red = ar.allreduce(
+            0, jnp.concatenate([hi_emb, lo_emb], axis=0), jnp.bool_(True)
+        )
+        scr["stream"][...] = _pad_live_rows(
+            emb_red[:r_tok] + emb_red[r_tok : 2 * r_tok]
+        )
 
         def _capture_aux_if_needed(next_l_val: int) -> None:
             for ai, target_l in enumerate(cfg.aux_layers):
@@ -733,10 +723,7 @@ def make_ergo_decode_step(
                 cn_wo,
                 scr["fn_sem"].at[0],
             )
-            wo_pack = jnp.concatenate(
-                [wo_out, jnp.zeros((mr_comm - mr, h), F32)], axis=0
-            )
-            wo_sum = ar.allreduce(1, wo_pack, first_attn)[:mr]
+            wo_sum = _pad_live_rows(ar.allreduce(1, wo_out[:r_tok], first_attn))
             wo_bf = round_bf16(wo_sum)
             post_att = _rmsnorm_f32(wo_bf, sm_slot[_S_POST_ATTN_NORM], eps)
             scr["stream"][...] = (
@@ -772,9 +759,9 @@ def make_ergo_decode_step(
                 scr["fn_sem"].at[0],
             )
             dn_pack = jnp.concatenate(
-                [dn_out, jnp.zeros((mr_comm - mr, h), F32)], axis=0
+                [dn_out[:r_tok], jnp.zeros((r_tok, h), F32)], axis=0
             )
-            ffn_sum = ar.allreduce(0, dn_pack, jnp.bool_(False))[:mr]
+            ffn_sum = _pad_live_rows(ar.allreduce(0, dn_pack, jnp.bool_(False))[:r_tok])
             post_ff = _rmsnorm_f32(round_bf16(ffn_sum), sm_slot[_S_POST_FFN_NORM], eps)
             scr["stream"][...] = (
                 sm_slot[_S_FFN_B] * post_ff + sm_slot[_S_FFN_R] * scr["stream"][...]
@@ -1040,16 +1027,19 @@ def make_ergo_decode_step(
 
             lax.fori_loop(0, er, _expert_step, None)
 
-            # Pack routed_acc + shared_part into ONE AllReduceRing collective.
-            moe_parts = [round_bf16(scr["routed_acc"][...]), sh_part]
-            if mr_comm > 2 * mr:
-                moe_parts.append(jnp.zeros((mr_comm - 2 * mr, h), F32))
+            # Pack routed_acc + shared_part live rows into ONE collective.
             comb_sum = ar.allreduce(
-                0, jnp.concatenate(moe_parts, axis=0), jnp.bool_(False)
+                0,
+                jnp.concatenate(
+                    [round_bf16(scr["routed_acc"][:r_tok]), sh_part[:r_tok]], axis=0
+                ),
+                jnp.bool_(False),
             )
-            routed_sum = round_bf16(comb_sum[:mr])
+            routed_sum = _pad_live_rows(round_bf16(comb_sum[:r_tok]))
             sh_normed = _rmsnorm_f32(
-                round_bf16(comb_sum[mr : 2 * mr]), sm_slot[_S_SH_OUT_NORM], eps
+                _pad_live_rows(round_bf16(comb_sum[r_tok : 2 * r_tok])),
+                sm_slot[_S_SH_OUT_NORM],
+                eps,
             ).astype(BF16)
             moe_branch = (
                 routed_sum.astype(BF16).astype(F32) + sh_normed.astype(F32)

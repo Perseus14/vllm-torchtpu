@@ -424,6 +424,37 @@ def _inproc_tp2_multistep_parity() -> None:
         kv_np = np.asarray(kv)
         assert np.all(kv_np[:, :, [3, 6]] == 0)
 
+        # Verify page-boundary crossing inside one T=4 block (pos=[6,7,8,9] with
+        # page_size=8 spanning physical pages 3 and 6) and subsequent attention.
+        if quant == "mxfp4":
+            cross_tokens = seq_tokens + [55, 99]
+            [(_, ref_cross_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [cross_tokens])
+            b1_blocks = (
+                (cross_tokens[0:4], [0, 1, 2, 3]),
+                (cross_tokens[4:6] + [-1, -1], [4, 5, -1, -1]),
+                (cross_tokens[6:10], [6, 7, 8, 9]),
+                (cross_tokens[10:14], [10, 11, 12, 13]),
+            )
+            cross_lgs = []
+            for blk_toks, blk_pos in b1_blocks:
+                ctrl_c = np.full((3, 8), -1, np.int32)
+                ctrl_c[0, 4:8] = blk_toks
+                ctrl_c[1, 4:8] = blk_pos
+                _, kv, _, lg_c = step(
+                    jax.device_put(jnp.array(ctrl_c), sp_rep), pt, w_jax, kv
+                )
+                cross_lgs.append(
+                    np.concatenate(
+                        [np.asarray(lg_c[r, 4:8]) for r in range(2)], axis=-1
+                    )
+                )
+            assert ipc.races is not None and not ipc.races.races_found
+            assert (
+                float(np.max(np.abs(cross_lgs[1][:2] - ref_cross_logits[4:6]))) < 0.35
+            )
+            assert float(np.max(np.abs(cross_lgs[2] - ref_cross_logits[6:10]))) < 0.35
+            assert float(np.max(np.abs(cross_lgs[3] - ref_cross_logits[10:14]))) < 0.35
+
 
 def _inproc_tp4_r4_sparse_and_r16() -> None:
     """Test TP4 with NKV=2<TP=4 (2x KV replication), R=4 sparse, and R=16."""
@@ -661,7 +692,119 @@ def _inproc_tp2_safetensors_and_single_tok() -> None:
         assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
 
 
-def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
+def _inproc_tp16_collectives_modes_and_races() -> None:
+    """Verify TP16 `hier_group8` (3-round), `hier6` (5-round), `rsag`, and folding."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
+
+    tp = 16
+    h = 2048
+    mesh = Mesh(np.array(jax.devices("cpu")), ("tp",))
+    sp_tp = NamedSharding(mesh, P("tp"))
+    rng = np.random.default_rng(123)
+
+    # Verify per-slot payload mode selection on Ergo TP32 H=8192 without 32 ranks.
+    ar_r4 = ErgoAllReduce(tp=32, comm_mode="auto", slot0_rows=8, slot1_rows=4, h=8192)
+    assert ar_r4.slot_specs[0].mode == "hier_group8"
+    assert ar_r4.slot_specs[0].rows == 8 and ar_r4.slot_specs[0].cols == 8192
+    assert ar_r4.slot_specs[1].mode == "hier_group8"
+    assert ar_r4.slot_specs[1].rows == 8 and ar_r4.slot_specs[1].cols == 4096
+
+    ar_r16 = ErgoAllReduce(
+        tp=32, comm_mode="auto", slot0_rows=32, slot1_rows=16, h=8192
+    )
+    assert ar_r16.slot_specs[0].mode == "hier6"
+    assert ar_r16.slot_specs[1].mode == "hier_group8"
+
+    def _run_case(
+        comm_mode: str, s0_rows: int, s1_rows: int, fold1: int, cols: int = h
+    ) -> None:
+        x0_np = rng.standard_normal((tp, s0_rows, cols)).astype(np.float32) * 0.25
+        x1_np = rng.standard_normal((tp, s1_rows, cols)).astype(np.float32) * 0.25
+        ref0 = np.sum(x0_np, axis=0)
+        ref1 = np.sum(x1_np, axis=0)
+        ar_engine = ErgoAllReduce(
+            tp=tp,
+            comm_mode=comm_mode,
+            slot0_rows=s0_rows,
+            slot1_rows=s1_rows,
+            h=cols,
+        )
+        assert ar_engine.slot_specs[1].fold_factor == fold1
+        scr_specs = ar_engine.scratch_specs()
+        scr_names = [n for n, _ in scr_specs]
+        scr_shapes = [s for _, s in scr_specs]
+        interp = pltpu.InterpretParams(detect_races=True)
+
+        def _body(x0_ref, x1_ref, o0_ref, o1_ref, *scr_refs):
+            scr = dict(zip(scr_names, scr_refs))
+            me = lax.axis_index("tp")
+            barrier = pltpu.get_barrier_semaphore()
+            for off in range(1, tp):
+                pl.semaphore_signal(
+                    barrier,
+                    1,
+                    device_id=(me ^ off,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, tp - 1)
+            ar = ar_engine.bind(scr, me)
+            # Run two iterations per slot to verify wait_send() before buffer reuse.
+            _ = ar.allreduce(0, x0_ref[...], jnp.bool_(True))
+            _ = ar.allreduce(1, x1_ref[...], jnp.bool_(True))
+            o0_ref[...] = ar.allreduce(0, x0_ref[...], jnp.bool_(False))
+            o1_ref[...] = ar.allreduce(1, x1_ref[...], jnp.bool_(False))
+            ar.drain_sends()
+
+        def _per_rank(a0, a1):
+            call = pl.pallas_call(
+                _body,
+                out_shape=(
+                    jax.ShapeDtypeStruct((s0_rows, cols), jnp.float32),
+                    jax.ShapeDtypeStruct((s1_rows, cols), jnp.float32),
+                ),
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                ],
+                out_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                ],
+                scratch_shapes=scr_shapes,
+                compiler_params=pltpu.CompilerParams(collective_id=0),
+                interpret=interp,
+            )
+            r0, r1 = call(a0[0], a1[0])
+            return r0[None], r1[None]
+
+        fn = jax.jit(
+            jax.shard_map(
+                _per_rank,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp")),
+                out_specs=(P("tp"), P("tp")),
+                check_vma=False,
+            )
+        )
+        o0, o1 = fn(
+            jax.device_put(jnp.asarray(x0_np), sp_tp),
+            jax.device_put(jnp.asarray(x1_np), sp_tp),
+        )
+        assert ipc.races is not None and not ipc.races.races_found
+        for r in range(tp):
+            np.testing.assert_allclose(np.asarray(o0[r]), ref0, atol=0.05, rtol=0.02)
+            np.testing.assert_allclose(np.asarray(o1[r]), ref1, atol=0.05, rtol=0.02)
+
+    _run_case("hier_group8", 8, 4, 2)
+    _run_case("hier6", 8, 4, 2)
+    _run_case("rsag", 8, 4, 1, cols=2048)
+    _run_case("rsag", 8, 4, 2, cols=4096)
+
+
+def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
     from jax.experimental import topologies
 
     from vllm_torchtpu.kernels.ergo_megakernel import make_ergo_tp_mesh
@@ -677,7 +820,8 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
         T=4,
         max_reqs=max_reqs,
         page_size=128,
-        hier=6,
+        hier=0 if rsag else None,
+        rsag=rsag,
         interpret=False,
         return_logits=False,
         k_tile=1024,
@@ -755,6 +899,9 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
     compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
     mem = compiled.memory_analysis()
     assert mem is not None and mem.generated_code_size_in_bytes > 0
+    kv_bytes = int(np.prod(kv_s.shape) // tp)
+    assert mem.alias_size_in_bytes >= kv_bytes
+    assert mem.temp_size_in_bytes < kv_bytes
     hlo_lines = compiled.as_text().splitlines()
     kv_copies = [ln for ln in hlo_lines if "f8e4m3fn[" in ln and " copy(" in ln]
     assert not kv_copies, f"Unexpected KV cache copies in compiled HLO: {kv_copies}"
@@ -764,6 +911,7 @@ _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
     "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
+    "tp16_collectives_modes_and_races": _inproc_tp16_collectives_modes_and_races,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
 }
@@ -825,6 +973,10 @@ def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
 
 def test_tp2_safetensors_and_single_tok() -> None:
     _spawn_cpu_subtest(2, "tp2_safetensors_and_single_tok")
+
+
+def test_tp16_collectives_modes_and_races() -> None:
+    _spawn_cpu_subtest(16, "tp16_collectives_modes_and_races")
 
 
 def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
