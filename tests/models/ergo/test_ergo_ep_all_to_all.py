@@ -924,7 +924,7 @@ def test_small_m_mx_tiling_uses_single_bucket():
         )
 
         gmm2_dims = gmm_v2.Dimensions(
-            size_m=1024,
+            size_m=4096,
             size_k=4096,
             size_n=8192,
             size_group=8,
@@ -954,8 +954,9 @@ def test_small_m_mx_tiling_uses_single_bucket():
     ("ep_size", "t_shard", "rhs_quant_dtype", "expect_small_tile"),
     [
         (32, 2, jnp.float4_e2m1fn, True),  # recv_capacity=512 -> tm=64
-        (32, 4, jnp.float4_e2m1fn, True),  # recv_capacity=1024 -> tm=64
-        (32, 8, jnp.float4_e2m1fn, False),  # recv_capacity=2048 -> default tm=256
+        (32, 8, jnp.float4_e2m1fn, True),  # recv_capacity=2048 -> tm=64
+        (32, 16, jnp.float4_e2m1fn, True),  # recv_capacity=4096 -> tm=64
+        (32, 32, jnp.float4_e2m1fn, False),  # recv_capacity=8192 -> default tm=256
         (32, 2, None, False),  # BF16 keeps default tiling
     ],
 )

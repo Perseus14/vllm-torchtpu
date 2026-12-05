@@ -48,10 +48,10 @@ _PREFIX_TILE_M = 128
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
-# For small quantized GMM buffers (<=1024 rows, e.g. T<=32 on EP32), keep a
+# For small quantized GMM buffers (<=4096 rows, e.g. T<=128 on EP32), keep a
 # single-bucket tile_m (64 for MXFP4) instead of scaling to 4x buckets (tm=256).
-# Larger batches (e.g. T=128 with m=4096, or prefill) keep default tm=256.
-_SMALL_GMM_MAX_ROWS = 1024
+# Larger batches (e.g. prefill m>=8192) keep default tm=256.
+_SMALL_GMM_MAX_ROWS = 4096
 # XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
 # T(2,128). Convert dispatch (M, 2, hidden // 2) -> (M, hidden) and combine norm
 # (M, hidden) -> (M, 2, hidden // 2) only over active 128-row prefix tiles so
