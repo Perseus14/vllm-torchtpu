@@ -953,23 +953,38 @@ def test_tiered_mx_tiling_caps_buckets():
 
 
 @pytest.mark.parametrize(
-    ("ep_size", "t_shard", "rhs_quant_dtype", "expected_tile_info"),
+    ("ep_size", "t_shard", "rhs_quant_dtype", "expected_tile_infos"),
     [
-        (32, 2, jnp.float4_e2m1fn, a2a_ops._small_m_mx_tiling),  # m=512 -> tm=64
-        (32, 4, jnp.float4_e2m1fn, a2a_ops._small_m_mx_tiling),  # m=1024 -> tm=64
-        (32, 8, jnp.float4_e2m1fn, a2a_ops._mid_m_mx_tiling),  # m=2048 -> tm=128
-        (32, 16, jnp.float4_e2m1fn, a2a_ops._mid_m_mx_tiling),  # m=4096 -> tm=128
-        (32, 32, jnp.float4_e2m1fn, None),  # m=8192 -> default tm=256
-        (32, 2, None, None),  # BF16 keeps default tiling
+        (32, 2, jnp.float4_e2m1fn, [a2a_ops._small_m_mx_tiling] * 2),  # m=512 -> tm=64
+        (
+            32,
+            4,
+            jnp.float4_e2m1fn,
+            [a2a_ops._small_m_mx_tiling] * 2,
+        ),  # m=1024 -> tm=64
+        (
+            32,
+            8,
+            jnp.float4_e2m1fn,
+            [a2a_ops._mid_m_mx_tiling] * 2 + [a2a_ops._small_m_mx_tiling] * 2,
+        ),  # m=2048 -> lax.cond(tm=64, tm=128)
+        (
+            32,
+            16,
+            jnp.float4_e2m1fn,
+            [a2a_ops._mid_m_mx_tiling] * 2 + [a2a_ops._small_m_mx_tiling] * 2,
+        ),  # m=4096 -> lax.cond(tm=64, tm=128)
+        (32, 32, jnp.float4_e2m1fn, [None, None]),  # m=8192 -> default tm=256
+        (32, 2, None, [None, None]),  # BF16 keeps default tiling
     ],
 )
 def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
     ep_size: int,
     t_shard: int,
     rhs_quant_dtype: jnp.dtype | None,
-    expected_tile_info: object,
+    expected_tile_infos: list[object],
 ):
-    """Wire ``tile_info`` only for small quantized ``recv_capacity`` batches."""
+    """Wire tiered static/dynamic ``tile_info`` by ``recv_capacity`` and dtype."""
     num_experts = 256
     e_local = num_experts // ep_size
     topk = 8
@@ -1035,7 +1050,81 @@ def test_ergo_ep_all_to_all_local_gmm_tiling_policy(
             rank_s,
         )
 
-    assert seen_tile_infos == [expected_tile_info, expected_tile_info]
+    assert sorted(
+        seen_tile_infos, key=lambda fn: "" if fn is None else str(fn)
+    ) == sorted(expected_tile_infos, key=lambda fn: "" if fn is None else str(fn))
+    assert len(seen_tile_infos) == len(expected_tile_infos)
+
+
+def test_mid_m_dynamic_gmm_cond_selects_branch_and_matches_reference():
+    """Mid-M ``lax.cond`` emits ``stablehlo.case`` and matches reference."""
+    e_local, hidden, inter = 8, 32, 16
+    m_mid = 2048
+    with patch.object(fused_moe_gmm, "gmm_wrapper", _semantic_gmm_wrapper):
+        for recv_cap, rhs_q, expect_case in [
+            (512, jnp.float4_e2m1fn, False),
+            (2048, jnp.float4_e2m1fn, True),
+            (4096, jnp.float4_e2m1fn, True),
+            (8192, jnp.float4_e2m1fn, False),
+            (2048, None, False),
+        ]:
+            # Use small runtime-free shapes matching recv_cap only conceptually in cond
+            exp = jax.export.export(
+                jax.jit(
+                    lambda g_in, w1, w1s, w2, w2s, gs, go, vc, rc=recv_cap, rq=rhs_q: (
+                        a2a_ops._run_moe_gmm_ffn(
+                            (g_in, w1, w1s, w2, w2s, gs, go, vc),
+                            recv_capacity=rc,
+                            out_dtype=jnp.bfloat16,
+                            rhs_quant_dtype=rq,
+                        )
+                    )
+                ),
+                platforms=["tpu"],
+            )(
+                jax.ShapeDtypeStruct((64, hidden), jnp.bfloat16),
+                jax.ShapeDtypeStruct((e_local, hidden, inter), jnp.bfloat16),
+                None,
+                jax.ShapeDtypeStruct((e_local, inter, hidden), jnp.bfloat16),
+                None,
+                jax.ShapeDtypeStruct((e_local,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            mlir = exp.mlir_module()
+            assert ("stablehlo.case" in mlir) is expect_case
+
+        rng = np.random.default_rng(1205)
+        g_in = jnp.asarray(rng.normal(0.0, 0.5, size=(160, hidden)), dtype=jnp.bfloat16)
+        w1 = jnp.asarray(
+            rng.normal(0.0, 0.3, size=(e_local, hidden, inter)), dtype=jnp.bfloat16
+        )
+        w2 = jnp.asarray(
+            rng.normal(0.0, 0.3, size=(e_local, inter, hidden)), dtype=jnp.bfloat16
+        )
+        go = jnp.array([0], dtype=jnp.int32)
+        fn = jax.jit(
+            lambda x, gs, vc: a2a_ops._run_moe_gmm_ffn(
+                (x, w1, None, w2, None, gs, go, vc),
+                recv_capacity=m_mid,
+                out_dtype=jnp.bfloat16,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+            )
+        )
+        for max_group in (64, 65):
+            gs = jnp.array([max_group, 10, 5, 0, 0, 0, 0, 0], dtype=jnp.int32)
+            vc = gs.sum(dtype=jnp.int32)
+            actual = fn(g_in, gs, vc)
+            expected = a2a_ops._run_moe_gmm_pair(
+                (g_in, w1, None, w2, None, gs, go, vc),
+                out_dtype=jnp.bfloat16,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+                tile_info=None,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(actual[: int(vc)].astype(jnp.float32)),
+                np.asarray(expected[: int(vc)].astype(jnp.float32)),
+            )
 
 
 def test_jax_shard_map_combine_chunked_3d_parity(monkeypatch):

@@ -48,10 +48,11 @@ _PREFIX_TILE_M = 128
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
-# Tiered bucket caps for quantized GMM on TPU:
-# - m <= 1024 (T<=32 on EP32): single-bucket tm=64 (at HBM SOL, zero reload risk).
-# - 1024 < m <= 4096 (T=64/128): 2-bucket tm=128 (halves VMEM spills vs tm=256
-#   while preserving 128-row hot-expert headroom before weight reloads).
+# Tiered bucket policy for quantized GMM on TPU:
+# - m <= 1024 (T<=32 on EP32): static tm=64 (at HBM SOL, zero reload risk).
+# - 1024 < m <= 4096 (T=64/128): per-layer lax.cond(max(group_sizes) <= 64,
+#   tm=64, tm=128) so unskewed layers get spill-free tm=64 while hot-expert
+#   layers keep 128-row headroom without multi-tile weight reloads.
 # - m > 4096 (prefill) or BF16: keep default calculate_tiling (tm=256).
 _SMALL_GMM_MAX_ROWS = 1024
 _MID_GMM_MAX_ROWS = 4096
@@ -451,17 +452,98 @@ def _capped_bucket_tiling(
 _small_m_mx_tiling = functools.partial(_capped_bucket_tiling, max_buckets=1)
 _mid_m_mx_tiling = functools.partial(_capped_bucket_tiling, max_buckets=2)
 
+_GmmPairOperands = tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array | None,
+    jax.Array,
+    jax.Array | None,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]
 
-def _select_mx_tile_info(
-    recv_capacity: int, rhs_quant_dtype: jnp.dtype | None
-) -> dict[str, Any]:
-    if rhs_quant_dtype is None:
-        return {}
-    if recv_capacity <= _SMALL_GMM_MAX_ROWS:
-        return {"tile_info": _small_m_mx_tiling}
-    if recv_capacity <= _MID_GMM_MAX_ROWS:
-        return {"tile_info": _mid_m_mx_tiling}
-    return {}
+
+def _run_moe_gmm_pair(
+    operands: _GmmPairOperands,
+    *,
+    out_dtype: jnp.dtype,
+    rhs_quant_dtype: jnp.dtype | None,
+    tile_info: Any = None,
+) -> jax.Array:
+    """Execute GMM1 -> prefix ReLU^2 -> GMM2 with an optional tiling policy."""
+    (
+        gmm1_in,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        group_sizes,
+        group_offset,
+        valid_count,
+    ) = operands
+    tile_kw = {"tile_info": tile_info} if tile_info is not None else {}
+    gmm1_res = fused_moe_gmm.gmm_wrapper(
+        gmm1_in,
+        w1,
+        w1_scale,
+        None,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=out_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        **tile_kw,
+    )
+    gmm1_act = _apply_relu2_prefix(gmm1_res, valid_count)
+    return fused_moe_gmm.gmm_wrapper(
+        gmm1_act,
+        w2,
+        w2_scale,
+        None,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=out_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        **tile_kw,
+    )
+
+
+def _run_moe_gmm_ffn(
+    operands: _GmmPairOperands,
+    *,
+    recv_capacity: int,
+    out_dtype: jnp.dtype,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> jax.Array:
+    """Dispatch tiered MXFP4 tiling across small, dynamic mid-M, and large batches."""
+    if rhs_quant_dtype is not None and recv_capacity <= _SMALL_GMM_MAX_ROWS:
+        return _run_moe_gmm_pair(
+            operands,
+            out_dtype=out_dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_info=_small_m_mx_tiling,
+        )
+    if rhs_quant_dtype is not None and recv_capacity <= _MID_GMM_MAX_ROWS:
+        group_sizes = operands[5]
+        branch_kw = dict(out_dtype=out_dtype, rhs_quant_dtype=rhs_quant_dtype)
+        return lax.cond(
+            jnp.max(group_sizes) <= _PREFIX_FAST_TILE_M,
+            functools.partial(
+                _run_moe_gmm_pair, tile_info=_small_m_mx_tiling, **branch_kw
+            ),
+            functools.partial(
+                _run_moe_gmm_pair, tile_info=_mid_m_mx_tiling, **branch_kw
+            ),
+            operands,
+        )
+    return _run_moe_gmm_pair(
+        operands,
+        out_dtype=out_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=None,
+    )
 
 
 def ergo_ep_all_to_all_local(
@@ -560,31 +642,20 @@ def ergo_ep_all_to_all_local(
         gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
 
     group_offset = jnp.array([0], dtype=jnp.int32)
-    gmm_tile_kw = _select_mx_tile_info(recv_capacity, rhs_quant_dtype)
-    gmm1_res = fused_moe_gmm.gmm_wrapper(
-        gmm1_in,
-        w1,
-        w1_scale,
-        None,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x_shard.dtype,
+    gmm2_res = _run_moe_gmm_ffn(
+        (
+            gmm1_in,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            group_sizes,
+            group_offset,
+            valid_count,
+        ),
+        recv_capacity=recv_capacity,
+        out_dtype=x_shard.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
-        **gmm_tile_kw,
-    )
-    gmm1_act = _apply_relu2_prefix(gmm1_res, valid_count)
-    gmm2_res = fused_moe_gmm.gmm_wrapper(
-        gmm1_act,
-        w2,
-        w2_scale,
-        None,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x_shard.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-        **gmm_tile_kw,
     )
     normed = _apply_expert_output_norm(
         gmm2_res,
