@@ -37,9 +37,10 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 ERGO_EP_A2A_OP_NAME = "pallas::ergo_ep_all_to_all"
+_PREFIX_FAST_TILE_M = 64
 _PREFIX_TILE_M = 128
-# Below this capacity (e.g. T=16 where m=512), a single-tile lax.cond avoids
-# lax.fori_loop overhead while still cutting work to 128 rows when active.
+# Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
+# avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
 # XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
 # T(2,128). Convert dispatch (M, 2, hidden // 2) -> (M, hidden) and combine norm
@@ -84,6 +85,8 @@ def compute_a2a_routing_tables(
     ep_size: int,
     num_experts: int,
     axis_name: str,
+    *,
+    me: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sort local routes by destination slot and gather global send/recv tables."""
     flat_ids = topk_ids.reshape(-1)
@@ -92,17 +95,26 @@ def compute_a2a_routing_tables(
     clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
     flat_slots = jnp.where(valid_flat, slot_map[clipped_ids], num_experts)
     slot_counts = (
-        jnp.zeros((num_experts + 1,), dtype=jnp.int32)
-        .at[flat_slots]
-        .add(1)[:num_experts]
+        flat_slots[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+    ).sum(axis=0, dtype=jnp.int32)
+
+    # Use 2D ragged_all_to_all instead of all_gather so ep_counts always lowers
+    # to async SparseCore comms (unaffected by the SC all_gather offload floor),
+    # letting XLA LHS overlap argsort/gather/send_buf with the collective wait.
+    rank_idx = lax.axis_index(axis_name) if me is None else me
+    ones = jnp.ones((ep_size,), dtype=jnp.int32)
+    all_counts = lax.ragged_all_to_all(
+        slot_counts[None, :],
+        jnp.empty((ep_size, num_experts), dtype=jnp.int32),
+        jnp.zeros((ep_size,), dtype=jnp.int32),
+        ones,
+        jnp.full((ep_size,), rank_idx, dtype=jnp.int32),
+        ones,
+        axis_name=axis_name,
     )
 
     perm = jnp.argsort(flat_slots, stable=True)
     inv_perm = jnp.empty_like(perm).at[perm].set(jnp.arange(n_routes, dtype=jnp.int32))
-
-    all_counts = lax.all_gather(
-        slot_counts[None, :], axis_name=axis_name, axis=0, tiled=True
-    )
     all_send_offsets = jnp.cumsum(all_counts, axis=1, dtype=jnp.int32) - all_counts
 
     e_local = num_experts // ep_size
@@ -138,11 +150,6 @@ def _retile_full(recv_buf: jax.Array, *, cols: int) -> jax.Array:
     return recv_buf.reshape((recv_buf.shape[0], cols))
 
 
-def _retile_single_tile(src: jax.Array, *, cols: int) -> jax.Array:
-    dst = jnp.empty((src.shape[0], cols), dtype=src.dtype)
-    return _retile_tile_step(jnp.int32(0), dst, src=src, cols=cols)
-
-
 @jax.jit
 def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.Array:
     """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
@@ -150,15 +157,8 @@ def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.
         return recv_buf
     m = recv_buf.shape[0]
     cols = recv_buf.shape[1] * recv_buf.shape[2]
-    if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+    if m <= _PREFIX_MIN_ROWS or m % _PREFIX_TILE_M != 0:
         return _retile_full(recv_buf, cols=cols)
-    if m <= _PREFIX_MIN_ROWS:
-        return lax.cond(
-            valid_count <= _PREFIX_TILE_M,
-            functools.partial(_retile_single_tile, cols=cols),
-            functools.partial(_retile_full, cols=cols),
-            recv_buf,
-        )
     num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
     dst = jnp.empty((m, cols), dtype=recv_buf.dtype)
     return lax.fori_loop(
@@ -166,9 +166,20 @@ def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.
     )
 
 
-def _relu2_tile_step(tile_idx: jax.Array, buf: jax.Array, *, cols: int) -> jax.Array:
-    start = tile_idx * _PREFIX_TILE_M
-    tile = lax.dynamic_slice(buf, (start, 0), (_PREFIX_TILE_M, cols))
+def _small_batch_branch_idx(valid_count: jax.Array) -> jax.Array:
+    """Map ``valid_count`` at ``m <= _PREFIX_MIN_ROWS`` to 64 / 128 / full branch."""
+    return jnp.where(
+        valid_count <= _PREFIX_FAST_TILE_M,
+        jnp.int32(0),
+        jnp.where(valid_count <= _PREFIX_TILE_M, jnp.int32(1), jnp.int32(2)),
+    )
+
+
+def _relu2_tile_step(
+    tile_idx: jax.Array, buf: jax.Array, *, cols: int, tile_m: int = _PREFIX_TILE_M
+) -> jax.Array:
+    start = tile_idx * tile_m
+    tile = lax.dynamic_slice(buf, (start, 0), (tile_m, cols))
     act = jnp.square(jax.nn.relu(tile.astype(jnp.float32))).astype(buf.dtype)
     return lax.dynamic_update_slice(buf, act, (start, 0))
 
@@ -177,8 +188,8 @@ def _relu2_full(x: jax.Array) -> jax.Array:
     return jnp.square(jax.nn.relu(x.astype(jnp.float32))).astype(x.dtype)
 
 
-def _relu2_single_tile(x: jax.Array, *, cols: int) -> jax.Array:
-    return _relu2_tile_step(jnp.int32(0), x, cols=cols)
+def _relu2_single_tile(x: jax.Array, *, cols: int, tile_m: int) -> jax.Array:
+    return _relu2_tile_step(jnp.int32(0), x, cols=cols, tile_m=tile_m)
 
 
 @jax.jit
@@ -188,10 +199,15 @@ def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
     if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
         return _relu2_full(x)
     if m <= _PREFIX_MIN_ROWS:
-        return lax.cond(
-            valid_count <= _PREFIX_TILE_M,
-            functools.partial(_relu2_single_tile, cols=cols),
-            _relu2_full,
+        return lax.switch(
+            _small_batch_branch_idx(valid_count),
+            [
+                functools.partial(
+                    _relu2_single_tile, cols=cols, tile_m=_PREFIX_FAST_TILE_M
+                ),
+                functools.partial(_relu2_single_tile, cols=cols, tile_m=_PREFIX_TILE_M),
+                _relu2_full,
+            ],
             x,
         )
     num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
@@ -238,9 +254,10 @@ def _norm_tile_step(
     scale_hidden: int,
     eps: float,
     out_dtype: jnp.dtype,
+    tile_m: int = _PREFIX_TILE_M,
 ) -> jax.Array:
-    start = tile_idx * _PREFIX_TILE_M
-    tile = lax.dynamic_slice(src, (start, 0), (_PREFIX_TILE_M, scale_hidden))
+    start = tile_idx * tile_m
+    tile = lax.dynamic_slice(src, (start, 0), (tile_m, scale_hidden))
     normed_tile = _norm_prefix_rows(
         tile,
         start,
@@ -252,7 +269,7 @@ def _norm_tile_step(
         out_dtype=out_dtype,
     )
     if dst_buf.ndim == 3:
-        split_tile = normed_tile.reshape((_PREFIX_TILE_M, 2, scale_hidden // 2))
+        split_tile = normed_tile.reshape((tile_m, 2, scale_hidden // 2))
         return lax.dynamic_update_slice(dst_buf, split_tile, (start, 0, 0))
     return lax.dynamic_update_slice(dst_buf, normed_tile, (start, 0))
 
@@ -266,6 +283,7 @@ def _norm_single_tile_branch(
     split_combine: bool,
     eps: float,
     out_dtype: jnp.dtype,
+    tile_m: int,
 ) -> jax.Array:
     gmm2_res, valid_count, ends, expert_output_scale = operands
     dst_buf = (
@@ -284,6 +302,7 @@ def _norm_single_tile_branch(
         scale_hidden=scale_hidden,
         eps=eps,
         out_dtype=out_dtype,
+        tile_m=tile_m,
     )
 
 
@@ -351,10 +370,17 @@ def _apply_expert_output_norm(
             eps=eps,
             out_dtype=out_dtype,
         )
-        return lax.cond(
-            valid_count <= _PREFIX_TILE_M,
-            functools.partial(_norm_single_tile_branch, **branch_kw),
-            functools.partial(_norm_full_branch, **branch_kw),
+        return lax.switch(
+            _small_batch_branch_idx(valid_count),
+            [
+                functools.partial(
+                    _norm_single_tile_branch, tile_m=_PREFIX_FAST_TILE_M, **branch_kw
+                ),
+                functools.partial(
+                    _norm_single_tile_branch, tile_m=_PREFIX_TILE_M, **branch_kw
+                ),
+                functools.partial(_norm_full_branch, **branch_kw),
+            ],
             (gmm2_res, valid_count, ends, expert_output_scale),
         )
     num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
@@ -416,7 +442,9 @@ def ergo_ep_all_to_all_local(
         all_counts,
         all_send_offsets,
         dst_offsets_by_dst_e_src,
-    ) = compute_a2a_routing_tables(topk_ids, slot_map, ep_size, num_experts, axis_name)
+    ) = compute_a2a_routing_tables(
+        topk_ids, slot_map, ep_size, num_experts, axis_name, me=me
+    )
 
     pair_tok = jnp.arange(n_routes, dtype=jnp.int32) // topk
     send_buf = x_shard[pair_tok[perm]]
@@ -437,7 +465,11 @@ def ergo_ep_all_to_all_local(
     # Distinct top-k experts per token bound any rank's received rows to
     # global_tokens * min(topk, e_local) without dropping tokens.
     recv_capacity = ep_size * t_shard * min(topk, e_local)
-    split_dispatch = hidden_size > _RAGGED_A2A_CHUNK_COLS and hidden_size % 2 == 0
+    split_dispatch = (
+        recv_capacity > _PREFIX_MIN_ROWS
+        and hidden_size > _RAGGED_A2A_CHUNK_COLS
+        and hidden_size % 2 == 0
+    )
     dispatch_buf = (
         send_buf.reshape((n_routes, 2, hidden_size // 2))
         if split_dispatch

@@ -692,7 +692,7 @@ def test_jax_shard_map_ergo_ep_all_to_all_parity(
 
 
 @pytest.mark.parametrize("m_rows", [512, 1024])
-@pytest.mark.parametrize("valid_count", [0, 1, 130, 512])
+@pytest.mark.parametrize("valid_count", [0, 1, 64, 65, 130, 512])
 @pytest.mark.parametrize("e_local", [1, 8])
 def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
     m_rows: int, valid_count: int, e_local: int
@@ -747,7 +747,8 @@ def test_tiled_prefix_relu2_and_norm_match_full_and_ignore_poisoned_tail(
             np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
         )
     # Check padded slots inside the last active tile are zeroed (not NaN).
-    active_tiles_end = ((valid_count + 127) // 128) * 128
+    tile_m = 64 if (m_rows <= 512 and valid_count <= 64) else 128
+    active_tiles_end = ((valid_count + tile_m - 1) // tile_m) * tile_m
     if active_tiles_end > valid_count:
         tail = np.asarray(norm_out[valid_count:active_tiles_end].astype(jnp.float32))
         assert np.all(tail == 0.0)
@@ -775,8 +776,8 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         assert ("stablehlo.while" in exp_relu.mlir_module()) is expect_while
         assert ("stablehlo.while" in exp_norm.mlir_module()) is expect_while
 
-    # Verify Ergo hidden_size=8192 emits (m, 2, 4096) with stablehlo.case at m=512
-    # and stablehlo.while at m=1024 for both dispatch retile and combine norm.
+    # Verify Ergo hidden_size=8192 gates dispatch retile to m>512 (flat reshape
+    # at m=512, stablehlo.while at m=1024) and emits 64/128/full switch for norm.
     for m_rows, expect_while in [(512, False), (1024, True)]:
         exp_retile_8k = jax.export.export(
             a2a_ops._retile_dispatch_prefix, platforms=["tpu"]
@@ -787,7 +788,7 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         retile_mlir = exp_retile_8k.mlir_module()
         assert f"tensor<{m_rows}x8192xbf16>" in retile_mlir
         assert ("stablehlo.while" in retile_mlir) is expect_while
-        assert ("stablehlo.case" in retile_mlir) is (not expect_while)
+        assert "stablehlo.case" not in retile_mlir
 
         exp_norm_8k = jax.export.export(
             jax.jit(
@@ -805,6 +806,9 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         assert f"tensor<{m_rows}x2x4096xbf16>" in mlir
         assert ("stablehlo.while" in mlir) is expect_while
         assert ("stablehlo.case" in mlir) is (not expect_while)
+        if not expect_while:
+            assert "tensor<64x8192xbf16>" in mlir
+            assert "tensor<128x8192xbf16>" in mlir
 
 
 @pytest.mark.parametrize("m_rows", [512, 1024])
@@ -829,7 +833,7 @@ def test_dispatch_retile_matches_reference_at_8192(m_rows: int, valid_count: int
 
 
 @pytest.mark.parametrize("m_rows", [512, 1024])
-@pytest.mark.parametrize("valid_count", [0, 1, 128, 130])
+@pytest.mark.parametrize("valid_count", [0, 1, 64, 65, 128, 130])
 @pytest.mark.parametrize("e_local", [1, 8])
 def test_combine_chunked_norm_matches_reference_at_8192(
     m_rows: int, valid_count: int, e_local: int
@@ -877,7 +881,8 @@ def test_combine_chunked_norm_matches_reference_at_8192(
             np.asarray(flat_out[:valid_count].astype(jnp.float32)),
             np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
         )
-    active_tiles_end = ((valid_count + 127) // 128) * 128
+    tile_m = 64 if (m_rows <= 512 and valid_count <= 64) else 128
+    active_tiles_end = ((valid_count + tile_m - 1) // tile_m) * tile_m
     if active_tiles_end > valid_count:
         tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
         assert np.all(tail == 0.0)
@@ -888,6 +893,16 @@ def test_jax_shard_map_combine_chunked_3d_parity(monkeypatch):
     monkeypatch.setattr(a2a_ops, "_RAGGED_A2A_CHUNK_COLS", 16)
     _run_jax_shard_map_case(
         ep=4, num_experts=16, t_shard=2, topk=4, mesh_order=(2, 0, 3, 1), use_mxfp4=True
+    )
+
+
+def test_jax_shard_map_dispatch_and_combine_chunked_3d_parity(monkeypatch):
+    """End-to-end A2A parity with both 3D dispatch prefix retile and 3D combine."""
+    monkeypatch.setattr(a2a_ops, "_RAGGED_A2A_CHUNK_COLS", 16)
+    monkeypatch.setattr(a2a_ops, "_PREFIX_MIN_ROWS", 16)
+    monkeypatch.setattr(a2a_ops, "_PREFIX_TILE_M", 8)
+    _run_jax_shard_map_case(
+        ep=4, num_experts=16, t_shard=3, topk=4, mesh_order=(2, 0, 3, 1), use_mxfp4=True
     )
 
 
