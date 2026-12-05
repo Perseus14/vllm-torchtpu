@@ -237,7 +237,7 @@ def make_ergo_decode_step(
         ("qkv_w", pltpu.VMEM((2, ck_qkv, qkv_w), BF16)),
         ("wo_w", pltpu.VMEM((2, nh * hd, cn_wo), BF16)),
         ("kv_ring", pltpu.VMEM((2, page_size, 1, 4, hd), FP8)),
-        ("kv_tail", pltpu.VMEM((page_size, 1, 4, hd), FP8)),
+        ("kv_new_buf", pltpu.VMEM((2, mr, 1, 4, hd), FP8)),
         ("att_out", pltpu.VMEM((mr, nh * hd), BF16)),
         ("du_w", pltpu.VMEM((2, ck_du, cn_du), BF16)),
         ("dd_w", pltpu.VMEM((2, ck_dd, cn_dd), BF16)),
@@ -257,7 +257,7 @@ def make_ergo_decode_step(
         ("pairs", pltpu.VMEM((tp, mr, 128), F32)),
         ("fn_sem", pltpu.SemaphoreType.DMA((5,))),
         ("kv_sem", pltpu.SemaphoreType.DMA((2,))),
-        ("kv_wr_sem", pltpu.SemaphoreType.DMA((1,))),
+        ("kv_wr_sem", pltpu.SemaphoreType.DMA((2,))),
         ("aux_sem", pltpu.SemaphoreType.DMA((1,))),
         ("e_sem", pltpu.SemaphoreType.DMA((4,))),
         ("lm_ssem", pltpu.SemaphoreType.DMA((max(1, tp - 1),))),
@@ -291,7 +291,7 @@ def make_ergo_decode_step(
         n_w = len(_WT_KEYS)
         w = dict(zip(_WT_KEYS, all_args[2 : 2 + n_w]))
         kv_in_ref = all_args[2 + n_w]
-        next_tok_out, kv_out_ref, aux_out_ref, logits_out_ref = all_args[
+        next_tok_out, kv_new_out, aux_out_ref, logits_out_ref = all_args[
             3 + n_w : 7 + n_w
         ]
         scr = dict(zip(scr_names, all_args[7 + n_w :]))
@@ -462,7 +462,6 @@ def make_ergo_decode_step(
 
         kv_cols = lax.broadcasted_iota(I32, (1, page_size), 1)
         new_cols = lax.broadcasted_iota(I32, (1, kv_pad_len), 1)
-        page_rows_iota = lax.broadcasted_iota(I32, (page_size, 1), 0)
         mr_rows_iota = lax.broadcasted_iota(I32, (mr, 1), 0)
 
         def _run_attention(li: Any, slot: int, is_local: bool, first_attn: Any) -> None:
@@ -510,10 +509,24 @@ def make_ergo_decode_step(
                 :, None, :, :
             ]  # [mr, 1, 4, hd] FP8
 
+            @pl.when(li >= 2)
+            def _wait_prev_kv_new():
+                pltpu.make_async_copy(
+                    scr["kv_new_buf"].at[slot],
+                    kv_new_out.at[li - 2],
+                    scr["kv_wr_sem"].at[slot],
+                ).wait()
+
+            scr["kv_new_buf"][slot] = kv_new_4d
+            pltpu.make_async_copy(
+                scr["kv_new_buf"].at[slot],
+                kv_new_out.at[li],
+                scr["kv_wr_sem"].at[slot],
+            ).start()
+
             # Process each sequence `b` over `[b*T : (b+1)*T]`.
             scr["att_out"][...] = jnp.zeros((mr, nh * hd), BF16)
-            kv_hbm_l = kv_in_ref.at[li]
-            kv_out_l = kv_out_ref.at[li]
+            kv_hbm_l = kv_in_ref.at[0, li]
             max_seq_pages = pt_ref.shape[1]
 
             for b in range(max_reqs):
@@ -708,44 +721,6 @@ def make_ergo_decode_step(
                     scr["att_out"][...] = jnp.where(
                         seq_mask, padded_seq, scr["att_out"][...]
                     )
-
-                    # Patch `T` new tokens into touched KV pages `[pg0, pg1]`.
-                    pg0 = p0 // page_size
-                    p_max = p0
-                    for t in range(1, T):
-                        p_max = jnp.maximum(p_max, ctrl_ref[1, r0 + t])
-                    pg1 = p_max // page_size
-
-                    def _patch_page(pg_val: Any) -> None:
-                        pt_w = pt_ref[b, jnp.clip(pg_val, 0, max_seq_pages - 1)]
-                        cp_rd = pltpu.make_async_copy(
-                            kv_hbm_l.at[pt_w], scr["kv_tail"], scr["kv_wr_sem"].at[0]
-                        )
-                        cp_rd.start()
-                        cp_rd.wait()
-                        cur_kv = scr["kv_tail"][...]
-                        for t in range(T):
-                            pt_tok = ctrl_ref[1, r0 + t]
-                            match = (
-                                (pt_tok >= 0)
-                                & ((pt_tok // page_size) == pg_val)
-                                & (page_rows_iota == (pt_tok % page_size))
-                            )[:, None, None, :]
-                            cur_kv = jnp.where(
-                                match, kv_new_4d[r0 + t : r0 + t + 1], cur_kv
-                            )
-                        scr["kv_tail"][...] = cur_kv
-                        cp_wr = pltpu.make_async_copy(
-                            scr["kv_tail"], kv_out_l.at[pt_w], scr["kv_wr_sem"].at[0]
-                        )
-                        cp_wr.start()
-                        cp_wr.wait()
-
-                    _patch_page(pg0)
-
-                    @pl.when(pg1 > pg0)
-                    def _second_page():
-                        _patch_page(pg1)
 
             wo_out = _tiled_gemm_kn(
                 scr["att_out"][...],
@@ -1153,6 +1128,13 @@ def make_ergo_decode_step(
         if l_moe > 0:
             lax.fori_loop(l_dense, l_tot, _moe_layer_step, None)
 
+        for d_li in range(max(0, l_tot - 2), l_tot):
+            pltpu.make_async_copy(
+                scr["kv_new_buf"].at[d_li % 2],
+                kv_new_out.at[d_li],
+                scr["kv_wr_sem"].at[d_li % 2],
+            ).wait()
+
         ar.drain_sends()
 
         # Final RMSNorm + LM Head + greedy argmax across vocab shards.
@@ -1254,6 +1236,80 @@ def make_ergo_decode_step(
         ).astype(I32)
         next_tok_out[...] = tok_ids
 
+    def _scatter_kv_body(
+        ctrl_ref: Any,
+        pt_ref: Any,
+        kv_new_ref: Any,
+        kv_in_ref: Any,
+        kv_out_ref: Any,
+        kv_buf: Any,
+        kv_tail: Any,
+        kv_sem: Any,
+        wr_sem: Any,
+    ) -> None:
+        max_seq_pages = pt_ref.shape[1]
+        page_rows_iota = lax.broadcasted_iota(I32, (page_size, 1), 0)
+        pltpu.make_async_copy(kv_new_ref.at[0], kv_buf.at[0], kv_sem.at[0]).start()
+
+        def _scatter_layer(li: Any, _: Any) -> None:
+            s = li % 2
+            pltpu.make_async_copy(kv_new_ref.at[li], kv_buf.at[s], kv_sem.at[s]).wait()
+
+            @pl.when(li + 1 < l_tot)
+            def _prefetch_next_kv():
+                pltpu.make_async_copy(
+                    kv_new_ref.at[li + 1], kv_buf.at[1 - s], kv_sem.at[1 - s]
+                ).start()
+
+            kv_new_4d = kv_buf[s]
+            kv_hbm_l = kv_in_ref.at[0, li]
+            kv_out_l = kv_out_ref.at[0, li]
+
+            for b in range(max_reqs):
+                r0 = b * T
+                p0 = ctrl_ref[1, r0]
+
+                @pl.when(p0 >= 0)
+                def _scatter_req(*, b: int = b, r0: int = r0, p0: Any = p0) -> None:
+                    pg0 = p0 // page_size
+                    p_max = p0
+                    for t in range(1, T):
+                        p_max = jnp.maximum(p_max, ctrl_ref[1, r0 + t])
+                    pg1 = p_max // page_size
+
+                    def _patch_page(pg_val: Any) -> None:
+                        pt_w = pt_ref[b, jnp.clip(pg_val, 0, max_seq_pages - 1)]
+                        cp_rd = pltpu.make_async_copy(
+                            kv_hbm_l.at[pt_w], kv_tail, wr_sem.at[0]
+                        )
+                        cp_rd.start()
+                        cp_rd.wait()
+                        cur_kv = kv_tail[...]
+                        for t in range(T):
+                            pt_tok = ctrl_ref[1, r0 + t]
+                            match = (
+                                (pt_tok >= 0)
+                                & ((pt_tok // page_size) == pg_val)
+                                & (page_rows_iota == (pt_tok % page_size))
+                            )[:, None, None, :]
+                            cur_kv = jnp.where(
+                                match, kv_new_4d[r0 + t : r0 + t + 1], cur_kv
+                            )
+                        kv_tail[...] = cur_kv
+                        cp_wr = pltpu.make_async_copy(
+                            kv_tail, kv_out_l.at[pt_w], wr_sem.at[0]
+                        )
+                        cp_wr.start()
+                        cp_wr.wait()
+
+                    _patch_page(pg0)
+
+                    @pl.when(pg1 > pg0)
+                    def _second_page():
+                        _patch_page(pg1)
+
+        lax.fori_loop(0, l_tot, _scatter_layer, None)
+
     in_specs_pallas = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -1264,7 +1320,18 @@ def make_ergo_decode_step(
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM if return_logits else pltpu.VMEM),
     ]
-    kv_in_arg_idx = 2 + len(_WT_KEYS)
+    scatter_in_specs = [
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        pl.BlockSpec(memory_space=pltpu.HBM),
+    ]
+    scatter_scr_specs = [
+        pltpu.VMEM((2, mr, 1, 4, hd), FP8),
+        pltpu.VMEM((page_size, 1, 4, hd), FP8),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
 
     def _run_per_rank(
         ctrl: jax.Array,
@@ -1275,18 +1342,16 @@ def make_ergo_decode_step(
         w_list = [weights[k][0] for k in _WT_KEYS]
         ctrl_l = ctrl[0] if ctrl.ndim == 3 else ctrl
         pt_l = page_table[0] if page_table.ndim == 3 else page_table
-        kv_l = kv_caches[0]
         call = pl.pallas_call(
             kernel_body,
             out_shape=(
                 jax.ShapeDtypeStruct((mr,), I32),
-                jax.ShapeDtypeStruct(kv_l.shape, kv_l.dtype),
+                jax.ShapeDtypeStruct((l_tot, mr, 1, 4, hd), FP8),
                 jax.ShapeDtypeStruct((n_aux_out, mr, h), F32),
                 jax.ShapeDtypeStruct(logits_out_shape, F32),
             ),
             in_specs=in_specs_pallas,
             out_specs=out_specs_pallas,
-            input_output_aliases={kv_in_arg_idx: 1},
             scratch_shapes=scr_specs,
             compiler_params=pltpu.CompilerParams(
                 collective_id=0 if tp > 1 else None,
@@ -1297,8 +1362,25 @@ def make_ergo_decode_step(
             interpret=interpret,
             name="ergo_decode_megakernel",
         )
-        tok, kv_new, aux_out, lg = call(ctrl_l, pt_l, *w_list, kv_l)
-        return tok[None], kv_new[None], aux_out[None], lg[None]
+        tok, kv_new_all, aux_out, lg = call(ctrl_l, pt_l, *w_list, kv_caches)
+        scatter_call = pl.pallas_call(
+            _scatter_kv_body,
+            out_shape=jax.ShapeDtypeStruct(kv_caches.shape, kv_caches.dtype),
+            in_specs=scatter_in_specs,
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            input_output_aliases={3: 0},
+            scratch_shapes=scatter_scr_specs,
+            compiler_params=pltpu.CompilerParams(
+                collective_id=None,
+                vmem_limit_bytes=4 * 1024**2,
+                disable_bounds_checks=True,
+                shape_invariant_numerics=True,
+            ),
+            interpret=interpret,
+            name="ergo_scatter_kv",
+        )
+        kv_updated = scatter_call(ctrl_l, pt_l, kv_new_all, kv_caches)
+        return tok[None], kv_updated, aux_out[None], lg[None]
 
     in_shard_specs = (
         P(),

@@ -755,6 +755,9 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
     compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
     mem = compiled.memory_analysis()
     assert mem is not None and mem.generated_code_size_in_bytes > 0
+    hlo_lines = compiled.as_text().splitlines()
+    kv_copies = [ln for ln in hlo_lines if "f8e4m3fn[" in ln and " copy(" in ln]
+    assert not kv_copies, f"Unexpected KV cache copies in compiled HLO: {kv_copies}"
 
 
 _SUBTESTS = {
