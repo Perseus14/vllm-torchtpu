@@ -236,7 +236,6 @@ def make_ergo_decode_step(
         ("rot_swap", pltpu.VMEM((hd, hd), BF16)),
         ("qkv_w", pltpu.VMEM((2, ck_qkv, qkv_w), BF16)),
         ("wo_w", pltpu.VMEM((2, nh * hd, cn_wo), BF16)),
-        ("qkv_out", pltpu.VMEM((mr, qkv_w), F32)),
         ("kv_ring", pltpu.VMEM((2, page_size, 1, 4, hd), FP8)),
         ("kv_tail", pltpu.VMEM((page_size, 1, 4, hd), FP8)),
         ("att_out", pltpu.VMEM((mr, nh * hd), BF16)),
@@ -256,7 +255,7 @@ def make_ergo_decode_step(
         ("fnorm_b", pltpu.VMEM((h,), F32)),
         ("pairbuf", pltpu.VMEM((mr, 128), F32)),
         ("pairs", pltpu.VMEM((tp, mr, 128), F32)),
-        ("fn_sem", pltpu.SemaphoreType.DMA((4,))),
+        ("fn_sem", pltpu.SemaphoreType.DMA((5,))),
         ("kv_sem", pltpu.SemaphoreType.DMA((2,))),
         ("kv_wr_sem", pltpu.SemaphoreType.DMA((1,))),
         ("aux_sem", pltpu.SemaphoreType.DMA((1,))),
@@ -838,7 +837,7 @@ def make_ergo_decode_step(
 
             # 2. Router FP32 logits -> sigmoid + bias topk + normalized sqrt(8) weights.
             pltpu.make_async_copy(
-                w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[1]
+                w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
             ).start()
             rtr_logits = _tiled_gemm_k(
                 x_ff.astype(F32),
@@ -851,7 +850,7 @@ def make_ergo_decode_step(
                 scr["fn_sem"].at[0],
             )
             pltpu.make_async_copy(
-                w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[1]
+                w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
             ).wait()
             scores = jax.nn.sigmoid(rtr_logits)  # [mr, e_tot] F32
             ranked = scores + scr["rbias"][slot][None, :]
