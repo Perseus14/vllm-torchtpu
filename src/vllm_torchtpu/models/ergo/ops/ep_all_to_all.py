@@ -42,8 +42,9 @@ _PREFIX_TILE_M = 128
 # lax.fori_loop overhead while still cutting work to 128 rows when active.
 _PREFIX_MIN_ROWS = 512
 # XLA:TPU ragged_all_to_all splits trailing dim > 4096 into (2, hidden // 2) with
-# T(2,128). Producing (M, 2, hidden // 2) per active tile inside norm avoids the
-# full-buffer T(8,128)->T(2,128) HBM reshape copy before combine.
+# T(2,128). Convert dispatch (M, 2, hidden // 2) -> (M, hidden) and combine norm
+# (M, hidden) -> (M, 2, hidden // 2) only over active 128-row prefix tiles so
+# XLA skips the full-capacity T(8,128)<->T(2,128) HBM/SparseCore copies.
 _RAGGED_A2A_CHUNK_COLS = 4096
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
@@ -120,6 +121,48 @@ def compute_a2a_routing_tables(
         all_counts,
         all_send_offsets,
         dst_offsets_by_dst_e_src,
+    )
+
+
+def _retile_tile_step(
+    tile_idx: jax.Array, dst: jax.Array, *, src: jax.Array, cols: int
+) -> jax.Array:
+    start = tile_idx * _PREFIX_TILE_M
+    tile = lax.dynamic_slice(src, (start, 0, 0), (_PREFIX_TILE_M, 2, cols // 2))
+    return lax.dynamic_update_slice(
+        dst, tile.reshape((_PREFIX_TILE_M, cols)), (start, 0)
+    )
+
+
+def _retile_full(recv_buf: jax.Array, *, cols: int) -> jax.Array:
+    return recv_buf.reshape((recv_buf.shape[0], cols))
+
+
+def _retile_single_tile(src: jax.Array, *, cols: int) -> jax.Array:
+    dst = jnp.empty((src.shape[0], cols), dtype=src.dtype)
+    return _retile_tile_step(jnp.int32(0), dst, src=src, cols=cols)
+
+
+@jax.jit
+def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.Array:
+    """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
+    if recv_buf.ndim == 2:
+        return recv_buf
+    m = recv_buf.shape[0]
+    cols = recv_buf.shape[1] * recv_buf.shape[2]
+    if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+        return _retile_full(recv_buf, cols=cols)
+    if m <= _PREFIX_MIN_ROWS:
+        return lax.cond(
+            valid_count <= _PREFIX_TILE_M,
+            functools.partial(_retile_single_tile, cols=cols),
+            functools.partial(_retile_full, cols=cols),
+            recv_buf,
+        )
+    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
+    dst = jnp.empty((m, cols), dtype=recv_buf.dtype)
+    return lax.fori_loop(
+        0, num_tiles, functools.partial(_retile_tile_step, src=recv_buf, cols=cols), dst
     )
 
 
@@ -394,9 +437,15 @@ def ergo_ep_all_to_all_local(
     # Distinct top-k experts per token bound any rank's received rows to
     # global_tokens * min(topk, e_local) without dropping tokens.
     recv_capacity = ep_size * t_shard * min(topk, e_local)
+    split_dispatch = hidden_size > _RAGGED_A2A_CHUNK_COLS and hidden_size % 2 == 0
+    dispatch_buf = (
+        send_buf.reshape((n_routes, 2, hidden_size // 2))
+        if split_dispatch
+        else send_buf
+    )
     recv_buf = lax.ragged_all_to_all(
-        send_buf,
-        jnp.empty((recv_capacity, hidden_size), dtype=x_shard.dtype),
+        dispatch_buf,
+        jnp.empty((recv_capacity, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
         input_offsets_1,
         send_sizes_1,
         output_offsets_1,
@@ -409,15 +458,14 @@ def ergo_ep_all_to_all_local(
     if w2_scale is not None and w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
     padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
-    if padded_hidden_size > hidden_size:
-        gmm1_in = jnp.pad(recv_buf, ((0, 0), (0, padded_hidden_size - hidden_size)))
-    else:
-        gmm1_in = recv_buf
-
     group_sizes = lax.dynamic_slice(
         all_counts, (0, me * e_local), (ep_size, e_local)
     ).sum(axis=0, dtype=jnp.int32)
     valid_count = group_sizes.sum(dtype=jnp.int32)
+    gmm1_in = _retile_dispatch_prefix(recv_buf, valid_count)
+    if padded_hidden_size > hidden_size:
+        gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
+
     group_offset = jnp.array([0], dtype=jnp.int32)
     gmm1_res = fused_moe_gmm.gmm_wrapper(
         gmm1_in,

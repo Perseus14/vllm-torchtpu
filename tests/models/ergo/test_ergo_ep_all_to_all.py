@@ -775,9 +775,20 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         assert ("stablehlo.while" in exp_relu.mlir_module()) is expect_while
         assert ("stablehlo.while" in exp_norm.mlir_module()) is expect_while
 
-    # Verify Ergo hidden_size=8192 emits (m, 2, 4096) with stablehlo.if at m=512
-    # and stablehlo.while at m=1024 (avoiding full-buffer T(8,128)->T(2,128) copy).
+    # Verify Ergo hidden_size=8192 emits (m, 2, 4096) with stablehlo.case at m=512
+    # and stablehlo.while at m=1024 for both dispatch retile and combine norm.
     for m_rows, expect_while in [(512, False), (1024, True)]:
+        exp_retile_8k = jax.export.export(
+            a2a_ops._retile_dispatch_prefix, platforms=["tpu"]
+        )(
+            jax.ShapeDtypeStruct((m_rows, 2, 4096), jnp.bfloat16),
+            jax.ShapeDtypeStruct((), jnp.int32),
+        )
+        retile_mlir = exp_retile_8k.mlir_module()
+        assert f"tensor<{m_rows}x8192xbf16>" in retile_mlir
+        assert ("stablehlo.while" in retile_mlir) is expect_while
+        assert ("stablehlo.case" in retile_mlir) is (not expect_while)
+
         exp_norm_8k = jax.export.export(
             jax.jit(
                 lambda r, gs, s: a2a_ops._apply_expert_output_norm(
@@ -794,6 +805,27 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
         assert f"tensor<{m_rows}x2x4096xbf16>" in mlir
         assert ("stablehlo.while" in mlir) is expect_while
         assert ("stablehlo.case" in mlir) is (not expect_while)
+
+
+@pytest.mark.parametrize("m_rows", [512, 1024])
+@pytest.mark.parametrize("valid_count", [0, 1, 128, 130])
+def test_dispatch_retile_matches_reference_at_8192(m_rows: int, valid_count: int):
+    """Dispatch ``(m, 2, 4096)`` prefix re-tile matches flat ``[0:valid_count)``."""
+    cols = 8192
+    rng = np.random.default_rng(800 + m_rows + valid_count)
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, 2, cols // 2)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    tail_mask = jnp.arange(m_rows)[:, None, None] < valid_count
+    poisoned = jnp.where(tail_mask, raw, jnp.nan)
+
+    out = jax.jit(a2a_ops._retile_dispatch_prefix)(poisoned, jnp.int32(valid_count))
+    assert out.shape == (m_rows, cols)
+    if valid_count > 0:
+        np.testing.assert_array_equal(
+            np.asarray(out[:valid_count].astype(jnp.float32)),
+            np.asarray(raw.reshape((m_rows, cols))[:valid_count].astype(jnp.float32)),
+        )
 
 
 @pytest.mark.parametrize("m_rows", [512, 1024])
