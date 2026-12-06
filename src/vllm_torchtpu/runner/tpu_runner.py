@@ -986,9 +986,9 @@ class TPUModelRunner(GPUModelRunner):
         # Whether another DP rank ran a decode this step; SrptPrefillScheduler
         # applies VLLM_TPU_SRPT_ATTN_WORK_CAP only while some rank decodes.
         self._dp_step_other_decode = False
-        # DP-wide min/max active request count reported to TpuDpScheduler.
-        self._dp_step_min_running_reqs: int = 0
-        self._dp_step_max_running_reqs: int = 0
+        # DP-wide (min, max) active request count reported to TpuDpScheduler,
+        # or None when DP lockstep coordination did not run.
+        self._dp_step_running_reqs_bounds: tuple[int, int] | None = None
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
 
@@ -4324,8 +4324,7 @@ class TPUModelRunner(GPUModelRunner):
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
-        self._dp_step_min_running_reqs = 0
-        self._dp_step_max_running_reqs = 0
+        self._dp_step_running_reqs_bounds = None
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4365,8 +4364,7 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
-        self._dp_step_max_running_reqs = int(t[7].item())
-        self._dp_step_min_running_reqs = -int(t[8].item())
+        self._dp_step_running_reqs_bounds = (-int(t[8].item()), int(t[7].item()))
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
@@ -6405,8 +6403,7 @@ class TPUModelRunner(GPUModelRunner):
             model_runner_output.other_rank_decoding = self._dp_step_other_decode
             # pyrefly: ignore[missing-attribute]
             model_runner_output.dp_running_reqs_bounds = (
-                self._dp_step_min_running_reqs,
-                self._dp_step_max_running_reqs,
+                self._dp_step_running_reqs_bounds
             )
 
             async_output = AsyncTPUModelRunnerOutput(

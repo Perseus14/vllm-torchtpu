@@ -25,6 +25,7 @@ logger = init_logger(__name__)
 # Maximum consecutive steps to hold a waiting head at a bucket boundary while
 # another DP rank has spare slots, bounding tail latency under skewed arrivals.
 _MAX_BUCKET_HOLD_STEPS = 64
+_MISSING = object()
 
 
 def _bucket_for_tokens(compile_sizes: tuple[int, ...], num_tokens: int) -> int | None:
@@ -64,9 +65,13 @@ class TpuDpScheduler(AsyncScheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        bounds = getattr(model_runner_output, "dp_running_reqs_bounds", None)
-        if bounds is not None:
-            dp_min, dp_max = bounds
+        bounds = getattr(model_runner_output, "dp_running_reqs_bounds", _MISSING)
+        if bounds is None:
+            # Explicit None from non-lockstep runners disables bucket clamping.
+            self._dp_min_running_reqs = None
+            self._dp_max_running_reqs = None
+        elif bounds is not _MISSING:
+            dp_min, dp_max = bounds  # type: ignore[misc]
             self._dp_min_running_reqs = int(dp_min)
             self._dp_max_running_reqs = int(dp_max)
         return super().update_from_output(scheduler_output, model_runner_output)
