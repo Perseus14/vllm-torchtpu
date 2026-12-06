@@ -695,3 +695,115 @@ def test_weight_update_guard() -> None:
 
 def test_toy_plugin_source_is_valid_python() -> None:
     ast.parse(textwrap.dedent(TOY_PLUGIN))
+
+
+def test_aux_hidden_states_routing_respects_declared_feature(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`StepRouting._route` allows `aux_hidden_state_layers` when the plugin
+    declares `aux_hidden_states` and declines otherwise."""
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+
+    # Without the feature: startup declines and `_route` declines when set later.
+    runner_declined = testing.fake_runner(
+        megakernel={"plugin": "toy_mk_plugin"},
+        model=SimpleNamespace(
+            model=SimpleNamespace(layers=[], norm=None, aux_hidden_state_layers=(2, 17))
+        ),
+    )
+    assert driver_mod.ProgramDriver.maybe_create(runner_declined) is None
+
+    runner_late = _runner(
+        model=SimpleNamespace(model=SimpleNamespace(layers=[], norm=None))
+    )
+    drv_no_feat = driver_mod.ProgramDriver.maybe_create(runner_late)
+    assert isinstance(drv_no_feat, driver_mod.ProgramDriver)
+    assert drv_no_feat._backbone is runner_late.model.model
+    runner_late._megakernel = drv_no_feat
+    drv_no_feat.bind_and_warmup(runner_late)
+    ids = torch.arange(3, dtype=torch.int32)
+    assert drv_no_feat.can_run(ids, torch.zeros(3), runner=runner_late)
+    drv_no_feat._backbone.aux_hidden_state_layers = (2, 17)
+    assert not drv_no_feat.can_run(ids, torch.zeros(3), runner=runner_late)
+
+    # With `aux_hidden_states` declared in SPEC.features: routes tuple output.
+    src = toy.read_text("utf-8").replace(
+        '    "toy", "1", create=create, decline_codes=("toy_declined",)',
+        '    "toy", "1", create=create, decline_codes=("toy_declined",), '
+        'features=frozenset({"aux_hidden_states"})',
+    )
+    toy.write_text(src, encoding="utf-8")
+    sys.modules.pop("toy_mk_plugin", None)
+    fp.clear_caches()
+
+    runner_aux = testing.fake_runner(
+        megakernel={"plugin": "toy_mk_plugin"},
+        model=SimpleNamespace(
+            model=SimpleNamespace(layers=[], norm=None, aux_hidden_state_layers=(2, 17))
+        ),
+    )
+    drv = driver_mod.ProgramDriver.maybe_create(runner_aux)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    assert drv._supports_aux_hidden_states is True
+    runner_aux._megakernel = drv
+    drv.bind_and_warmup(runner_aux)
+    monkeypatch.setattr(
+        drv.program,
+        "forward",
+        lambda decision, ctx, fwd: (
+            ctx.input_ids.float(),
+            [ctx.input_ids.float() + 1.0, ctx.input_ids.float() + 2.0],
+        ),
+    )
+    hit, out = drv.try_forward(runner_aux, StepContext(ids, torch.zeros(3)))
+    assert hit and isinstance(out, tuple) and len(out) == 2
+    hidden, aux = out
+    assert torch.equal(hidden, ids.float())
+    assert len(aux) == 2 and torch.equal(aux[1], ids.float() + 2.0)
+
+
+def test_ab_synchronizes_tuple_outputs_on_tpu(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A/B timing flattens `(hidden, [aux...])` outputs before calling
+    `synchronize_tensors` on TPU."""
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    src = toy.read_text("utf-8").replace(
+        '    "toy", "1", create=create, decline_codes=("toy_declined",)',
+        '    "toy", "1", create=create, decline_codes=("toy_declined",), '
+        'features=frozenset({"aux_hidden_states"})',
+    )
+    toy.write_text(src, encoding="utf-8")
+    sys.modules.pop("toy_mk_plugin", None)
+    fp.clear_caches()
+
+    runner = testing.fake_runner(
+        megakernel={"plugin": "toy_mk_plugin", "ab": True},
+        model=SimpleNamespace(
+            model=SimpleNamespace(layers=[], norm=None, aux_hidden_state_layers=(2, 17))
+        ),
+    )
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+
+    ids = torch.arange(3, dtype=torch.int32)
+    h = ids.float()
+    a0 = h + 1.0
+    a1 = h + 2.0
+    monkeypatch.setattr(
+        drv.program, "forward", lambda decision, ctx, fwd: (h, [a0, a1])
+    )
+    synced: list[list[torch.Tensor]] = []
+    import vllm_torchtpu.utils as vllm_utils
+
+    monkeypatch.setattr(vllm_utils, "synchronize_tensors", synced.append)
+    runner.device = SimpleNamespace(type="tpu")
+
+    hit, out = drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    assert hit and out[0] is h
+    assert synced == [[h, a0, a1]]
+    assert stepping._iter_tensors(("ignored", (h, [a0]), None)) == [h, a0]

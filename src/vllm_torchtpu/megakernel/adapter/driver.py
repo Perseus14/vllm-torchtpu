@@ -65,6 +65,7 @@ from vllm_torchtpu.megakernel.core.errors import MegakernelLayoutError
 from vllm_torchtpu.megakernel.core.runtime import stats as _stats
 from vllm_torchtpu.megakernel.core.runtime.contract import (
     DOMAIN_TP,
+    FEATURE_AUX_HIDDEN_STATES,
     Bucket,
     Decline,
     EligibilityResult,
@@ -283,6 +284,7 @@ class ProgramDriver(StepRouting):
         fingerprint: str = "",
         codes: Sequence[str] = DECLINE_VOTE_CODES,
         backbone: Any = None,
+        supports_aux_hidden_states: bool = False,
         domain: str = DOMAIN_TP,
     ) -> None:
         self.program, self.view = program, view
@@ -292,6 +294,7 @@ class ProgramDriver(StepRouting):
         self.fingerprint = fingerprint
         self._codes = tuple(codes)
         self._backbone = backbone
+        self._supports_aux_hidden_states = bool(supports_aux_hidden_states)
         self._buckets: list[Bucket] = []
         self._steps: dict[tuple[int, int], StepFn] = {}
         self._bound = False
@@ -408,6 +411,7 @@ class ProgramDriver(StepRouting):
             fingerprint=fprint,
             codes=codes,
             backbone=_runner_backbone(runner),
+            supports_aux_hidden_states=FEATURE_AUX_HIDDEN_STATES in plugin.features,
             domain=domain,
         )
 
