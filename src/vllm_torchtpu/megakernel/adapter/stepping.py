@@ -153,6 +153,18 @@ def _log_step_mix(name: str, summary: Any) -> None:
     )
 
 
+def _iter_tensors(out: Any) -> list[torch.Tensor]:
+    """Flatten nested tuple/list outputs into `torch.Tensor` leaves."""
+    if isinstance(out, torch.Tensor):
+        return [out]
+    if isinstance(out, (tuple, list)):
+        tensors: list[torch.Tensor] = []
+        for item in out:
+            tensors.extend(_iter_tensors(item))
+        return tensors
+    return []
+
+
 class StepRouting:
     """Routes each runner step to the program or to the stock model, runs
     it, keeps the step-mix stats and times the A/B calibrator's arms.
@@ -166,6 +178,7 @@ class StepRouting:
     tp_rank: int
     _display_name: str
     _backbone: Any
+    _supports_aux_hidden_states: bool
     _steps: dict[tuple[int, int], StepFn]
     _bound: bool
     _pending: tuple[Any, ForwardView, StepContext] | None
@@ -214,7 +227,10 @@ class StepRouting:
             or ctx.input_ids is None
             or ctx.inputs_embeds is not None
             or ctx.intermediate_tensors is not None
-            or _aux_hidden_layers(self._backbone)
+            or (
+                not getattr(self, "_supports_aux_hidden_states", False)
+                and bool(_aux_hidden_layers(self._backbone))
+            )
         ):
             return False
         bctx = getattr(runner, "_attn_metadata_builder_ctx", None)
@@ -302,9 +318,11 @@ class StepRouting:
             out = self(input_ids, positions, num_tokens=num_tok, runner=runner)
             if ab_t0 is not None:
                 if getattr(getattr(runner, "device", None), "type", None) == "tpu":
-                    from vllm_torchtpu.utils import synchronize_tensors
+                    tensors = _iter_tensors(out)
+                    if tensors:
+                        from vllm_torchtpu.utils import synchronize_tensors
 
-                    synchronize_tensors([out])
+                        synchronize_tensors(tensors)
                 self.record_ab_step(
                     (time.perf_counter() - ab_t0) * 1000.0, padded_tokens=num_tok
                 )
