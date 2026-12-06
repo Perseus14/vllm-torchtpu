@@ -790,6 +790,7 @@ def _run_greedy_sanity(
             "id": p_item["id"],
             "prompt_tokens": len(prompt_ids),
             "generated_tokens": len(gen_ids),
+            "r9_tokens_len": len(r9_ids),
             "finite_ok": finite_ok,
             "garbled": garbled,
             "first_token_match_r9": bool(
@@ -831,7 +832,9 @@ def _run_greedy_sanity(
             1
             for r in r9_refs
             if r["generated_tokens"] > 0
-            and r["prefix_token_match_r9"] >= min(greedy_tokens, r["generated_tokens"])
+            and r["r9_tokens_len"] > 0
+            and r["prefix_token_match_r9"]
+            >= min(greedy_tokens, r["generated_tokens"], r["r9_tokens_len"])
             and r["first_divergence"] is None
         ),
         "diverged_count": sum(1 for r in r9_refs if r["first_divergence"] is not None),

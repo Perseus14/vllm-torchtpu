@@ -1074,6 +1074,11 @@ def _inproc_tp2_sanity_and_margin() -> None:
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
 
+    repo_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from scripts import benchmark_ergo_megakernel_m1b as m1b
 
     assert len(m1b._R9_GREEDY_32) == 32
@@ -1181,6 +1186,12 @@ def _inproc_tp2_sanity_and_margin() -> None:
                 "r9_tokens": [f"tok{toks_obs[0]}", f"tok{runner_up_1}", "tok0", "tok0"],
                 "r9_greedy": f"tok{toks_obs[0]} tok{runner_up_1} tok0 tok0",
             },
+            {
+                "id": "p_short",
+                "prompt": "tok1 tok2 tok3",
+                "r9_tokens": [f"tok{t}" for t in toks_obs[:3]],
+                "r9_greedy": " ".join(f"tok{t}" for t in toks_obs[:3]),
+            },
         ]
         ok, res_l, summary, aux_cmp, kv_out = m1b._run_greedy_sanity(
             mesh,
@@ -1209,8 +1220,11 @@ def _inproc_tp2_sanity_and_margin() -> None:
             abs(div1["top1_top2_margin"] - float(lg_p1[top2_p1[0]] - lg_p1[top2_p1[1]]))
             < 1e-5
         )
-        assert summary["first_token_agree_r9"] == 2
-        assert summary["exact_full_match_r9"] == 1
+        assert res_l[2]["r9_tokens_len"] == 3
+        assert res_l[2]["prefix_token_match_r9"] == 3
+        assert res_l[2]["first_divergence"] is None
+        assert summary["first_token_agree_r9"] == 3
+        assert summary["exact_full_match_r9"] == 2
         assert summary["div_r9_is_top2_count"] == 1
         assert aux_cmp["status"] == "ok"
         assert aux_cmp["layers"][0]["rel_l2"] < 1e-6
