@@ -617,7 +617,7 @@ def test_agreements_run_over_the_declared_domain_group(
     assert log == [("resolve", "tp"), ("all_reduce", group)] * 2
 
 
-@pytest.mark.parametrize("domain", ["tp_x_dcp", "kernel_mesh"])
+@pytest.mark.parametrize("domain", ["tp_x_dcp"])
 def test_unsupported_collective_domain_declines_before_any_collective(
     toy: Path, monkeypatch: pytest.MonkeyPatch, domain: str
 ) -> None:
@@ -807,3 +807,116 @@ def test_ab_synchronizes_tuple_outputs_on_tpu(
     assert hit and out[0] is h
     assert synced == [[h, a0, a1]]
     assert stepping._iter_tensors(("ignored", (h, [a0]), None)) == [h, a0]
+
+
+def test_kernel_mesh_uses_build_mesh_and_folds_num_kv_blocks_into_bind_token(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`DOMAIN_KERNEL_MESH` delegates mesh creation to `program.build_mesh`,
+    runs agreements over `kernel_mesh`, and folds `num_kv_blocks` into bind."""
+    import numpy as np
+
+    src = toy.read_text("utf-8").replace(
+        'decline_codes=("toy_declined",)',
+        'decline_codes=("toy_declined",), collective_domain="kernel_mesh", '
+        'parallelism=frozenset({"tp", "dp"})',
+    )
+    toy.write_text(src, encoding="utf-8")
+    sys.modules.pop("toy_mk_plugin", None)
+    fp.clear_caches()
+
+    toy_mod = importlib.import_module("toy_mk_plugin")
+    build_calls: list[Any] = []
+    fake_mesh = SimpleNamespace(devices=np.empty((2, 1)))
+
+    def build_mesh(self: Any, view: Any, fallback_mesh: Any = None) -> Any:
+        build_calls.append((view.tp_size, getattr(fallback_mesh, "size", None)))
+        return fake_mesh
+
+    monkeypatch.setattr(toy_mod.ToyProgram, "build_mesh", build_mesh, raising=False)
+    monkeypatch.setattr(
+        toy_mod.ToyProgram,
+        "bind",
+        lambda self, kv: {"num_kv_blocks": 64},
+    )
+    group, log = _record_agreements(monkeypatch)
+    seen_tokens: list[int] = []
+
+    def capture_all_reduce(t: torch.Tensor, g: Any) -> None:
+        log.append(("all_reduce", g))
+        seen_tokens.append(int(t[1]))
+
+    monkeypatch.setattr(driver_mod, "agree_on_decline", driver_mod.agree_on_decline)
+    monkeypatch.setattr(agreement_mod, "_all_reduce_max", capture_all_reduce)
+
+    runner = testing.fake_runner(
+        megakernel={"plugin": "toy_mk_plugin"},
+        dp_size=2,
+        tp_size=1,
+    )
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    assert drv.program.mesh is fake_mesh
+    assert build_calls == [(1, None)]
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    assert log == [("resolve", "kernel_mesh"), ("all_reduce", group)] * 2
+    assert seen_tokens[1] != driver_mod.buckets_token(
+        [(1, 4), (1, 8)], salt=drv.fingerprint
+    )
+    assert seen_tokens[1] == driver_mod.buckets_token(
+        [(1, 4), (1, 8)], salt=f"{drv.fingerprint}:kv=64"
+    )
+
+
+def test_kernel_mesh_step_routing_agrees_across_peers(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `DOMAIN_KERNEL_MESH`, every step participates in `agree_on_decline`
+    so a local `suppressed`/ineligible rank or peer decline forces fallback."""
+    import numpy as np
+
+    _fwd_ctx(monkeypatch)
+    src = toy.read_text("utf-8").replace(
+        'decline_codes=("toy_declined",)',
+        'decline_codes=("toy_declined",), collective_domain="kernel_mesh"',
+    )
+    toy.write_text(src, encoding="utf-8")
+    sys.modules.pop("toy_mk_plugin", None)
+    fp.clear_caches()
+
+    toy_mod = importlib.import_module("toy_mk_plugin")
+    fake_mesh = SimpleNamespace(devices=np.empty((1, 1)))
+    monkeypatch.setattr(
+        toy_mod.ToyProgram,
+        "build_mesh",
+        lambda self, view, fallback_mesh=None: fake_mesh,
+        raising=False,
+    )
+    g = _VoteGroup([0])
+    monkeypatch.setattr(driver_mod, "agreement_group", lambda d, r: g)
+    monkeypatch.setattr(stepping, "agreement_group", lambda d, r: g)
+    monkeypatch.setattr(agreement_mod, "_all_reduce_max", g.all_reduce_max)
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+
+    runner = testing.fake_runner(megakernel={"plugin": "toy_mk_plugin"})
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    ids = torch.arange(3, dtype=torch.int32)
+
+    # All peers eligible and matching bucket token -> hits megakernel.
+    hit, out = drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    assert hit and torch.equal(out, ids.float() * 2.0 + 4)
+
+    # Peer declines locally (`stock_prefill`) -> fallback and record peer vote.
+    g.peer_votes = [stepping._STEP_VOTE_CODES.index("stock_prefill") + 1]
+    assert drv.try_forward(runner, StepContext(ids, torch.zeros(3))) == (False, None)
+    assert drv.step_mix_tracker.counts["stock_peer_declined:stock_prefill"] == 1
+
+    # Peer votes a different bucket token -> bucket_set_mismatch fallback.
+    g.peer_votes = [0]
+    g.peer_token = 999999
+    assert drv.try_forward(runner, StepContext(ids, torch.zeros(3))) == (False, None)
+    assert drv.step_mix_tracker.counts["stock_bucket_set_mismatch"] == 1

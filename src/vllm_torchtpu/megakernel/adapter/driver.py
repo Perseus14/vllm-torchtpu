@@ -64,6 +64,7 @@ from vllm_torchtpu.megakernel.adapter.stepping import (
 from vllm_torchtpu.megakernel.core.errors import MegakernelLayoutError
 from vllm_torchtpu.megakernel.core.runtime import stats as _stats
 from vllm_torchtpu.megakernel.core.runtime.contract import (
+    DOMAIN_KERNEL_MESH,
     DOMAIN_TP,
     FEATURE_AUX_HIDDEN_STATES,
     Bucket,
@@ -371,13 +372,27 @@ class ProgramDriver(StepRouting):
             decline = _check_create_result(out, ref)
             if decline is None:
                 try:
-                    mesh = _build_tp_rank_mesh(
-                        tp_size, fallback_mesh=getattr(runner, "mesh", None)
-                    )
+                    if domain == DOMAIN_KERNEL_MESH and callable(
+                        getattr(out, "build_mesh", None)
+                    ):
+                        mesh = out.build_mesh(
+                            view, fallback_mesh=getattr(runner, "mesh", None)
+                        )
+                    else:
+                        mesh = _build_tp_rank_mesh(
+                            tp_size, fallback_mesh=getattr(runner, "mesh", None)
+                        )
                 except MeshDecline as exc:
                     decline = exc.result
                 else:
-                    decline = check_mesh_size(tp_size, mesh.devices.size)
+                    parallel_cfg = getattr(runner, "parallel_config", None) or getattr(
+                        view.vllm_config, "parallel_config", None
+                    )
+                    dp_size = int(getattr(parallel_cfg, "data_parallel_size", 1) or 1)
+                    expected_mesh_size = (
+                        tp_size * dp_size if domain == DOMAIN_KERNEL_MESH else tp_size
+                    )
+                    decline = check_mesh_size(expected_mesh_size, mesh.devices.size)
         except BaseException:
             _vote_startup_failure(token, codes, domain, runner)
             raise
@@ -511,7 +526,13 @@ class ProgramDriver(StepRouting):
                 raise
             token = None
             if decline is None:
-                token = buckets_token(self._steps, salt=self.fingerprint)
+                kv_salt = ""
+                if (
+                    isinstance(self.pool_layout_facts, Mapping)
+                    and "num_kv_blocks" in self.pool_layout_facts
+                ):
+                    kv_salt = f":kv={self.pool_layout_facts['num_kv_blocks']}"
+                token = buckets_token(self._steps, salt=self.fingerprint + kv_salt)
             group = agreement_group(self._domain, runner)
             decline = agree_on_decline(
                 decline, group=group, token=token, codes=self._codes

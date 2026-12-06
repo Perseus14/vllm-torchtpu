@@ -45,7 +45,7 @@ from typing import Any
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.runtime.contract import API_VERSION, TpuMonoSpec
 
-from .plugin import SHORTHANDS
+from .plugin import EXPLICIT_SHORTHANDS, SHORTHANDS
 
 RUNTIME_KEYS = frozenset({"plugin", "options", "enabled", "ab", "stats_period_s"})
 _TRUE_STRS = ("1", "true", "yes", "on")
@@ -213,7 +213,7 @@ def _apply_string_source(state: _ParseState, raw: str) -> None:
     elif sl in ("ep", "tp"):
         state.explicit_enabled = True
         _merge_template_settings(state, {"mode": sl}, {})
-    elif sl in SHORTHANDS:
+    elif sl in SHORTHANDS or sl in EXPLICIT_SHORTHANDS:
         state.explicit_enabled = True
         state.runtime["plugin"] = sl
     elif s.startswith("{"):
@@ -335,6 +335,9 @@ def resolve_plugin_ref(
     if cfg.plugin is not None and cfg.plugin.strip().lower() in SHORTHANDS:
         name = cfg.plugin.strip().lower()
         ref = PluginRef(SHORTHANDS[name].module, shorthand=name)
+    elif cfg.plugin is not None and cfg.plugin.strip().lower() in EXPLICIT_SHORTHANDS:
+        name = cfg.plugin.strip().lower()
+        ref = PluginRef(EXPLICIT_SHORTHANDS[name], shorthand=name)
     elif cfg.plugin is not None:
         mod, _, attr = cfg.plugin.partition(":")
         ref = PluginRef(mod.strip(), attr.strip() or "SPEC")

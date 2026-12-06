@@ -57,6 +57,11 @@ SHORTHANDS: Mapping[str, Shorthand] = {
     ),
 }
 
+# Explicit opt-in shorthands (must be named explicitly; never auto-selected by arch).
+EXPLICIT_SHORTHANDS: Mapping[str, str] = {
+    "ergo_dp4": "vllm_torchtpu.models.ergo.megakernel.dp4",
+}
+
 
 class RunnerProtocol(Protocol):
     """The runner the adapter reads at startup: `TPUModelRunner` (and

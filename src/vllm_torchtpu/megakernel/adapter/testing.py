@@ -36,6 +36,7 @@ def fake_runner(
     hf_config: Any = None,
     megakernel: Any = None,
     tp_size: int = 1,
+    dp_size: int = 1,
     device: Any = None,
     block_size: int = 256,
     speculative_tokens: int = 0,
@@ -90,7 +91,7 @@ def fake_runner(
     )
     parallel_cfg = SimpleNamespace(
         tensor_parallel_size=int(tp_size),
-        data_parallel_size=1,
+        data_parallel_size=int(dp_size),
         prefill_context_parallel_size=1,
         decode_context_parallel_size=1,
         enable_eplb=bool(enable_eplb),
