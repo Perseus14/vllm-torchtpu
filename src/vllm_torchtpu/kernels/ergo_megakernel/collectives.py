@@ -436,19 +436,34 @@ class ErgoAllReduce:
         """Return scratch entries for `pallas_call(..., scratch_shapes=...)`."""
         return list(self._scr_specs)
 
-    def bind(self, scr: dict[str, Any], me: Any) -> _BoundErgoAllReduce:
+    def bind(
+        self, scr: dict[str, Any], me: Any, *, dp_idx: Any = None
+    ) -> _BoundErgoAllReduce:
         """Bind scratch refs inside `kernel_body`."""
-        return _BoundErgoAllReduce(parent=self, scr=scr, me=me)
+        return _BoundErgoAllReduce(parent=self, scr=scr, me=me, dp_idx=dp_idx)
 
 
 class _BoundErgoAllReduce:
     """In-kernel bound collective runner."""
 
-    def __init__(self, *, parent: ErgoAllReduce, scr: dict[str, Any], me: Any):
+    def __init__(
+        self,
+        *,
+        parent: ErgoAllReduce,
+        scr: dict[str, Any],
+        me: Any,
+        dp_idx: Any = None,
+    ):
         self.parent = parent
         self.scr = scr
         self.me = me
+        self.dp_idx = dp_idx
         self._used_slots: set[int] = set()
+
+    def _dev_id(self, peer_tp: Any) -> tuple[Any, ...]:
+        if self.dp_idx is None:
+            return (peer_tp,)
+        return (self.dp_idx, peer_tp)
 
     def _slot_descs(self, sp: SlotCommSpec, rnd_i: int) -> list[Any]:
         p = f"ar{sp.slot}_"
@@ -466,7 +481,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}recv"].at[local_rank],
                         send_sem=ssem.at[0, off - 1],
                         recv_sem=rsem.at[0, off - 1],
-                        device_id=(me ^ off,),
+                        device_id=self._dev_id(me ^ off),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     for off in range(1, group_size)
@@ -478,7 +493,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}ih_recv"].at[host_idx],
                         send_sem=ssem.at[1, hx - 1],
                         recv_sem=rsem.at[1, hx - 1],
-                        device_id=(me ^ (hx * group_size),),
+                        device_id=self._dev_id(me ^ (hx * group_size)),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     for hx in range(1, n_hosts)
@@ -490,7 +505,7 @@ class _BoundErgoAllReduce:
                     dst_ref=scr[f"{p}ag_recv"].at[local_rank],
                     send_sem=ssem.at[rnd_i, off - 1],
                     recv_sem=rsem.at[rnd_i, off - 1],
-                    device_id=(me ^ off,),
+                    device_id=self._dev_id(me ^ off),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
                 for off in range(1, group_size)
@@ -510,7 +525,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}recv"].at[c_idx],
                         send_sem=ssem.at[0, 0],
                         recv_sem=rsem.at[0, 0],
-                        device_id=(me ^ 1,),
+                        device_id=self._dev_id(me ^ 1),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                 ]
@@ -526,7 +541,7 @@ class _BoundErgoAllReduce:
                             dst_ref=scr[f"{p}ag_recv"].at[chip],
                             send_sem=ssem.at[1, i],
                             recv_sem=rsem.at[1, i],
-                            device_id=(peer,),
+                            device_id=self._dev_id(peer),
                             device_id_type=pl.DeviceIdType.MESH,
                         )
                     )
@@ -539,7 +554,7 @@ class _BoundErgoAllReduce:
                             dst_ref=scr[f"{p}z_recv"].at[hi],
                             send_sem=ssem.at[2, 0],
                             recv_sem=rsem.at[2, 0],
-                            device_id=(me ^ 8,),
+                            device_id=self._dev_id(me ^ 8),
                             device_id_type=pl.DeviceIdType.MESH,
                         )
                     ]
@@ -553,7 +568,7 @@ class _BoundErgoAllReduce:
                             dst_ref=scr[f"{p}z_recv"].at[hi],
                             send_sem=ssem.at[2, hx - 1],
                             recv_sem=rsem.at[2, hx - 1],
-                            device_id=(me ^ (hx * 8),),
+                            device_id=self._dev_id(me ^ (hx * 8)),
                             device_id_type=pl.DeviceIdType.MESH,
                         )
                     )
@@ -566,7 +581,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}z_out"].at[:, pl.ds(lo, zw)],
                         send_sem=ssem.at[3, hx - 1],
                         recv_sem=rsem.at[3, hx - 1],
-                        device_id=(me ^ (hx * 8),),
+                        device_id=self._dev_id(me ^ (hx * 8)),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     for hx in range(1, nh)
@@ -579,7 +594,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}s2_send"].at[:, pl.ds(lo, qw)],
                         send_sem=ssem.at[xy_ag_rnd, i],
                         recv_sem=rsem.at[xy_ag_rnd, i],
-                        device_id=(me ^ off,),
+                        device_id=self._dev_id(me ^ off),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     for i, off in enumerate((2, 4, 6))
@@ -591,7 +606,7 @@ class _BoundErgoAllReduce:
                     dst_ref=scr[f"{p}s2_recv"].at[c_idx],
                     send_sem=ssem.at[last_rnd, 0],
                     recv_sem=rsem.at[last_rnd, 0],
-                    device_id=(me ^ 1,),
+                    device_id=self._dev_id(me ^ 1),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
             ]
@@ -604,7 +619,7 @@ class _BoundErgoAllReduce:
                         dst_ref=scr[f"{p}recv"].at[me],
                         send_sem=ssem.at[0, off - 1],
                         recv_sem=rsem.at[0, off - 1],
-                        device_id=(me ^ off,),
+                        device_id=self._dev_id(me ^ off),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     for off in range(1, sp.tp)
@@ -615,7 +630,7 @@ class _BoundErgoAllReduce:
                     dst_ref=scr[f"{p}ag_recv"].at[me],
                     send_sem=ssem.at[1, off - 1],
                     recv_sem=rsem.at[1, off - 1],
-                    device_id=(me ^ off,),
+                    device_id=self._dev_id(me ^ off),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
                 for off in range(1, sp.tp)
@@ -627,7 +642,7 @@ class _BoundErgoAllReduce:
                 dst_ref=scr[f"{p}recv"].at[me],
                 send_sem=ssem.at[0, off - 1],
                 recv_sem=rsem.at[0, off - 1],
-                device_id=(me ^ off,),
+                device_id=self._dev_id(me ^ off),
                 device_id_type=pl.DeviceIdType.MESH,
             )
             for off in range(1, sp.tp)

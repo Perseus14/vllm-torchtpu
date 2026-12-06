@@ -112,19 +112,28 @@ def _tensor_to_u8_np(t: Any) -> np.ndarray:
     return np.asarray(t, dtype=np.uint8)
 
 
+_EXPERT_WT_KEYS = frozenset({"expert_scale", "e_up", "e_down", "e_up_s", "e_down_s"})
+
+
 def shard_weights_on_mesh(
     weights_np: Mapping[str, np.ndarray],
     mesh: jax.sharding.Mesh,
 ) -> dict[str, jax.Array]:
-    """Place per-rank `[tp, ...]` numpy weight arrays onto `mesh` along `P('tp')`."""
-    spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+    """Place per-rank numpy weight arrays onto a 1D `tp` or 2D `(dp, tp)` mesh."""
+    is_dp_tp = mesh.axis_names == ("dp", "tp")
+    spec_nr = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+    spec_ep = (
+        jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("dp", "tp")))
+        if is_dp_tp
+        else spec_nr
+    )
     out: dict[str, jax.Array] = {}
     for k, arr in weights_np.items():
         if arr.dtype == _BF16_NP:
             j_arr = jnp.asarray(arr.view(np.uint16)).view(jnp.bfloat16)
         else:
             j_arr = jnp.asarray(arr)
-        out[k] = jax.device_put(j_arr, spec)
+        out[k] = jax.device_put(j_arr, spec_ep if k in _EXPERT_WT_KEYS else spec_nr)
     return out
 
 
@@ -132,13 +141,16 @@ def prepare_ergo_weights_from_state(
     ckpt: Mapping[str, Any],
     cfg: ErgoMegakernelConfig,
     tp_size: int,
+    *,
+    ep_size: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Convert released-layout checkpoint dict into `[tp_size, ...]` kernel arrays.
+    """Convert released-layout checkpoint dict into per-rank kernel arrays.
 
-    Follows the exact parameter names and layouts of `tests/models/ergo/test_ergo.py`
-    (released safetensors / `ErgoForCausalLM` checkpoint conventions).
+    Non-routed arrays have leading axis ``tp_size`` and routed expert arrays
+    have leading axis ``ep_size`` (defaults to ``tp_size`` for Layout A).
     """
-    cfg.validate(tp_size, page_size=8)
+    eff_ep = tp_size if ep_size is None else ep_size
+    cfg.validate(tp_size, page_size=8, ep_size=eff_ep)
     h = cfg.hidden_size
     l_tot = cfg.num_hidden_layers
     l_dense = cfg.num_dense_blocks
@@ -149,7 +161,7 @@ def prepare_ergo_weights_from_state(
     hd = cfg.head_dim
     i_dense_r = cfg.first_dense_intermediate_size // tp_size
     is_r = cfg.shared_intermediate_size // tp_size
-    er = cfg.num_experts // tp_size
+    er = cfg.num_experts // eff_ep
     v_r = cfg.vocab_size // tp_size
 
     emb_full = _tensor_to_f32_np(ckpt["tok_embeddings.weight"])
@@ -172,11 +184,11 @@ def prepare_ergo_weights_from_state(
     sh_down_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
     router_w_list: list[np.ndarray] = []
     router_bias_list: list[np.ndarray] = []
-    exp_scale_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
-    e_up_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
-    e_down_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
-    e_up_s_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
-    e_down_s_ranks: list[list[np.ndarray]] = [[] for _ in range(tp_size)]
+    exp_scale_ranks: list[list[np.ndarray]] = [[] for _ in range(eff_ep)]
+    e_up_ranks: list[list[np.ndarray]] = [[] for _ in range(eff_ep)]
+    e_down_ranks: list[list[np.ndarray]] = [[] for _ in range(eff_ep)]
+    e_up_s_ranks: list[list[np.ndarray]] = [[] for _ in range(eff_ep)]
+    e_down_s_ranks: list[list[np.ndarray]] = [[] for _ in range(eff_ep)]
 
     q_tot = cfg.num_attention_heads * hd
     k_tot = cfg.num_key_value_heads * hd
@@ -267,6 +279,7 @@ def prepare_ergo_weights_from_state(
             sh_down_ranks[r].append(
                 np.ascontiguousarray(sh_dn_full[r * is_r : (r + 1) * is_r, :])
             )
+        for r in range(eff_ep):
             e0, e1 = r * er, (r + 1) * er
             exp_scale_ranks[r].append(np.ascontiguousarray(es_full[e0:e1]))
 
@@ -275,7 +288,7 @@ def prepare_ergo_weights_from_state(
             dn_q_full = _tensor_to_u8_np(ckpt[f"{ff}.down_proj"])
             up_s_full = _tensor_to_u8_np(ckpt[f"{ff}.up_proj_scale"])
             dn_s_full = _tensor_to_u8_np(ckpt[f"{ff}.down_proj_scale"])
-            for r in range(tp_size):
+            for r in range(eff_ep):
                 e0, e1 = r * er, (r + 1) * er
                 up_k, up_sk = pack_mxfp4_kmajor(up_q_full[e0:e1], up_s_full[e0:e1])
                 dn_k, dn_sk = pack_mxfp4_kmajor(dn_q_full[e0:e1], dn_s_full[e0:e1])
@@ -286,7 +299,7 @@ def prepare_ergo_weights_from_state(
         else:
             up_bf_full = _tensor_to_bf16_np(ckpt[f"{ff}.up_proj"])
             dn_bf_full = _tensor_to_bf16_np(ckpt[f"{ff}.down_proj"])
-            for r in range(tp_size):
+            for r in range(eff_ep):
                 e0, e1 = r * er, (r + 1) * er
                 e_up_ranks[r].append(np.ascontiguousarray(up_bf_full[e0:e1]))
                 e_down_ranks[r].append(np.ascontiguousarray(dn_bf_full[e0:e1]))
@@ -333,24 +346,24 @@ def prepare_ergo_weights_from_state(
             [np.stack(sh_down_ranks[r], axis=0) for r in range(tp_size)], axis=0
         )
         out["expert_scale"] = np.stack(
-            [np.stack(exp_scale_ranks[r], axis=0) for r in range(tp_size)], axis=0
+            [np.stack(exp_scale_ranks[r], axis=0) for r in range(eff_ep)], axis=0
         )
         out["e_up"] = np.stack(
-            [np.stack(e_up_ranks[r], axis=0) for r in range(tp_size)], axis=0
+            [np.stack(e_up_ranks[r], axis=0) for r in range(eff_ep)], axis=0
         )
         out["e_down"] = np.stack(
-            [np.stack(e_down_ranks[r], axis=0) for r in range(tp_size)], axis=0
+            [np.stack(e_down_ranks[r], axis=0) for r in range(eff_ep)], axis=0
         )
         if cfg.quantization == "mxfp4":
             out["e_up_s"] = np.stack(
-                [np.stack(e_up_s_ranks[r], axis=0) for r in range(tp_size)], axis=0
+                [np.stack(e_up_s_ranks[r], axis=0) for r in range(eff_ep)], axis=0
             )
             out["e_down_s"] = np.stack(
-                [np.stack(e_down_s_ranks[r], axis=0) for r in range(tp_size)], axis=0
+                [np.stack(e_down_s_ranks[r], axis=0) for r in range(eff_ep)], axis=0
             )
         else:
-            out["e_up_s"] = np.zeros((tp_size, 1, 1, 8, 1, 128), dtype=np.float32)
-            out["e_down_s"] = np.zeros((tp_size, 1, 1, 8, 1, 128), dtype=np.float32)
+            out["e_up_s"] = np.zeros((eff_ep, 1, 1, 8, 1, 128), dtype=np.float32)
+            out["e_down_s"] = np.zeros((eff_ep, 1, 1, 8, 1, 128), dtype=np.float32)
     else:
         raise ValueError(
             "ErgoMegakernelConfig requires num_hidden_layers > num_dense_blocks"
@@ -358,12 +371,8 @@ def prepare_ergo_weights_from_state(
     return out
 
 
-def make_ergo_tp_mesh(devices: Sequence[Any] | None = None) -> jax.sharding.Mesh:
-    """Build a 1D `tp` Mesh ordered `(z, y, x, core)` for `HIER=6` collectives.
-
-    Falls back to `(process_index, device_id)` ordering on CPU / hosts without
-    3D torus `coords`.
-    """
+def _sort_ergo_devices(devices: Sequence[Any] | None = None) -> list[Any]:
+    """Order TPU/CPU devices by `(z, y, x, core)` for `HIER=6` and Z exchanges."""
     devs = list(jax.devices("tpu") if devices is None else devices)
 
     def _sort_key(dev: Any) -> tuple[int, int, int, int, int]:
@@ -373,8 +382,23 @@ def make_ergo_tp_mesh(devices: Sequence[Any] | None = None) -> jax.sharding.Mesh
             return (int(coords[2]), int(coords[1]), int(coords[0]), core, int(dev.id))
         return (int(getattr(dev, "process_index", 0)), 0, 0, int(dev.id), int(dev.id))
 
-    ordered = sorted(devs, key=_sort_key)
-    return jax.sharding.Mesh(np.array(ordered), ("tp",))
+    return sorted(devs, key=_sort_key)
+
+
+def make_ergo_tp_mesh(devices: Sequence[Any] | None = None) -> jax.sharding.Mesh:
+    """Build a 1D `tp` Mesh ordered `(z, y, x, core)` for `HIER=6` collectives."""
+    return jax.sharding.Mesh(np.array(_sort_ergo_devices(devices)), ("tp",))
+
+
+def make_ergo_dp_tp_mesh(
+    devices: Sequence[Any] | None = None, *, dp_size: int = 4
+) -> jax.sharding.Mesh:
+    """Build a 2D `('dp', 'tp')` Mesh ordered `(z, y, x, core)` for Layout D."""
+    ordered = _sort_ergo_devices(devices)
+    if dp_size <= 0 or len(ordered) % dp_size != 0:
+        raise ValueError(f"dp_size={dp_size} must divide device count {len(ordered)}")
+    tp_a = len(ordered) // dp_size
+    return jax.sharding.Mesh(np.array(ordered).reshape(dp_size, tp_a), ("dp", "tp"))
 
 
 def _slice_bf16(sl: Any) -> np.ndarray:
@@ -440,8 +464,10 @@ def load_ergo_mxfp4_safetensors_sharded(
     """
     import safetensors
 
-    tp_size = mesh.size
-    cfg.validate(tp_size, page_size=8)
+    is_dp_tp = mesh.axis_names == ("dp", "tp")
+    tp_size = mesh.shape["tp"] if is_dp_tp else mesh.size
+    ep_size = mesh.size
+    cfg.validate(tp_size, page_size=8, ep_size=ep_size)
     my_pid = jax.process_index()
     mesh_devs = list(mesh.devices.flat)
     local_pairs = [
@@ -471,7 +497,7 @@ def load_ergo_mxfp4_safetensors_sharded(
     qkv_w = (nh + 2) * hd
     i_dense_r = cfg.first_dense_intermediate_size // tp_size
     is_r = cfg.shared_intermediate_size // tp_size
-    er = cfg.num_experts // tp_size
+    er = cfg.num_experts // ep_size
     i_moe = cfg.moe_intermediate_size
     v_r = cfg.vocab_size // tp_size
     q_tot = cfg.num_attention_heads * hd
@@ -543,7 +569,8 @@ def load_ergo_mxfp4_safetensors_sharded(
             emb_sl = _g_sl("tok_embeddings.weight")
             lmw_sl = _g_sl("output.weight")
             fnorm = _slice_f32(_g_sl("norm.weight")[:])
-            for i, r in enumerate(local_ranks):
+            for i, flat_r in enumerate(local_ranks):
+                r = flat_r % tp_size
                 host_arrs["emb"][i] = _slice_f32(emb_sl[r * v_r : (r + 1) * v_r])
                 host_arrs["lmw"][i] = _slice_bf16(lmw_sl[r * v_r : (r + 1) * v_r]).T
                 host_arrs["fnorm"][i] = fnorm
@@ -629,7 +656,8 @@ def load_ergo_mxfp4_safetensors_sharded(
             )
             wqkv_sl = _sl(f"{p}.attention.wqkv.weight")
             wo_sl = _sl(f"{p}.attention.wo.weight")
-            for i, r in enumerate(local_ranks):
+            for i, flat_r in enumerate(local_ranks):
+                r = flat_r % tp_size
                 host_arrs["smalls"][i, li] = smalls_row
                 host_arrs["qk_norms"][i, li] = qk_row
                 kv_idx = r // rep_kv
@@ -650,7 +678,8 @@ def load_ergo_mxfp4_safetensors_sharded(
             if not cfg.is_moe_layer(li):
                 up_sl = _sl(f"{ff}.up.weight")
                 dn_sl = _sl(f"{ff}.down.weight")
-                for i, r in enumerate(local_ranks):
+                for i, flat_r in enumerate(local_ranks):
+                    r = flat_r % tp_size
                     host_arrs["dense_up"][i, li] = _slice_bf16(
                         up_sl[r * i_dense_r : (r + 1) * i_dense_r]
                     ).T
@@ -670,7 +699,8 @@ def load_ergo_mxfp4_safetensors_sharded(
             up_s_sl = _sl(f"{ff}.up_proj_scale") if is_mxfp4 else None
             dn_s_sl = _sl(f"{ff}.down_proj_scale") if is_mxfp4 else None
 
-            for i, r in enumerate(local_ranks):
+            for i, flat_r in enumerate(local_ranks):
+                r = flat_r % tp_size
                 host_arrs["router_w"][i, mi] = rw
                 host_arrs["router_bias"][i, mi] = rb
                 host_arrs["sh_up"][i, mi] = _slice_bf16(
@@ -679,7 +709,7 @@ def load_ergo_mxfp4_safetensors_sharded(
                 host_arrs["sh_down"][i, mi] = _slice_bf16(
                     sh_dn_sl[r * is_r : (r + 1) * is_r, :]
                 )
-                e0, e1 = r * er, (r + 1) * er
+                e0, e1 = flat_r * er, (flat_r + 1) * er
                 host_arrs["expert_scale"][i, mi] = _slice_f32(es_sl[e0:e1])
                 if is_mxfp4:
                     assert up_s_sl is not None and dn_s_sl is not None
@@ -709,14 +739,21 @@ def load_ergo_mxfp4_safetensors_sharded(
         fp4 = fp4.reshape(*w_u8.shape[:-1], 2 * w_u8.shape[-1])
         return jnp.swapaxes(fp4, -1, -2)
 
-    spec = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+    spec_nr = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp"))
+    spec_ep = (
+        jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("dp", "tp")))
+        if is_dp_tp
+        else spec_nr
+    )
     out_jax: dict[str, jax.Array] = {}
     for k in list(host_arrs.keys()):
         arr = host_arrs.pop(k)
+        lead_dim = ep_size if k in _EXPERT_WT_KEYS else tp_size
+        spec = spec_ep if k in _EXPERT_WT_KEYS else spec_nr
         if is_mxfp4 and k in ("e_up", "e_down"):
-            g_shape = (tp_size, *arr.shape[1:-2], 2 * arr.shape[-1], arr.shape[-2])
+            g_shape = (lead_dim, *arr.shape[1:-2], 2 * arr.shape[-1], arr.shape[-2])
         else:
-            g_shape = (tp_size, *arr.shape[1:])
+            g_shape = (lead_dim, *arr.shape[1:])
         dev_bufs = []
         for i, (_, dev) in enumerate(local_pairs):
             sl_arr = arr[i : i + 1]

@@ -45,6 +45,7 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     load_ergo_config_from_dir,
     load_ergo_mxfp4_safetensors_sharded,
     make_ergo_decode_step,
+    make_ergo_dp_tp_mesh,
     make_ergo_tp_mesh,
     pack_mxfp4_kmajor,
     prepare_ergo_weights_from_state,
@@ -1348,28 +1349,284 @@ def _inproc_tp2_sanity_and_margin() -> None:
         del kv_out
 
 
+def _inproc_dp2_tp2_layout_d_parity_and_races() -> None:
+    """Verify Layout D (dp=2, tp_a=2, ep=4) matches ref/Layout A with 0 races."""
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        quantization="mxfp4",
+        aux_layers=(0, 1, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=19)
+    mesh_d = make_ergo_dp_tp_mesh(jax.devices("cpu"), dp_size=2)
+    assert mesh_d.shape == {"dp": 2, "tp": 2}
+    sp_dp = NamedSharding(mesh_d, P("dp"))
+    sp_ep = NamedSharding(mesh_d, P(("dp", "tp")))
+    w_d = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2, ep_size=4),
+        mesh_d,
+    )
+
+    seqs = [
+        [10, 20, 30, 40],
+        [50, 60, 70, 80],
+        [90, 100, 110, 120],
+        [130, 140, 150, 160],
+    ]
+    refs = _run_ergo_stack_cpu(cfg, ckpt, seqs)
+
+    # Case 1: max_reqs=2, T=4 -> mr=8, mr_e=16, active on BOTH DP hosts + step-2 decode.
+    step_d8 = make_ergo_decode_step(
+        mesh_d,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        return_expert_hits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt_d = jax.device_put(
+        np.array(
+            [
+                [[0, 1, 2, 3], [4, 5, 6, 7]],
+                [[0, 1, 2, 3], [4, 5, 6, 7]],
+            ],
+            dtype=np.int32,
+        ),
+        sp_dp,
+    )
+    kv_d = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_ep,
+    )
+    ctrl_d1 = np.full((2, 3, 8), -1, np.int32)
+    ctrl_d1[0, 0, :4] = seqs[0]
+    ctrl_d1[0, 0, 4:8] = seqs[1]
+    ctrl_d1[0, 1, :4] = [0, 1, 2, 3]
+    ctrl_d1[0, 1, 4:8] = [0, 1, 2, 3]
+    ctrl_d1[1, 0, :4] = seqs[2]
+    ctrl_d1[1, 0, 4:8] = seqs[3]
+    ctrl_d1[1, 1, :4] = [0, 1, 2, 3]
+    ctrl_d1[1, 1, 4:8] = [0, 1, 2, 3]
+    nxt_d, kv_d, aux_d, lg_d, hits_d = step_d8(
+        jax.device_put(jnp.array(ctrl_d1), sp_dp), pt_d, w_d, kv_d
+    )
+    jax.block_until_ready((nxt_d, kv_d, aux_d, lg_d, hits_d))
+    assert ipc.races is not None and not ipc.races.races_found
+    assert hits_d.shape == (4, cfg.num_moe_layers)
+
+    for dp_i in range(2):
+        # Ranks dp_i*2 .. dp_i*2+1 hold the 2 vocab shards for DP group dp_i.
+        lg_dp = np.concatenate(
+            [np.asarray(lg_d[dp_i * 2 + tr]) for tr in range(2)], axis=-1
+        )
+        for req_i in range(2):
+            b = dp_i * 2 + req_i
+            ref_streams, ref_l = refs[b]
+            mk_l = lg_dp[req_i * 4 : (req_i + 1) * 4]
+            assert float(np.max(np.abs(mk_l - ref_l))) < 0.25
+            for ai, lidx in enumerate(cfg.aux_layers):
+                mk_aux = np.asarray(aux_d[dp_i * 2, ai, req_i * 4 : (req_i + 1) * 4])
+                ref_aux = ref_streams[lidx]
+                rel = float(
+                    np.linalg.norm(mk_aux - ref_aux) / (np.linalg.norm(ref_aux) + 1e-8)
+                )
+                assert rel < 0.03, f"dp={dp_i} req={b} l={lidx} rel={rel:.5f}"
+            sorted_ref = np.sort(ref_l, axis=-1)
+            clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+            assert np.array_equal(
+                np.asarray(nxt_d[dp_i * 2, req_i * 4 : (req_i + 1) * 4])[clear],
+                np.argmax(ref_l, axis=-1)[clear],
+            )
+            assert np.array_equal(
+                np.asarray(nxt_d[dp_i * 2, req_i * 4 : (req_i + 1) * 4]),
+                np.asarray(nxt_d[dp_i * 2 + 1, req_i * 4 : (req_i + 1) * 4]),
+            )
+
+    # Multi-step decode at pos=4 reusing kv_d across both DP groups vs Layout A.
+    mesh_a = make_ergo_tp_mesh(jax.devices("cpu"))
+    sp_rep_a = NamedSharding(mesh_a, P())
+    sp_tp_a = NamedSharding(mesh_a, P("tp"))
+    w_a = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=4), mesh_a
+    )
+    step_a = make_ergo_decode_step(
+        mesh_a,
+        cfg,
+        T=4,
+        max_reqs=4,
+        page_size=8,
+        comm_mode="flat",
+        layout="tp",
+        interpret=pltpu.InterpretParams(detect_races=False),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt_a = jax.device_put(np.arange(16, dtype=np.int32).reshape(4, 4), sp_rep_a)
+    kv_a = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp_a,
+    )
+    ctrl_a1 = np.full((3, 16), -1, np.int32)
+    for b in range(4):
+        ctrl_a1[0, b * 4 : (b + 1) * 4] = seqs[b]
+        ctrl_a1[1, b * 4 : (b + 1) * 4] = [0, 1, 2, 3]
+    nxt_a1, kv_a, _, _ = step_a(
+        jax.device_put(jnp.array(ctrl_a1), sp_rep_a), pt_a, w_a, kv_a
+    )
+    seqs_p4 = [[*s, int(nxt_a1[0, b * 4 + 3])] for b, s in enumerate(seqs)]
+    ctrl_a2 = np.full((3, 16), -1, np.int32)
+    ctrl_d2 = np.full((2, 3, 8), -1, np.int32)
+    for b in range(4):
+        ctrl_a2[0, b * 4] = seqs_p4[b][4]
+        ctrl_a2[1, b * 4] = 4
+        dp_i, req_i = b // 2, b % 2
+        ctrl_d2[dp_i, 0, req_i * 4] = seqs_p4[b][4]
+        ctrl_d2[dp_i, 1, req_i * 4] = 4
+    nxt_a2, _, aux_a2, lg_a2 = step_a(
+        jax.device_put(jnp.array(ctrl_a2), sp_rep_a), pt_a, w_a, kv_a
+    )
+    nxt_d2, _, aux_d2, lg_d2, _ = step_d8(
+        jax.device_put(jnp.array(ctrl_d2), sp_dp), pt_d, w_d, kv_d
+    )
+    jax.block_until_ready((nxt_d2, aux_d2, lg_d2))
+    assert ipc.races is not None and not ipc.races.races_found
+    for b in range(4):
+        dp_i, req_i = b // 2, b % 2
+        lg_a_row = np.concatenate(
+            [np.asarray(lg_a2[r, b * 4]) for r in range(4)], axis=-1
+        )
+        lg_d_row = np.concatenate(
+            [np.asarray(lg_d2[dp_i * 2 + tr, req_i * 4]) for tr in range(2)], axis=-1
+        )
+        assert float(np.max(np.abs(lg_d_row - lg_a_row))) < 0.25
+        rel_da = float(
+            np.linalg.norm(
+                np.asarray(aux_d2[dp_i * 2, -1, req_i * 4])
+                - np.asarray(aux_a2[0, -1, b * 4])
+            )
+            / (np.linalg.norm(np.asarray(aux_a2[0, -1, b * 4])) + 1e-8)
+        )
+        assert rel_da < 0.03, f"step2 b={b} aux_d vs aux_a rel={rel_da:.5f}"
+        assert int(nxt_d2[dp_i * 2, req_i * 4]) == int(nxt_a2[0, b * 4])
+
+    # Case 2: mr=16, mr_e=32 with DP host 1 completely idle (all -1) + skip_comm check.
+    step_d16 = make_ergo_decode_step(
+        mesh_d,
+        cfg,
+        T=4,
+        max_reqs=4,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt_d16 = jax.device_put(
+        np.broadcast_to(np.arange(16, dtype=np.int32).reshape(1, 4, 4), (2, 4, 4)),
+        sp_dp,
+    )
+    kv_d16 = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_ep,
+    )
+    ctrl_idle = np.full((2, 3, 16), -1, np.int32)
+    ctrl_idle[0, 0, :4] = seqs[0]
+    ctrl_idle[0, 1, :4] = [0, 1, 2, 3]
+    ctrl_idle[0, 0, 4:8] = seqs[1]
+    ctrl_idle[0, 1, 4:8] = [0, 1, 2, 3]
+    nxt_id, _, aux_id, lg_id = step_d16(
+        jax.device_put(jnp.array(ctrl_idle), sp_dp), pt_d16, w_d, kv_d16
+    )
+    jax.block_until_ready((nxt_id, aux_id, lg_id))
+    assert ipc.races is not None and not ipc.races.races_found
+    lg_id0 = np.concatenate([np.asarray(lg_id[tr]) for tr in range(2)], axis=-1)
+    assert float(np.max(np.abs(lg_id0[:4] - refs[0][1]))) < 0.25
+    assert float(np.max(np.abs(lg_id0[4:8] - refs[1][1]))) < 0.25
+
+    step_d_skip = make_ergo_decode_step(
+        mesh_d,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        skip_comm=True,
+        uniform_routing=True,
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=False,
+        return_expert_hits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    kv_sk = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_ep,
+    )
+    nxt_sk, _, aux_sk, _, hits_sk = step_d_skip(
+        jax.device_put(jnp.array(ctrl_d1), sp_dp), pt_d, w_d, kv_sk
+    )
+    jax.block_until_ready((nxt_sk, aux_sk, hits_sk))
+    assert ipc.races is not None and not ipc.races.races_found
+    assert np.all(np.isfinite(np.asarray(aux_sk)))
+    assert np.all(np.asarray(hits_sk) == cfg.num_experts // 4)
+
+
 def _inproc_tpu7x_mosaic_compile(
-    max_reqs: int, *, rsag: bool = False, skip_comm: bool = False
+    max_reqs: int,
+    *,
+    rsag: bool = False,
+    skip_comm: bool = False,
+    layout: str = "tp",
 ) -> None:
     from jax.experimental import topologies
 
-    from vllm_torchtpu.kernels.ergo_megakernel import make_ergo_tp_mesh
+    from vllm_torchtpu.kernels.ergo_megakernel import (
+        make_ergo_dp_tp_mesh,
+        make_ergo_tp_mesh,
+    )
 
     topo = topologies.get_topology_desc("tpu7x_2x2x4")
-    mesh = make_ergo_tp_mesh(list(topo.devices))
+    is_dp = layout == "dp4"
+    dp_size = 4 if is_dp else 1
+    mesh = (
+        make_ergo_dp_tp_mesh(list(topo.devices), dp_size=4)
+        if is_dp
+        else make_ergo_tp_mesh(list(topo.devices))
+    )
     cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(64,))
-    tp = mesh.size
+    tp = int(mesh.shape["tp"]) if is_dp else mesh.size
+    ep = mesh.size
     mr = max(8, max_reqs * 4)
+    mr_e = mr * dp_size
     ek_tile: int | None = None
     en_tile: int | None = None
     nbe = 3
     k_tile = 1024
     n_tile = 1024
-    if mr >= 64:
+    if mr_e >= 64:
         ek_tile = 4096
         en_tile = 512
         nbe = 2
-    elif mr >= 32:
+    elif mr_e >= 32:
         nbe = 2
     step_fn = make_ergo_decode_step(
         mesh,
@@ -1387,82 +1644,90 @@ def _inproc_tpu7x_mosaic_compile(
         expert_k_tile=ek_tile,
         expert_n_tile=en_tile,
         expert_buffer_count=nbe,
+        layout=layout,
         skip_comm=skip_comm,
         vmem_limit_mib=62,
     )
-    sp_rep = NamedSharding(mesh, P())
-    sp_tp = NamedSharding(mesh, P("tp"))
-    ctrl_s = jax.ShapeDtypeStruct((3, mr), jnp.int32, sharding=sp_rep)
-    pt_s = jax.ShapeDtypeStruct((max_reqs, 72), jnp.int32, sharding=sp_rep)
+    sp_in = NamedSharding(mesh, P("dp") if is_dp else P())
+    sp_nr = NamedSharding(mesh, P("tp"))
+    sp_ep = NamedSharding(mesh, P(("dp", "tp")) if is_dp else P("tp"))
+    ctrl_s = jax.ShapeDtypeStruct(
+        (dp_size, 3, mr) if is_dp else (3, mr), jnp.int32, sharding=sp_in
+    )
+    pt_s = jax.ShapeDtypeStruct(
+        (dp_size, max_reqs, 72) if is_dp else (max_reqs, 72),
+        jnp.int32,
+        sharding=sp_in,
+    )
     h = cfg.hidden_size
     nh = cfg.num_attention_heads // tp
     qkv_w = (nh + 2) * cfg.head_dim
     l_tot = cfg.num_hidden_layers
     l_dense = cfg.num_dense_blocks
     l_moe = cfg.num_moe_layers
-    er = cfg.num_experts // tp
+    er = cfg.num_experts // ep
     i_moe = cfg.moe_intermediate_size
     is_r = cfg.shared_intermediate_size // tp
     i_dense_r = cfg.first_dense_intermediate_size // tp
     v_r = cfg.vocab_size // tp
     w_s = {
-        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_tp),
-        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_tp),
-        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_tp),
+        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_nr),
+        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_nr),
+        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_nr),
         "wqkv": jax.ShapeDtypeStruct(
-            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_tp
+            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_nr
         ),
         "wo": jax.ShapeDtypeStruct(
-            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_tp
+            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_nr
         ),
-        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_tp),
+        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_nr),
         "qk_norms": jax.ShapeDtypeStruct(
-            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_tp
+            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_nr
         ),
         "dense_up": jax.ShapeDtypeStruct(
-            (tp, l_dense, h, i_dense_r), jnp.bfloat16, sharding=sp_tp
+            (tp, l_dense, h, i_dense_r), jnp.bfloat16, sharding=sp_nr
         ),
         "dense_down": jax.ShapeDtypeStruct(
-            (tp, l_dense, i_dense_r, h), jnp.bfloat16, sharding=sp_tp
+            (tp, l_dense, i_dense_r, h), jnp.bfloat16, sharding=sp_nr
         ),
         "sh_up": jax.ShapeDtypeStruct(
-            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_tp
+            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_nr
         ),
         "sh_down": jax.ShapeDtypeStruct(
-            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_tp
+            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_nr
         ),
         "router_w": jax.ShapeDtypeStruct(
-            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_tp
+            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_nr
         ),
         "router_bias": jax.ShapeDtypeStruct(
-            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_tp
+            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_nr
         ),
         "expert_scale": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
+            (ep, l_moe, er, h), jnp.float32, sharding=sp_ep
         ),
         "e_up": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h, i_moe), jnp.float4_e2m1fn, sharding=sp_tp
+            (ep, l_moe, er, h, i_moe), jnp.float4_e2m1fn, sharding=sp_ep
         ),
         "e_down": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe, h), jnp.float4_e2m1fn, sharding=sp_tp
+            (ep, l_moe, er, i_moe, h), jnp.float4_e2m1fn, sharding=sp_ep
         ),
         "e_up_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h // 32, 1, i_moe), jnp.float32, sharding=sp_tp
+            (ep, l_moe, er, h // 32, 1, i_moe), jnp.float32, sharding=sp_ep
         ),
         "e_down_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_tp
+            (ep, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_ep
         ),
     }
     kv_pages = max(4, max_reqs) * 72
     kv_s = jax.ShapeDtypeStruct(
-        (tp, l_tot, kv_pages, 128, 1, 4, cfg.head_dim),
+        (ep, l_tot, kv_pages, 128, 1, 4, cfg.head_dim),
         jnp.float8_e4m3fn,
-        sharding=sp_tp,
+        sharding=sp_ep,
     )
     compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
     mem = compiled.memory_analysis()
     assert mem is not None and mem.generated_code_size_in_bytes > 0
-    kv_bytes = int(np.prod(kv_s.shape) // tp)
+    kv_bytes = int(np.prod(kv_s.shape) // ep)
     assert mem.alias_size_in_bytes >= kv_bytes
     assert mem.temp_size_in_bytes < kv_bytes
     hlo_lines = compiled.as_text().splitlines()
@@ -1479,12 +1744,16 @@ _SUBTESTS = {
     "tp32_collectives_z_rsag_and_races": _inproc_tp32_collectives_z_rsag_and_races,
     "tp2_wide_tile_r1_r5_parity": _inproc_tp2_wide_tile_r1_r5_parity,
     "tp2_sanity_and_margin": _inproc_tp2_sanity_and_margin,
+    "dp2_tp2_layout_d": _inproc_dp2_tp2_layout_d_parity_and_races,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
     "tpu7x_mosaic_r64": lambda: _inproc_tpu7x_mosaic_compile(16),
     "tpu7x_mosaic_r128": lambda: _inproc_tpu7x_mosaic_compile(32),
     "tpu7x_mosaic_r128_skip": lambda: _inproc_tpu7x_mosaic_compile(32, skip_comm=True),
+    "tpu7x_mosaic_dp4_rh4": lambda: _inproc_tpu7x_mosaic_compile(1, layout="dp4"),
+    "tpu7x_mosaic_dp4_rh16": lambda: _inproc_tpu7x_mosaic_compile(4, layout="dp4"),
+    "tpu7x_mosaic_dp4_rh32": lambda: _inproc_tpu7x_mosaic_compile(8, layout="dp4"),
 }
 
 
@@ -1528,6 +1797,10 @@ def test_tp2_multistep_parity_and_race_free() -> None:
 
 def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
     _spawn_cpu_subtest(4, "tp4_r4_and_r16")
+
+
+def test_dp2_tp2_layout_d_parity_and_races() -> None:
+    _spawn_cpu_subtest(4, "dp2_tp2_layout_d")
 
 
 def test_tp2_safetensors_and_single_tok() -> None:
@@ -1692,6 +1965,66 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
         assert exp["parity"][pk]["rel_l2_diff"] < 1e-2
 
 
+def test_m1b_runner_dp4_dry_run_cpu(tmp_path: Any) -> None:
+    import json
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    script = os.path.join(repo_root, "scripts", "benchmark_ergo_megakernel_m1b.py")
+    out_dir = os.path.join(str(tmp_path), "m1b_dp4_dry")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        MALLOC_ARENA_MAX="2",
+        PYTHONPATH=f"{os.path.join(repo_root, 'src')}:{repo_root}",
+        XLA_FLAGS=f"{_DEVICE_FLAG}=4",
+    )
+    res = subprocess.run(
+        [
+            sys.executable or "python3",
+            script,
+            "--dry-run-cpu",
+            "--layout",
+            "dp4",
+            "--random-weights",
+            "--comm-ablation",
+            "--row-buckets",
+            "4",
+            "--out-dir",
+            out_dir,
+            "--steps",
+            "2",
+            "--warmup",
+            "1",
+            "--max-seq-pages",
+            "32",
+            "--page-size",
+            "8",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-4000:]
+    with open(os.path.join(out_dir, "m1b_results.json"), encoding="utf-8") as f:
+        report = json.load(f)
+    assert report["status"] == "OK"
+    assert report["layout"] == "dp4"
+    assert report["dp_size"] == 2
+    assert report["tp_a"] == 2
+    assert report["ep_size"] == 4
+    key = "r4_mr8_ctx64"
+    b = report["benchmarks"][key]
+    assert b["finite_ok"] == 1.0
+    assert b["active_tokens_e"] == b["active_tokens"] * 2.0
+    assert b["expert_hits"]["tp"] == 4
+    assert report["ablation"]["skip_comm"][key]["finite_ok"] == 1.0
+    for v_name in ("uniform_routing", "skip_comm_uniform"):
+        bv = report["ablation"][v_name][key]
+        assert bv["finite_ok"] == 1.0
+        assert bv["expert_hits"]["skew_ratio"] == 1.0
+
+
 def test_m1b_greedy_sanity_and_divergence_margin() -> None:
     _spawn_cpu_subtest(2, "tp2_sanity_and_margin")
 
@@ -1699,6 +2032,18 @@ def test_m1b_greedy_sanity_and_divergence_margin() -> None:
 @pytest.mark.parametrize("max_reqs", [1, 4, 8, 16, 32])
 def test_tpu7x_2x2x4_full_mosaic_compile(max_reqs: int) -> None:
     tag = f"tpu7x_mosaic_r{max_reqs * 4}"
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, tag],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+
+
+@pytest.mark.parametrize("max_reqs", [1, 4, 8])
+def test_tpu7x_2x2x4_dp4_mosaic_compile(max_reqs: int) -> None:
+    tag = f"tpu7x_mosaic_dp4_rh{max_reqs * 4}"
     out = subprocess.run(
         [sys.executable or "python3", __file__, tag],
         capture_output=True,

@@ -45,10 +45,12 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     load_ergo_config_from_dir,
     load_ergo_mxfp4_safetensors_sharded,
     make_ergo_decode_step,
+    make_ergo_dp_tp_mesh,
     make_ergo_tp_mesh,
 )
 from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 from vllm_torchtpu.kernels.ergo_megakernel.kernel import (
+    _EXPERT_WT_KEYS,
     _dequant_mxfp4_chunked_dot,
     _r5_mxfp4_chunked_dot,
     _relu2_bf16,
@@ -317,7 +319,8 @@ def _allocate_kv_caches(
     """Allocate sharded FP8 KV cache on TPU HBM without large host staging."""
     l_tot = cfg.num_hidden_layers
     hd = cfg.head_dim
-    sharding = NamedSharding(mesh, P("tp"))
+    kv_p = P(("dp", "tp")) if mesh.axis_names == ("dp", "tp") else P("tp")
+    sharding = NamedSharding(mesh, kv_p)
 
     if seed_scale == 0.0:
 
@@ -327,7 +330,7 @@ def _allocate_kv_caches(
             )
 
         return jax.jit(
-            jax.shard_map(_zeros_fn, mesh=mesh, in_specs=(), out_specs=P("tp"))
+            jax.shard_map(_zeros_fn, mesh=mesh, in_specs=(), out_specs=kv_p)
         )()
 
     rng = np.random.default_rng(seed)
@@ -346,7 +349,7 @@ def _allocate_kv_caches(
         ).astype(jnp.float8_e4m3fn)
 
     out = jax.jit(
-        jax.shard_map(_fill_fn, mesh=mesh, in_specs=(P(),), out_specs=P("tp")),
+        jax.shard_map(_fill_fn, mesh=mesh, in_specs=(P(),), out_specs=kv_p),
         out_shardings=sharding,
     )(tile_d)
     jax.block_until_ready(out)
@@ -440,24 +443,43 @@ def _make_ctrl_pt_buffers(
     ctx_base: int,
     num_rotations: int = 32,
 ) -> tuple[list[jax.Array], jax.Array]:
-    """Pre-stage replicated `ctrl` and `page_table` device buffers before timing."""
-    rep_sharding = NamedSharding(mesh, P())
-    pt_np = np.zeros((max_reqs, max_seq_pages), dtype=np.int32)
+    """Pre-stage replicated or per-DP `ctrl` and `page_table` device buffers."""
+    is_dp = mesh.axis_names == ("dp", "tp")
+    dp_size = int(mesh.shape["dp"]) if is_dp else 1
+    in_sharding = NamedSharding(mesh, P("dp") if is_dp else P())
+    pt_base = np.zeros((max_reqs, max_seq_pages), dtype=np.int32)
     for b in range(max_reqs):
-        pt_np[b] = b * max_seq_pages + np.arange(max_seq_pages, dtype=np.int32)
-    pt_dev = jax.device_put(pt_np, rep_sharding)
+        pt_base[b] = b * max_seq_pages + np.arange(max_seq_pages, dtype=np.int32)
+    pt_np = (
+        np.broadcast_to(pt_base[None, :, :], (dp_size, max_reqs, max_seq_pages)).copy()
+        if is_dp
+        else pt_base
+    )
+    pt_dev = jax.device_put(pt_np, in_sharding)
 
     ctrls: list[jax.Array] = []
     for k in range(num_rotations):
-        ctrl_np = np.full((3, mr), -1, dtype=np.int32)
-        ctrl_np[2, :] = 0
         pos_base = ctx_base + k * t_step
-        for b in range(active_reqs):
-            r0 = b * t_step
-            for t in range(t_step):
-                ctrl_np[0, r0 + t] = 100 + ((b * 37 + k * 7 + t) % 1000)
-                ctrl_np[1, r0 + t] = pos_base + t
-        ctrls.append(jax.device_put(ctrl_np, rep_sharding))
+        if is_dp:
+            ctrl_np = np.full((dp_size, 3, mr), -1, dtype=np.int32)
+            ctrl_np[:, 2, :] = 0
+            for d_i in range(dp_size):
+                for b in range(active_reqs):
+                    r0 = b * t_step
+                    for t in range(t_step):
+                        ctrl_np[d_i, 0, r0 + t] = 100 + (
+                            (d_i * 1009 + b * 37 + k * 7 + t) % 1000
+                        )
+                        ctrl_np[d_i, 1, r0 + t] = pos_base + t
+        else:
+            ctrl_np = np.full((3, mr), -1, dtype=np.int32)
+            ctrl_np[2, :] = 0
+            for b in range(active_reqs):
+                r0 = b * t_step
+                for t in range(t_step):
+                    ctrl_np[0, r0 + t] = 100 + ((b * 37 + k * 7 + t) % 1000)
+                    ctrl_np[1, r0 + t] = pos_base + t
+        ctrls.append(jax.device_put(ctrl_np, in_sharding))
     jax.block_until_ready([pt_dev, *ctrls])
     return ctrls, pt_dev
 
@@ -639,8 +661,10 @@ def _run_greedy_sanity(
     from tokenizers import Tokenizer
 
     tok_obj = Tokenizer.from_file(tokenizer_path)
-    rep_sharding = NamedSharding(mesh, P())
-    tp_sharding = NamedSharding(mesh, P("tp"))
+    is_dp = mesh.axis_names == ("dp", "tp")
+    dp_size = int(mesh.shape["dp"]) if is_dp else 1
+    in_sharding = NamedSharding(mesh, P("dp") if is_dp else P())
+    tp_sharding = NamedSharding(mesh, P(("dp", "tp")) if is_dp else P("tp"))
     mr = 8
     t_step = 4
     kv_caches = _allocate_kv_caches(
@@ -659,6 +683,9 @@ def _run_greedy_sanity(
             if jax.process_count() > 1
             else np.asarray(row_sh)
         )
+        if is_dp:
+            tp_a = int(mesh.shape["tp"])
+            gathered = gathered[:tp_a]
         return gathered.reshape(-1).astype(np.float32)[: cfg.vocab_size]
 
     def _check_divergence(
@@ -673,7 +700,8 @@ def _run_greedy_sanity(
         r9_id = int(r9_seq[pos_idx])
         if chosen_id == r9_id:
             return None
-        has_full = int(lg_tensor.shape[0]) * int(lg_tensor.shape[2]) >= cfg.vocab_size
+        tp_rank_cnt = int(lg_tensor.shape[0]) // dp_size
+        has_full = tp_rank_cnt * int(lg_tensor.shape[2]) >= cfg.vocab_size
         info: dict[str, Any] = {
             "pos": pos_idx,
             "mk_token_id": chosen_id,
@@ -684,8 +712,13 @@ def _run_greedy_sanity(
             info.update(_inspect_logit_divergence(logits_1d, r9_id, tok_obj))
         return info
 
-    pt_np = np.arange(max_seq_pages, dtype=np.int32)[None, :]
-    pt_dev = jax.device_put(pt_np, rep_sharding)
+    pt_base = np.arange(max_seq_pages, dtype=np.int32)[None, :]
+    pt_np = (
+        np.broadcast_to(pt_base[None, :, :], (dp_size, 1, max_seq_pages)).copy()
+        if is_dp
+        else pt_base
+    )
+    pt_dev = jax.device_put(pt_np, in_sharding)
 
     results: list[dict[str, Any]] = []
     all_ok = True
@@ -718,7 +751,12 @@ def _run_greedy_sanity(
             ctrl_np[2, :] = 0
             ctrl_np[0, :valid] = chunk
             ctrl_np[1, :valid] = np.arange(off, off + valid, dtype=np.int32)
-            ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
+            ctrl_in = (
+                np.broadcast_to(ctrl_np[None, :, :], (dp_size, 3, mr)).copy()
+                if is_dp
+                else ctrl_np
+            )
+            ctrl_dev = jax.device_put(ctrl_in, in_sharding)
             res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
             tok_arr, kv_caches, aux_arr, lg_arr = res[0], res[1], res[2], res[3]
             jax.block_until_ready((tok_arr, kv_caches, aux_arr, lg_arr))
@@ -751,7 +789,12 @@ def _run_greedy_sanity(
                     ctrl_np[2, :] = 0
                     ctrl_np[0, 0] = next_id
                     ctrl_np[1, 0] = pos
-                    ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
+                    ctrl_in = (
+                        np.broadcast_to(ctrl_np[None, :, :], (dp_size, 3, mr)).copy()
+                        if is_dp
+                        else ctrl_np
+                    )
+                    ctrl_dev = jax.device_put(ctrl_in, in_sharding)
                     res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
                     tok_arr, kv_caches, aux_arr, lg_arr = res[0], res[1], res[2], res[3]
                     jax.block_until_ready((tok_arr, kv_caches, aux_arr, lg_arr))
@@ -926,9 +969,13 @@ def _run_bench_case(
     _sync_all(f"post_{tag}")
     finite_ok = _check_aux_finite_global(aux)
     stats: dict[str, Any] = summarize_step_times_ms(times_ms)
+    is_dp = mesh.axis_names == ("dp", "tp")
+    dp_size = int(mesh.shape["dp"]) if is_dp else 1
     stats["ctx_base"] = float(ctx_base)
     stats["active_tokens"] = float(active_reqs * t_step)
+    stats["active_tokens_e"] = float(active_reqs * t_step * dp_size)
     stats["mr"] = float(mr)
+    stats["mr_e"] = float(mr * dp_size)
     stats["finite_ok"] = float(1.0 if finite_ok else 0.0)
     stats["speedup_vs_r9_verify_p50"] = _BASELINE_R9_VERIFY_MS / stats["p50_ms"]
 
@@ -941,9 +988,10 @@ def _run_bench_case(
         f"finite={finite_ok}"
     )
     if hits_steps:
+        hits_p = P(("dp", "tp")) if is_dp else P("tp")
         stacked_hits = jax.jit(
             lambda xs: jnp.stack(xs, axis=1),
-            out_shardings=NamedSharding(mesh, P("tp")),
+            out_shardings=NamedSharding(mesh, hits_p),
         )(hits_steps)
         eh = _summarize_expert_hits(stacked_hits)
         stats["expert_hits"] = eh
@@ -1016,16 +1064,19 @@ def _build_weight_and_kv_specs(
     page_size: int,
 ) -> tuple[dict[str, jax.ShapeDtypeStruct], jax.ShapeDtypeStruct]:
     """Build `ShapeDtypeStruct` specs matching `load_ergo_mxfp4_safetensors_sharded`."""
-    tp = mesh.size
-    cfg.validate(tp, page_size)
-    sp_tp = NamedSharding(mesh, P("tp"))
+    is_dp = mesh.axis_names == ("dp", "tp")
+    tp = int(mesh.shape["tp"]) if is_dp else mesh.size
+    ep = mesh.size
+    cfg.validate(tp, page_size, ep_size=ep)
+    sp_nr = NamedSharding(mesh, P("tp"))
+    sp_ep = NamedSharding(mesh, P(("dp", "tp"))) if is_dp else sp_nr
     h = cfg.hidden_size
     nh = cfg.num_attention_heads // tp
     qkv_w = (nh + 2) * cfg.head_dim
     l_tot = cfg.num_hidden_layers
     l_dense = cfg.num_dense_blocks
     l_moe = cfg.num_moe_layers
-    er = cfg.num_experts // tp
+    er = cfg.num_experts // ep
     i_moe = cfg.moe_intermediate_size
     is_r = cfg.shared_intermediate_size // tp
     i_dense_r = cfg.first_dense_intermediate_size // tp if l_dense > 0 else 128
@@ -1033,69 +1084,69 @@ def _build_weight_and_kv_specs(
     is_mxfp4 = cfg.quantization == "mxfp4"
 
     w_specs = {
-        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_tp),
-        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_tp),
-        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_tp),
+        "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_nr),
+        "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_nr),
+        "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_nr),
         "wqkv": jax.ShapeDtypeStruct(
-            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_tp
+            (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_nr
         ),
         "wo": jax.ShapeDtypeStruct(
-            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_tp
+            (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_nr
         ),
-        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_tp),
+        "smalls": jax.ShapeDtypeStruct((tp, l_tot, 9, h), jnp.float32, sharding=sp_nr),
         "qk_norms": jax.ShapeDtypeStruct(
-            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_tp
+            (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_nr
         ),
         "dense_up": jax.ShapeDtypeStruct(
             (tp, max(1, l_dense), h if l_dense > 0 else 8, i_dense_r),
             jnp.bfloat16,
-            sharding=sp_tp,
+            sharding=sp_nr,
         ),
         "dense_down": jax.ShapeDtypeStruct(
             (tp, max(1, l_dense), i_dense_r, h if l_dense > 0 else 128),
             jnp.bfloat16,
-            sharding=sp_tp,
+            sharding=sp_nr,
         ),
         "sh_up": jax.ShapeDtypeStruct(
-            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_tp
+            (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_nr
         ),
         "sh_down": jax.ShapeDtypeStruct(
-            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_tp
+            (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_nr
         ),
         "router_w": jax.ShapeDtypeStruct(
-            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_tp
+            (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_nr
         ),
         "router_bias": jax.ShapeDtypeStruct(
-            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_tp
+            (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_nr
         ),
         "expert_scale": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h), jnp.float32, sharding=sp_tp
+            (ep, l_moe, er, h), jnp.float32, sharding=sp_ep
         ),
         "e_up": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h, i_moe),
+            (ep, l_moe, er, h, i_moe),
             jnp.float4_e2m1fn if is_mxfp4 else jnp.bfloat16,
-            sharding=sp_tp,
+            sharding=sp_ep,
         ),
         "e_down": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe, h),
+            (ep, l_moe, er, i_moe, h),
             jnp.float4_e2m1fn if is_mxfp4 else jnp.bfloat16,
-            sharding=sp_tp,
+            sharding=sp_ep,
         ),
         "e_up_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, h // 32, 1, i_moe) if is_mxfp4 else (tp, 1, 1, 8, 1, 128),
+            (ep, l_moe, er, h // 32, 1, i_moe) if is_mxfp4 else (ep, 1, 1, 8, 1, 128),
             jnp.float32,
-            sharding=sp_tp,
+            sharding=sp_ep,
         ),
         "e_down_s": jax.ShapeDtypeStruct(
-            (tp, l_moe, er, i_moe // 32, 1, h) if is_mxfp4 else (tp, 1, 1, 8, 1, 128),
+            (ep, l_moe, er, i_moe // 32, 1, h) if is_mxfp4 else (ep, 1, 1, 8, 1, 128),
             jnp.float32,
-            sharding=sp_tp,
+            sharding=sp_ep,
         ),
     }
     kv_spec = jax.ShapeDtypeStruct(
-        (tp, l_tot, num_pages, page_size, 1, 4, cfg.head_dim),
+        (ep, l_tot, num_pages, page_size, 1, 4, cfg.head_dim),
         jnp.float8_e4m3fn,
-        sharding=sp_tp,
+        sharding=sp_ep,
     )
     return w_specs, kv_spec
 
@@ -1104,18 +1155,26 @@ def _allocate_random_weights(
     mesh: Mesh, cfg: ErgoMegakernelConfig, *, seed: int = 123
 ) -> dict[str, jax.Array]:
     """Allocate synthetic MXFP4/BF16/F32 weights directly on TPU HBM via PRNG."""
+    is_dp = mesh.axis_names == ("dp", "tp")
+    tp_a = int(mesh.shape["tp"]) if is_dp else mesh.size
     w_specs, _ = _build_weight_and_kv_specs(mesh, cfg, num_pages=4, page_size=128)
-    sp_tp = NamedSharding(mesh, P("tp"))
-    out_specs = {k: P("tp") for k in w_specs}
-    out_shardings = {k: sp_tp for k in w_specs}
+    sp_nr = NamedSharding(mesh, P("tp"))
+    sp_ep = NamedSharding(mesh, P(("dp", "tp"))) if is_dp else sp_nr
+    out_specs = {
+        k: (P(("dp", "tp")) if (is_dp and k in _EXPERT_WT_KEYS) else P("tp"))
+        for k in w_specs
+    }
+    out_shardings = {k: (sp_ep if k in _EXPERT_WT_KEYS else sp_nr) for k in w_specs}
 
     def _init_shard() -> dict[str, jax.Array]:
-        rank = jax.lax.axis_index("tp")
-        key = jax.random.PRNGKey(seed)
-        key = jax.random.fold_in(key, rank)
+        tp_rank = jax.lax.axis_index("tp")
+        ep_rank = jax.lax.axis_index("dp") * tp_a + tp_rank if is_dp else tp_rank
+        key_nr = jax.random.fold_in(jax.random.PRNGKey(seed), tp_rank)
+        key_ep = jax.random.fold_in(jax.random.PRNGKey(seed + 10_000), ep_rank)
         res: dict[str, jax.Array] = {}
         for idx, (k, spec) in enumerate(w_specs.items()):
-            subk = jax.random.fold_in(key, idx)
+            base_key = key_ep if k in _EXPERT_WT_KEYS else key_nr
+            subk = jax.random.fold_in(base_key, idx)
             loc_shape = (1, *spec.shape[1:])
             if k in ("fnorm", "qk_norms", "expert_scale"):
                 arr = jnp.ones(loc_shape, dtype=jnp.float32)
@@ -1218,6 +1277,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--expert-only-occupancy", type=str, default="1,4,8")
     p.add_argument("--capture-xprof", action="store_true")
     p.add_argument("--xprof-steps", type=int, default=5)
+    p.add_argument(
+        "--layout",
+        type=str,
+        default="tp",
+        choices=("tp", "dp4"),
+    )
     p.add_argument("--skip-greedy", action="store_true")
     p.add_argument("--random-weights", action="store_true")
     p.add_argument("--dry-run-cpu", action="store_true")
@@ -1856,9 +1921,13 @@ def _run_expert_only_bench(
     return results
 
 
-def _parse_row_buckets(spec: str) -> tuple[tuple[str, int, int], ...]:
+def _parse_row_buckets(
+    spec: str, *, layout: str = "tp"
+) -> tuple[tuple[str, int, int], ...]:
     """Parse `--row-buckets` into `(label, max_reqs, rows)` tuples."""
     if not spec.strip():
+        if layout == "dp4":
+            return (("r4_mr8", 1, 4), ("r16_mr16", 4, 16), ("r32_mr32", 8, 32))
         return (("r4_mr8", 1, 4), ("r16_mr16", 4, 16))
     buckets: list[tuple[str, int, int]] = []
     for raw in spec.split(","):
@@ -1922,10 +1991,22 @@ def main(argv: list[str] | None = None) -> int:
 
     backend = "cpu" if args.dry_run_cpu else "tpu"
     devs = jax.devices(backend)
-    mesh = make_ergo_tp_mesh(devs)
+    is_dp_layout = args.layout == "dp4"
+    dp_size = (
+        (min(4, max(2, len(devs) // 2)) if args.dry_run_cpu else 4)
+        if is_dp_layout
+        else 1
+    )
+    mesh = (
+        make_ergo_dp_tp_mesh(devs, dp_size=dp_size)
+        if is_dp_layout
+        else make_ergo_tp_mesh(devs)
+    )
+    tp_a = int(mesh.shape["tp"]) if is_dp_layout else mesh.size
     _log(
-        f"[init] backend={backend} total_devices={mesh.size} "
-        f"processes={jax.process_count()} random_weights={args.random_weights}"
+        f"[init] backend={backend} layout={args.layout} dp={dp_size} tp_a={tp_a} "
+        f"ep={mesh.size} processes={jax.process_count()} "
+        f"random_weights={args.random_weights}"
     )
     if jax.process_index() == 0:
         for r, d in enumerate(mesh.devices.flat):
@@ -1987,7 +2068,7 @@ def main(argv: list[str] | None = None) -> int:
         _sync_all("expert_only_done")
         return 0
 
-    row_buckets = _parse_row_buckets(args.row_buckets)
+    row_buckets = _parse_row_buckets(args.row_buckets, layout=args.layout)
     max_req_bucket = max(mq for _, mq, _ in row_buckets)
     num_pages = max(4, max_req_bucket) * args.max_seq_pages
     w_s, kv_s = _build_weight_and_kv_specs(
@@ -1997,6 +2078,7 @@ def main(argv: list[str] | None = None) -> int:
     hier = 0 if args.dry_run_cpu else args.hier
     rsag = False if args.dry_run_cpu else args.rsag
     comm_mode = "flat" if args.dry_run_cpu else args.comm_mode
+    in_spec_p = P("dp") if is_dp_layout else P()
 
     # Compile requested buckets BEFORE loading weights to fail fast.
     compile_skipped: dict[str, str] = {}
@@ -2012,7 +2094,7 @@ def main(argv: list[str] | None = None) -> int:
         pfx = f"{tag_prefix} " if tag_prefix else ""
         for label, max_reqs, rows in buckets:
             mr = max(8, max_reqs * 4)
-            tiles = _tiles_for_mr(cfg, mr, args)
+            tiles = _tiles_for_mr(cfg, mr * dp_size, args)
             step_fn = make_ergo_decode_step(
                 mesh,
                 cfg,
@@ -2031,24 +2113,29 @@ def main(argv: list[str] | None = None) -> int:
                 expert_n_tile=tiles["expert_n_tile"],
                 expert_buffer_count=int(tiles["expert_buffer_count"] or 3),
                 expert_body=args.expert_body,
+                layout=args.layout,
                 skip_comm=use_skip_comm,
                 uniform_routing=use_uniform_routing,
                 vmem_limit_mib=args.vmem_limit_mib,
             )
+            ctrl_shape = (dp_size, 3, mr) if is_dp_layout else (3, mr)
+            pt_shape = (
+                (dp_size, max_reqs, args.max_seq_pages)
+                if is_dp_layout
+                else (max_reqs, args.max_seq_pages)
+            )
             ctrl_s = jax.ShapeDtypeStruct(
-                (3, mr), jnp.int32, sharding=NamedSharding(mesh, P())
+                ctrl_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
             )
             pt_s = jax.ShapeDtypeStruct(
-                (max_reqs, args.max_seq_pages),
-                jnp.int32,
-                sharding=NamedSharding(mesh, P()),
+                pt_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
             )
             t_c0 = time.perf_counter()
             try:
                 compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
             except Exception as exc:
                 msg = str(exc)
-                if rows >= 128 and (
+                if rows * dp_size >= 128 and (
                     "vmem" in msg.lower() or "resource_exhausted" in msg.lower()
                 ):
                     key = f"{tag_prefix + '_' if tag_prefix else ''}{label}"
@@ -2061,7 +2148,7 @@ def main(argv: list[str] | None = None) -> int:
             c_info["tiles"] = tiles
             r_tok = max_reqs * 4
             ar_meta = ErgoAllReduce(
-                tp=mesh.size,
+                tp=tp_a,
                 hier=hier,
                 rsag=rsag,
                 comm_mode=comm_mode,
@@ -2070,7 +2157,7 @@ def main(argv: list[str] | None = None) -> int:
                 slot1_rows=r_tok,
                 h=cfg.hidden_size,
                 chunk_rows=ErgoAllReduce.default_chunk_rows(
-                    tp=mesh.size,
+                    tp=tp_a,
                     h=cfg.hidden_size,
                     r_tok=r_tok,
                     comm_mode=comm_mode,
@@ -2115,7 +2202,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     compiled_r4_sanity: Any = None
     if need_sanity:
-        tiles_r4 = _tiles_for_mr(cfg, 8, args)
+        tiles_r4 = _tiles_for_mr(cfg, 8 * dp_size, args)
         sanity_step_fn = make_ergo_decode_step(
             mesh,
             cfg,
@@ -2134,15 +2221,22 @@ def main(argv: list[str] | None = None) -> int:
             expert_n_tile=tiles_r4["expert_n_tile"],
             expert_buffer_count=int(tiles_r4["expert_buffer_count"] or 3),
             expert_body=args.expert_body,
+            layout=args.layout,
             skip_comm=False,
             uniform_routing=False,
             vmem_limit_mib=args.vmem_limit_mib,
         )
         ctrl_r4 = jax.ShapeDtypeStruct(
-            (3, 8), jnp.int32, sharding=NamedSharding(mesh, P())
+            (dp_size, 3, 8) if is_dp_layout else (3, 8),
+            jnp.int32,
+            sharding=NamedSharding(mesh, in_spec_p),
         )
         pt_r4 = jax.ShapeDtypeStruct(
-            (1, args.max_seq_pages), jnp.int32, sharding=NamedSharding(mesh, P())
+            (dp_size, 1, args.max_seq_pages)
+            if is_dp_layout
+            else (1, args.max_seq_pages),
+            jnp.int32,
+            sharding=NamedSharding(mesh, in_spec_p),
         )
         t_cs0 = time.perf_counter()
         compiled_r4_sanity = sanity_step_fn.lower(ctrl_r4, pt_r4, w_s, kv_s).compile()
@@ -2214,6 +2308,10 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "status": "OK" if sanity_ok else "FAILED_SANITY",
         "backend": backend,
+        "layout": args.layout,
+        "dp_size": dp_size,
+        "tp_a": tp_a,
+        "ep_size": mesh.size,
         "expert_body": args.expert_body,
         "random_weights": bool(args.random_weights),
         "tp_size": mesh.size,
@@ -2260,7 +2358,8 @@ def main(argv: list[str] | None = None) -> int:
             (f"{label}_ctx64", label, max(8, rows), max_reqs, max_reqs, 64, False)
             for label, max_reqs, rows in row_buckets
         )
-    elif args.row_buckets.strip():
+    elif args.row_buckets.strip() or is_dp_layout:
+        xprof_rows = (4, 16, 32) if is_dp_layout else (4, 16, 64)
         bench_plan = tuple(
             (
                 f"{label}_ctx1k",
@@ -2269,7 +2368,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_reqs,
                 max_reqs,
                 1024,
-                args.capture_xprof and rows in (4, 16, 64),
+                args.capture_xprof and rows in xprof_rows,
             )
             for label, max_reqs, rows in row_buckets
         )

@@ -18,6 +18,7 @@ from .kernel import make_ergo_decode_step
 from .weights import (
     load_ergo_config_from_dir,
     load_ergo_mxfp4_safetensors_sharded,
+    make_ergo_dp_tp_mesh,
     make_ergo_tp_mesh,
     pack_mxfp4_kmajor,
     prepare_ergo_weights_from_state,
@@ -30,6 +31,7 @@ __all__ = [
     "load_ergo_config_from_dir",
     "load_ergo_mxfp4_safetensors_sharded",
     "make_ergo_decode_step",
+    "make_ergo_dp_tp_mesh",
     "make_ergo_tp_mesh",
     "pack_mxfp4_kmajor",
     "prepare_ergo_weights_from_state",

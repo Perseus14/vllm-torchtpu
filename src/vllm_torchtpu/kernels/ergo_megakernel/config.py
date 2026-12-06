@@ -55,10 +55,17 @@ class ErgoMegakernelConfig:
     def is_moe_layer(self, layer_idx: int) -> bool:
         return layer_idx >= self.num_dense_blocks
 
-    def validate(self, tp_size: int, page_size: int) -> None:
-        """Validate divisibility and TPU Mosaic tiling invariants for `tp_size`."""
+    def validate(
+        self, tp_size: int, page_size: int, ep_size: int | None = None
+    ) -> None:
+        """Validate divisibility and TPU Mosaic tiling invariants."""
+        eff_ep = tp_size if ep_size is None else ep_size
         if tp_size <= 0 or (tp_size & (tp_size - 1)) != 0:
             raise ValueError(f"tp_size must be a positive power of two, got {tp_size}")
+        if eff_ep <= 0 or (eff_ep & (eff_ep - 1)) != 0 or eff_ep < tp_size:
+            raise ValueError(
+                f"ep_size ({eff_ep}) must be a power of two >= tp_size ({tp_size})"
+            )
         if self.hidden_size % 128 != 0:
             raise ValueError(
                 f"hidden_size ({self.hidden_size}) must be a multiple of 128"
@@ -101,10 +108,10 @@ class ErgoMegakernelConfig:
                 f"moe_intermediate_size ({self.moe_intermediate_size}) must be a "
                 "multiple of 128"
             )
-        if self.num_experts % tp_size != 0:
+        if self.num_experts % eff_ep != 0:
             raise ValueError(
                 f"num_experts ({self.num_experts}) must be divisible by "
-                f"ep_size={tp_size}"
+                f"ep_size={eff_ep}"
             )
         if (self.vocab_size // tp_size) % 128 != 0 or self.vocab_size % tp_size != 0:
             raise ValueError(

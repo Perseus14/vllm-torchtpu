@@ -58,6 +58,8 @@ _S_FFN_R = 7
 _S_SH_OUT_NORM = 8
 _NUM_SMALL_ROWS = 9
 
+_EXPERT_WT_KEYS = frozenset({"expert_scale", "e_up", "e_down", "e_up_s", "e_down_s"})
+
 _WT_KEYS = (
     "emb",
     "lmw",
@@ -253,20 +255,49 @@ def make_ergo_decode_step(
     skip_comm: bool = False,
     uniform_routing: bool = False,
     expert_body: str = "r5",
+    layout: str = "tp",
     vmem_limit_mib: int = 62,
 ) -> Callable[..., tuple[Any, ...]]:
-    """Build an SPMD `jit(shard_map(...))` decode/verify step for Ergo."""
-    tp = mesh.size
-    cfg.validate(tp, page_size)
+    """Build an SPMD `jit(shard_map(...))` decode/verify step for Ergo.
+
+    ``layout='tp'`` runs 1D TP=EP (`('tp',)`). ``layout='dp4'`` runs Layout D
+    (``TP_a x DP + EP`` on a 2D ``('dp', 'tp')`` mesh with per-DP ``ctrl``,
+    ``page_table``, and ``kv_caches``, in-host ``ErgoAllReduce``, and cross-host
+    Z-axis MoE row gather / reduce-scatter).
+    """
+    if layout not in ("tp", "dp4"):
+        raise ValueError(f"layout={layout!r} must be 'tp' or 'dp4'")
+    is_dp_layout = layout == "dp4"
+    if is_dp_layout:
+        if mesh.axis_names != ("dp", "tp"):
+            raise ValueError(
+                f"layout='dp4' requires 2D ('dp', 'tp') mesh, got {mesh.axis_names}"
+            )
+        dp_size = int(mesh.shape["dp"])
+        tp = int(mesh.shape["tp"])
+        ep = mesh.size
+    else:
+        if mesh.axis_names != ("tp",):
+            raise ValueError(
+                f"layout='tp' requires 1D ('tp',) mesh, got {mesh.axis_names}"
+            )
+        dp_size = 1
+        tp = mesh.size
+        ep = mesh.size
+    cfg.validate(tp, page_size, ep_size=ep)
     if T <= 0 or max_reqs <= 0:
         raise ValueError(f"T={T} and max_reqs={max_reqs} must be positive")
     if page_size < T:
         raise ValueError(f"page_size={page_size} must be >= T={T}")
     if expert_body not in ("r1", "r5"):
         raise ValueError(f"expert_body={expert_body!r} must be 'r1' or 'r5'")
+    if is_dp_layout and cfg.num_experts_per_tok > 64:
+        raise ValueError("layout='dp4' requires num_experts_per_tok <= 64")
 
     r_tok = max_reqs * T
     mr = round_up(r_tok, 8)
+    r_tok_e = dp_size * r_tok
+    mr_e = dp_size * mr
     h = cfg.hidden_size
     hd = cfg.head_dim
     nh = cfg.num_attention_heads // tp
@@ -278,7 +309,7 @@ def make_ergo_decode_step(
     i_dense_r = cfg.first_dense_intermediate_size // tp if l_dense > 0 else 128
     is_r = cfg.shared_intermediate_size // tp
     i_moe = cfg.moe_intermediate_size
-    er = cfg.num_experts // tp
+    er = cfg.num_experts // ep
     e_tot = cfg.num_experts
     topk = cfg.num_experts_per_tok
     v_r = cfg.vocab_size // tp
@@ -306,16 +337,18 @@ def make_ergo_decode_step(
     )
 
     # Tile dimensions dividing their respective matrices.
-    ck_qkv = min(h, k_tile)
-    cn_wo = min(h, n_tile)
+    # At TP_a=8 (layout='dp4'), cap non-routed wqkv/wo/sh_* tiles at 512 for VMEM.
+    nr_cap = 512 if (is_dp_layout and h >= 4096) else h
+    ck_qkv = min(h, k_tile, nr_cap)
+    cn_wo = min(h, n_tile, nr_cap)
     ck_du = min(h, k_tile)
     cn_du = min(i_dense_r, n_tile)
     ck_dd = min(i_dense_r, k_tile)
     cn_dd = min(h, n_tile)
-    ck_shu = min(h, k_tile)
+    ck_shu = min(h, k_tile, nr_cap)
     cn_shu = is_r
     ck_shd = is_r
-    cn_shd = min(h, n_tile)
+    cn_shd = min(h, n_tile, nr_cap)
     ck_rtr = min(h, k_tile)
     ck_lm = min(h, k_tile)
     cn_lm = min(v_r, n_tile)
@@ -407,7 +440,8 @@ def make_ergo_decode_step(
     logits_out_shape = (mr, v_r) if return_logits else (8, 128)
     l_moe_pad = round_up(max(1, l_moe), 8)
     row_chunk = 16 if mr % 16 == 0 else 8
-    c_tile = row_chunk
+    chunks_per_dp = mr // row_chunk
+    c_tile = 16 if mr_e % 16 == 0 else 8
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
@@ -430,7 +464,7 @@ def make_ergo_decode_step(
         ("mid_sh", pltpu.VMEM((mr, is_r), BF16)),
         ("mid_moe", pltpu.VMEM((c_tile, i_moe), BF16)),
         ("mid_dense", pltpu.VMEM((mr, i_dense_r), BF16)),
-        ("routed_acc", pltpu.VMEM((mr, h), F32)),
+        ("routed_acc", pltpu.VMEM((mr_e, h), F32)),
         ("exp_y", pltpu.VMEM((c_tile, h), F32)),
         ("fnorm_b", pltpu.VMEM((h,), F32)),
         ("pairbuf", pltpu.VMEM((mr, 128), F32)),
@@ -452,6 +486,20 @@ def make_ergo_decode_step(
         ("lm_ssem", pltpu.SemaphoreType.DMA((max(1, tp - 1),))),
         ("lm_rsem", pltpu.SemaphoreType.DMA((max(1, tp - 1),))),
     ]
+    if is_dp_layout:
+        scr_desc.extend(
+            [
+                ("z_tk_send", pltpu.VMEM((mr, 128), F32)),
+                ("z_g_x_recv", pltpu.VMEM((dp_size, mr, h), BF16)),
+                ("z_g_tk_recv", pltpu.VMEM((dp_size, mr, 128), F32)),
+                ("z_rs_send", pltpu.VMEM((dp_size, mr, h), BF16)),
+                ("z_rs_recv", pltpu.VMEM((dp_size, mr, h), BF16)),
+                ("zg_ssem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1), 2))),
+                ("zg_rsem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1), 2))),
+                ("zrs_ssem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1),))),
+                ("zrs_rsem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1),))),
+            ]
+        )
     if return_logits:
         scr_desc.append(("lg_chunk", pltpu.VMEM((mr, cn_lm), F32)))
     if use_pool_alias:
@@ -523,8 +571,21 @@ def make_ergo_decode_step(
         if hits_out_ref is not None:
             hits_out_ref[...] = jnp.zeros((l_moe_pad, 128), I32)
 
-        me = lax.axis_index("tp") if tp > 1 else jnp.int32(0)
-        ar = ar_engine.bind(scr, me)
+        if is_dp_layout:
+            dp_idx: Any = lax.axis_index("dp") if dp_size > 1 else jnp.int32(0)
+            me = lax.axis_index("tp") if tp > 1 else jnp.int32(0)
+            ep_me = dp_idx * tp + me
+        else:
+            dp_idx = None
+            me = lax.axis_index("tp") if tp > 1 else jnp.int32(0)
+            ep_me = me
+
+        def _dev_id(peer_tp: Any) -> tuple[Any, ...]:
+            if dp_idx is None:
+                return (peer_tp,)
+            return (dp_idx, peer_tp)
+
+        ar = ar_engine.bind(scr, me, dp_idx=dp_idx)
         ri = lax.broadcasted_iota(I32, (hd, hd), 0)
         ci = lax.broadcasted_iota(I32, (hd, hd), 1)
         scr["rot_swap"][...] = jnp.where(
@@ -579,16 +640,30 @@ def make_ergo_decode_step(
         pltpu.make_async_copy(
             w["qk_norms"].at[0], scr["qkn"].at[0], scr["fn_sem"].at[2]
         ).start()
-        if tp > 1 and not skip_comm:
+        if ep > 1 and not skip_comm:
             barrier = pltpu.get_barrier_semaphore()
-            for off in range(1, tp):
-                pl.semaphore_signal(
-                    barrier,
-                    1,
-                    device_id=(me ^ off,),
-                    device_id_type=pl.DeviceIdType.MESH,
-                )
-            pl.semaphore_wait(barrier, tp - 1)
+            if is_dp_layout:
+                assert dp_idx is not None
+                for d_off in range(dp_size):
+                    for t_off in range(tp):
+                        if d_off == 0 and t_off == 0:
+                            continue
+                        pl.semaphore_signal(
+                            barrier,
+                            1,
+                            device_id=(dp_idx ^ d_off, me ^ t_off),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        )
+                pl.semaphore_wait(barrier, dp_size * tp - 1)
+            else:
+                for off in range(1, tp):
+                    pl.semaphore_signal(
+                        barrier,
+                        1,
+                        device_id=(me ^ off,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                pl.semaphore_wait(barrier, tp - 1)
 
         du_w_ref = (
             pool_alias.view(
@@ -1300,8 +1375,50 @@ def make_ergo_decode_step(
                 sm_slot[_S_FFN_R],
             )
 
-        tril_dot_rows = max(128, mr)
+        tril_dot_rows = max(128, mr_e)
         tril_bf = jnp.tril(jnp.ones((tril_dot_rows, tril_dot_rows), BF16))
+        n_e_chunks = mr_e // row_chunk
+
+        def _zg_descs() -> list[Any]:
+            assert dp_idx is not None
+            descs: list[Any] = []
+            for dx in range(1, dp_size):
+                peer = (dp_idx ^ dx, me)
+                descs.append(
+                    pltpu.make_async_remote_copy(
+                        src_ref=scr["x_work"],
+                        dst_ref=scr["z_g_x_recv"].at[dp_idx],
+                        send_sem=scr["zg_ssem"].at[dx - 1, 0],
+                        recv_sem=scr["zg_rsem"].at[dx - 1, 0],
+                        device_id=peer,
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                )
+                descs.append(
+                    pltpu.make_async_remote_copy(
+                        src_ref=scr["z_tk_send"],
+                        dst_ref=scr["z_g_tk_recv"].at[dp_idx],
+                        send_sem=scr["zg_ssem"].at[dx - 1, 1],
+                        recv_sem=scr["zg_rsem"].at[dx - 1, 1],
+                        device_id=peer,
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                )
+            return descs
+
+        def _zrs_descs() -> list[Any]:
+            assert dp_idx is not None
+            return [
+                pltpu.make_async_remote_copy(
+                    src_ref=scr["z_rs_send"].at[dp_idx ^ dx],
+                    dst_ref=scr["z_rs_recv"].at[dp_idx],
+                    send_sem=scr["zrs_ssem"].at[dx - 1],
+                    recv_sem=scr["zrs_rsem"].at[dx - 1],
+                    device_id=(dp_idx ^ dx, me),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                for dx in range(1, dp_size)
+            ]
 
         def _run_moe_ffn(mi: Any, slot: int) -> None:
             sm_slot = scr["smalls"][slot]
@@ -1358,10 +1475,11 @@ def make_ergo_decode_step(
                 rtr_live = jnp.abs(
                     jnp.sum(rtr_logits) + jnp.sum(scr["rbias"][slot])
                 ) >= jnp.float32(0.0)
-                g_idx = lax.broadcasted_iota(
-                    I32, (mr, topk), 0
+                row_base = (dp_idx * mr) if dp_idx is not None else 0
+                g_idx = (
+                    lax.broadcasted_iota(I32, (mr, topk), 0) + row_base
                 ) * topk + lax.broadcasted_iota(I32, (mr, topk), 1)
-                uni_ids = (g_idx % tp) * er + ((g_idx // tp) % er)
+                uni_ids = (g_idx % ep) * er + ((g_idx // ep) % er)
                 topk_ids = jnp.where(rtr_live, uni_ids, jnp.int32(0))
                 topk_w = jnp.where(
                     lax.broadcast_in_dim(q_active_f, (mr, topk), (0,)) > 0.0,
@@ -1395,9 +1513,43 @@ def make_ergo_decode_step(
                 )
                 topk_w = round_bf16(topk_w)
 
+            # 2b. Layout D Z-gather: exchange [mr, h] hidden states + topk across DP.
+            if is_dp_layout:
+                assert dp_idx is not None
+                tk_pad = jnp.concatenate(
+                    [
+                        topk_ids.astype(F32),
+                        jnp.zeros((mr, 64 - topk), F32),
+                        topk_w,
+                        jnp.zeros((mr, 64 - topk), F32),
+                    ],
+                    axis=1,
+                )
+                scr["z_tk_send"][...] = tk_pad
+                if skip_comm or dp_size == 1:
+                    for d_i in range(dp_size):
+                        scr["z_g_x_recv"][d_i] = scr["x_work"][...]
+                        scr["z_g_tk_recv"][d_i] = tk_pad
+                else:
+                    scr["z_g_x_recv"][dp_idx] = scr["x_work"][...]
+                    scr["z_g_tk_recv"][dp_idx] = tk_pad
+                    zg_descs = _zg_descs()
+                    for d in zg_descs:
+                        d.start()
+                    for d in zg_descs:
+                        d.wait_recv()
+                tk_all = jnp.concatenate(
+                    [scr["z_g_tk_recv"][d_i] for d_i in range(dp_size)], axis=0
+                )
+                topk_ids_e = tk_all[:, :topk].astype(I32)
+                topk_w_e = tk_all[:, 64 : 64 + topk]
+            else:
+                topk_ids_e = topk_ids
+                topk_w_e = topk_w
+
             # 3. EP-local routed experts (`e_loc in 0..er-1`).
-            scr["routed_acc"][...] = jnp.zeros((mr, h), F32)
-            e_base = me * er
+            scr["routed_acc"][...] = jnp.zeros((mr_e, h), F32)
+            e_base = ep_me * er
 
             def _expert_gemm_kn(
                 x_in_mat: jax.Array,
@@ -1593,9 +1745,23 @@ def make_ergo_decode_step(
                     )
                 return None
 
+            def _read_expert_x_chunk(ci: Any) -> jax.Array:
+                if is_dp_layout:
+                    if chunks_per_dp == 1:
+                        return scr["z_g_x_recv"][ci]
+                    d_i = ci // chunks_per_dp
+                    sub_off = pl.multiple_of(
+                        (ci % chunks_per_dp) * row_chunk, row_chunk
+                    )
+                    return scr["z_g_x_recv"].at[d_i, pl.ds(sub_off, row_chunk)][...]
+                if mr == row_chunk:
+                    return scr["x_work"][...]
+                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                return scr["x_work"].at[pl.ds(r0_c, row_chunk)][...]
+
             def _expert_step(e_loc: Any, hit_acc: Any) -> Any:
                 g_e = e_base + e_loc
-                tok_w_1d = jnp.sum(jnp.where(topk_ids == g_e, topk_w, 0.0), axis=1)
+                tok_w_1d = jnp.sum(jnp.where(topk_ids_e == g_e, topk_w_e, 0.0), axis=1)
                 active_mask = tok_w_1d > 0.0
                 is_hit = jnp.max(tok_w_1d) > 0.0
                 c_act = jnp.sum(active_mask.astype(I32))
@@ -1609,20 +1775,20 @@ def make_ergo_decode_step(
                     act_bf = active_mask.astype(BF16)
                     act_pad = (
                         act_bf
-                        if mr == tril_dot_rows
-                        else jnp.pad(act_bf, (0, tril_dot_rows - mr))
+                        if mr_e == tril_dot_rows
+                        else jnp.pad(act_bf, (0, tril_dot_rows - mr_e))
                     )
                     pref_all = (
                         jnp.dot(
                             tril_bf,
                             jnp.broadcast_to(act_pad[:, None], (tril_dot_rows, 128)),
                             preferred_element_type=F32,
-                        )[:mr, 0].astype(I32)
+                        )[:mr_e, 0].astype(I32)
                         - 1
                     )
                     n_passes = (c_act + c_tile - 1) // c_tile
-                    mr_col_iota = lax.broadcasted_iota(I32, (row_chunk, mr), 1)
-                    rc_row_iota = lax.broadcasted_iota(I32, (row_chunk, mr), 0)
+                    mr_col_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 1)
+                    rc_row_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 0)
                     g_slot_iota = lax.broadcasted_iota(I32, (c_tile, row_chunk), 0)
                     s_slot_iota = lax.broadcasted_iota(I32, (row_chunk, c_tile), 1)
                     active_i32 = active_mask.astype(I32)
@@ -1648,14 +1814,14 @@ def make_ergo_decode_step(
                                 BF16(1.0),
                                 BF16(0.0),
                             )
-                            x_blk = scr["x_work"].at[pl.ds(r0_c, row_chunk)][...]
+                            x_blk = _read_expert_x_chunk(ci)
                             return acc_x + jnp.dot(
                                 p_blk, x_blk, preferred_element_type=F32
                             )
 
                         x_c = lax.fori_loop(
                             0,
-                            n_row_chunks,
+                            n_e_chunks,
                             _gather_chunk,
                             jnp.zeros((c_tile, h), F32),
                         ).astype(BF16)
@@ -1733,7 +1899,7 @@ def make_ergo_decode_step(
                             )
                             return None
 
-                        lax.fori_loop(0, n_row_chunks, _scatter_chunk, None)
+                        lax.fori_loop(0, n_e_chunks, _scatter_chunk, None)
                         return None
 
                     lax.fori_loop(0, n_passes, _pass_body, None)
@@ -1744,24 +1910,21 @@ def make_ergo_decode_step(
                         scr["exp_s"].at[0],
                         scr["exps_sem"].at[0],
                     ).start()
-                    idx_2d = lax.broadcasted_iota(I32, (mr, 1), 0)
+                    idx_2d = lax.broadcasted_iota(I32, (mr_e, 1), 0)
                     am_2d = active_mask[:, None]
                     idx8 = lax.broadcasted_iota(I32, (8, 1), 0)
                     idx_rb = lax.broadcasted_iota(I32, (row_chunk, 1), 0)
-                    i0 = jnp.min(jnp.where(am_2d, idx_2d, mr))
+                    i0 = jnp.min(jnp.where(am_2d, idx_2d, mr_e))
+                    ci0 = i0 // row_chunk
                     blk0 = (
                         0
-                        if mr == row_chunk
-                        else pl.multiple_of((i0 // row_chunk) * row_chunk, row_chunk)
+                        if mr_e == row_chunk
+                        else pl.multiple_of(ci0 * row_chunk, row_chunk)
                     )
                     sub0 = idx_rb == (i0 % row_chunk)
                     row0_2d = idx_2d == i0
                     tok_w_2d = tok_w_1d[:, None]
-                    xw_blk0 = (
-                        scr["x_work"][...]
-                        if mr == row_chunk
-                        else scr["x_work"].at[pl.ds(blk0, row_chunk)][...]
-                    )
+                    xw_blk0 = _read_expert_x_chunk(ci0)
                     if compact_rows == 1:
                         x_c = jnp.sum(
                             jnp.where(sub0, xw_blk0.astype(F32), 0.0),
@@ -1774,20 +1937,15 @@ def make_ergo_decode_step(
                         row1_2d = row0_2d
                     else:
                         i1 = jnp.max(jnp.where(am_2d, idx_2d, -1))
+                        ci1 = i1 // row_chunk
                         blk1 = (
                             0
-                            if mr == row_chunk
-                            else pl.multiple_of(
-                                (i1 // row_chunk) * row_chunk, row_chunk
-                            )
+                            if mr_e == row_chunk
+                            else pl.multiple_of(ci1 * row_chunk, row_chunk)
                         )
                         sub1 = idx_rb == (i1 % row_chunk)
                         row1_2d = idx_2d == i1
-                        xw_blk1 = (
-                            scr["x_work"][...]
-                            if mr == row_chunk
-                            else scr["x_work"].at[pl.ds(blk1, row_chunk)][...]
-                        )
+                        xw_blk1 = _read_expert_x_chunk(ci1)
                         x0 = jnp.sum(
                             jnp.where(sub0, xw_blk0.astype(F32), 0.0),
                             axis=0,
@@ -1856,7 +2014,7 @@ def make_ergo_decode_step(
                     if compact_rows == 1:
                         y_norm_0 = _rmsnorm_f32(y0, scr["exp_s"][0], eps).astype(BF16)
                         w0 = jnp.sum(jnp.where(row0_2d, tok_w_2d, 0.0))
-                        if mr == row_chunk:
+                        if mr_e == row_chunk:
                             scr["routed_acc"][...] = scr["routed_acc"][...] + jnp.where(
                                 sub0,
                                 y_norm_0.astype(F32) * w0,
@@ -1896,7 +2054,7 @@ def make_ergo_decode_step(
                             )
                             * w1
                         )
-                        if mr == row_chunk:
+                        if mr_e == row_chunk:
                             scr["routed_acc"][...] = scr["routed_acc"][...] + jnp.where(
                                 sub0, y0_w, jnp.where(sub1, y1_w, 0.0)
                             )
@@ -1919,9 +2077,9 @@ def make_ergo_decode_step(
                 @pl.when(is_hit)
                 def _run_local_expert():
                     if is_mxfp4 and expert_body == "r5":
-                        if r_tok == 1:
+                        if r_tok_e == 1:
                             _run_compact_r5(1)
-                        elif r_tok == 2:
+                        elif r_tok_e == 2:
                             lax.cond(
                                 c_act == 1,
                                 lambda: _run_compact_r5(1),
@@ -1965,14 +2123,86 @@ def make_ergo_decode_step(
                 def _next_lm():
                     _prefetch_lmw()
 
-            def _round_routed_to_xwork(ci: Any, _: Any) -> None:
-                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = (
-                    scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...].astype(BF16)
-                )
-                return None
+            if is_dp_layout:
+                assert dp_idx is not None
+                if dp_size > 1 and not skip_comm:
+                    for d in _zg_descs():
+                        d.wait_send()
 
-            lax.fori_loop(0, n_row_chunks, _round_routed_to_xwork, None)
+                    @pl.when(mi > 0)
+                    def _wait_prev_z_rs():
+                        for d in _zrs_descs():
+                            d.wait_send()
+
+                for d_i in range(dp_size):
+
+                    def _pack_rs_chunk(ci: Any, _: Any, d_i: int = d_i) -> None:
+                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                        r0_acc = pl.multiple_of(d_i * mr + ci * row_chunk, row_chunk)
+                        blk_bf = (
+                            scr["routed_acc"]
+                            .at[pl.ds(r0_acc, row_chunk)][...]
+                            .astype(BF16)
+                        )
+                        if mr == row_chunk:
+                            scr["z_rs_send"][d_i] = blk_bf
+                        else:
+                            scr["z_rs_send"].at[d_i, pl.ds(r0_c, row_chunk)][...] = (
+                                blk_bf
+                            )
+                        return None
+
+                    lax.fori_loop(0, n_row_chunks, _pack_rs_chunk, None)
+
+                if skip_comm or dp_size == 1:
+                    if mr == row_chunk:
+                        scr["x_work"][...] = scr["z_rs_send"][dp_idx]
+                    else:
+
+                        def _copy_local_rs(ci: Any, _: Any) -> None:
+                            r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                            scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = scr[
+                                "z_rs_send"
+                            ].at[dp_idx, pl.ds(r0_c, row_chunk)][...]
+                            return None
+
+                        lax.fori_loop(0, n_row_chunks, _copy_local_rs, None)
+                else:
+                    scr["z_rs_recv"][dp_idx] = scr["z_rs_send"][dp_idx]
+                    zrs_descs = _zrs_descs()
+                    for d in zrs_descs:
+                        d.start()
+                    for d in zrs_descs:
+                        d.wait_recv()
+
+                    def _sum_rs_chunk(ci: Any, _: Any) -> None:
+                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                        acc_rs = jnp.zeros((row_chunk, h), F32)
+                        for d_i in range(dp_size):
+                            if mr == row_chunk:
+                                blk = scr["z_rs_recv"][d_i]
+                            else:
+                                blk = scr["z_rs_recv"].at[d_i, pl.ds(r0_c, row_chunk)][
+                                    ...
+                                ]
+                            acc_rs = acc_rs + blk.astype(F32)
+                        scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = acc_rs.astype(
+                            BF16
+                        )
+                        return None
+
+                    lax.fori_loop(0, n_row_chunks, _sum_rs_chunk, None)
+            else:
+
+                def _round_routed_to_xwork(ci: Any, _: Any) -> None:
+                    r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                    scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = (
+                        scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...].astype(BF16)
+                    )
+                    return None
+
+                lax.fori_loop(0, n_row_chunks, _round_routed_to_xwork, None)
+
             comb_sum = ar.allreduce(
                 0,
                 jnp.concatenate(
@@ -2085,6 +2315,9 @@ def make_ergo_decode_step(
                 scr["kv_wr_sem"].at[d_li % 2],
             ).wait()
 
+        if is_dp_layout and l_moe > 0 and dp_size > 1 and not skip_comm:
+            for d in _zrs_descs():
+                d.wait_send()
         ar.drain_sends()
 
         # Final RMSNorm + LM Head + greedy argmax across vocab shards.
@@ -2159,7 +2392,7 @@ def make_ergo_decode_step(
                     dst_ref=scr["pairs"].at[me],
                     send_sem=scr["lm_ssem"].at[off - 1],
                     recv_sem=scr["lm_rsem"].at[off - 1],
-                    device_id=(me ^ off,),
+                    device_id=_dev_id(me ^ off),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
                 for off in range(1, tp)
@@ -2305,7 +2538,7 @@ def make_ergo_decode_step(
             out_specs=out_specs_pallas,
             scratch_shapes=scr_specs,
             compiler_params=pltpu.CompilerParams(
-                collective_id=0 if (tp > 1 and not skip_comm) else None,
+                collective_id=0 if (ep > 1 and not skip_comm) else None,
                 vmem_limit_bytes=vmem_limit_mib * 1024**2,
                 disable_bounds_checks=True,
                 shape_invariant_numerics=True,
@@ -2343,17 +2576,29 @@ def make_ergo_decode_step(
             )
         return tok[None], kv_updated, aux_out[None], lg[None]
 
-    in_shard_specs = (
-        P(),
-        P(),
-        {k: P("tp") for k in _WT_KEYS},
-        P("tp"),
-    )
-    out_shard_specs: tuple[Any, ...] = (
-        (P("tp"), P("tp"), P("tp"), P("tp"), P("tp"))
-        if return_expert_hits
-        else (P("tp"), P("tp"), P("tp"), P("tp"))
-    )
+    if is_dp_layout:
+        in_shard_specs: tuple[Any, ...] = (
+            P("dp"),
+            P("dp"),
+            {k: P(("dp", "tp")) if k in _EXPERT_WT_KEYS else P("tp") for k in _WT_KEYS},
+            P(("dp", "tp")),
+        )
+        dp_tp_spec = P(("dp", "tp"))
+        out_shard_specs: tuple[Any, ...] = (dp_tp_spec,) * (
+            5 if return_expert_hits else 4
+        )
+    else:
+        in_shard_specs = (
+            P(),
+            P(),
+            {k: P("tp") for k in _WT_KEYS},
+            P("tp"),
+        )
+        out_shard_specs = (
+            (P("tp"), P("tp"), P("tp"), P("tp"), P("tp"))
+            if return_expert_hits
+            else (P("tp"), P("tp"), P("tp"), P("tp"))
+        )
     step_sharded = jax.shard_map(
         _run_per_rank,
         mesh=mesh,
