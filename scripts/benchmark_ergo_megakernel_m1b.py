@@ -322,6 +322,34 @@ def summarize_step_times_ms(times_ms: list[float]) -> dict[str, float]:
     }
 
 
+def _summarize_expert_hits(hits_arr: jax.Array) -> dict[str, Any]:
+    """Gather `(tp, l_moe)` local hit counts and compute own vs busiest stats."""
+    hits = (
+        np.asarray(multihost_utils.process_allgather(hits_arr, tiled=True))
+        if jax.process_count() > 1
+        else np.asarray(hits_arr)
+    )
+    own_sum = hits.sum(axis=1)
+    layer_mean = hits.mean(axis=0)
+    layer_max = hits.max(axis=0)
+    mean_sum = float(layer_mean.sum())
+    max_sum = float(layer_max.sum())
+    return {
+        "tp": int(hits.shape[0]),
+        "l_moe": int(hits.shape[1]),
+        "own_sum_min": float(own_sum.min()),
+        "own_sum_mean": float(own_sum.mean()),
+        "own_sum_max": float(own_sum.max()),
+        "per_layer_own_mean_sum": mean_sum,
+        "per_layer_busiest_max_sum": max_sum,
+        "per_layer_own_mean": float(layer_mean.mean()),
+        "per_layer_busiest_mean": float(layer_max.mean()),
+        "skew_ratio": float(max_sum / max(mean_sum, 1e-9)),
+        "per_layer_busiest_max": [int(x) for x in layer_max],
+        "per_layer_own_mean_by_layer": [round(float(x), 3) for x in layer_mean],
+    }
+
+
 def _run_greedy_sanity(
     mesh: Mesh,
     cfg: ErgoMegakernelConfig,
@@ -330,6 +358,7 @@ def _run_greedy_sanity(
     tokenizer_path: str,
     prompts: list[dict[str, str]],
     *,
+    num_pages: int,
     max_seq_pages: int,
     page_size: int,
     greedy_tokens: int,
@@ -341,7 +370,6 @@ def _run_greedy_sanity(
     rep_sharding = NamedSharding(mesh, P())
     mr = 8
     t_step = 4
-    num_pages = 4 * max_seq_pages
     kv_caches = _allocate_kv_caches(
         mesh, cfg, num_pages=num_pages, page_size=page_size, seed_scale=0.0, seed=0
     )
@@ -373,9 +401,8 @@ def _run_greedy_sanity(
             ctrl_np[0, :valid] = chunk
             ctrl_np[1, :valid] = np.arange(off, off + valid, dtype=np.int32)
             ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
-            tok_arr, kv_caches, aux_arr, _lg = compiled_r4(
-                ctrl_dev, pt_dev, weights, kv_caches
-            )
+            res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
+            tok_arr, kv_caches, aux_arr = res[0], res[1], res[2]
             jax.block_until_ready((tok_arr, kv_caches, aux_arr))
             ctrl_dev.delete()
             if not _check_aux_finite_global(aux_arr):
@@ -397,9 +424,8 @@ def _run_greedy_sanity(
                     ctrl_np[0, 0] = next_id
                     ctrl_np[1, 0] = pos
                     ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
-                    tok_arr, kv_caches, aux_arr, _lg = compiled_r4(
-                        ctrl_dev, pt_dev, weights, kv_caches
-                    )
+                    res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
+                    tok_arr, kv_caches, aux_arr = res[0], res[1], res[2]
                     jax.block_until_ready((tok_arr, kv_caches, aux_arr))
                     ctrl_dev.delete()
                     if not _check_aux_finite_global(aux_arr):
@@ -478,7 +504,7 @@ def _run_bench_case(
     """Time `bench_steps` discrete Python-dispatched kernel calls with sync."""
     if warmup_steps < 1 or bench_steps < 1:
         raise ValueError("warmup_steps and bench_steps must be >= 1")
-    num_pages = 4 * max_seq_pages
+    num_pages = int(kv_caches.shape[2])
     kv_caches.delete()
     gc.collect()
     kv_caches = _allocate_kv_caches(
@@ -497,11 +523,11 @@ def _run_bench_case(
     n_rot = len(ctrls)
     tok = None
     aux = None
+    hits_arr = None
 
     for w_idx in range(warmup_steps):
-        tok, kv_caches, aux, _lg = compiled(
-            ctrls[w_idx % n_rot], pt_dev, weights, kv_caches
-        )
+        res = compiled(ctrls[w_idx % n_rot], pt_dev, weights, kv_caches)
+        tok, kv_caches, aux = res[0], res[1], res[2]
     assert tok is not None and aux is not None
     jax.block_until_ready((tok, kv_caches, aux))
     _sync_all(f"pre_{tag}")
@@ -510,14 +536,17 @@ def _run_bench_case(
     for s_idx in range(bench_steps):
         ctrl_i = ctrls[s_idx % n_rot]
         t0 = time.perf_counter()
-        tok, kv_caches, aux, _lg = compiled(ctrl_i, pt_dev, weights, kv_caches)
+        res = compiled(ctrl_i, pt_dev, weights, kv_caches)
+        tok, kv_caches, aux = res[0], res[1], res[2]
+        if len(res) >= 5:
+            hits_arr = res[4]
         jax.block_until_ready((tok, kv_caches, aux))
         t1 = time.perf_counter()
         times_ms.append((t1 - t0) * 1000.0)
 
     _sync_all(f"post_{tag}")
     finite_ok = _check_aux_finite_global(aux)
-    stats = summarize_step_times_ms(times_ms)
+    stats: dict[str, Any] = summarize_step_times_ms(times_ms)
     stats["ctx_base"] = float(ctx_base)
     stats["active_tokens"] = float(active_reqs * t_step)
     stats["mr"] = float(mr)
@@ -532,6 +561,15 @@ def _run_bench_case(
         f"vs_r9_verify(20.24ms)={stats['speedup_vs_r9_verify_p50']:.2f}x | "
         f"finite={finite_ok}"
     )
+    if hits_arr is not None:
+        eh = _summarize_expert_hits(hits_arr)
+        stats["expert_hits"] = eh
+        _log(
+            f"[hits] {tag}: own_sum(min/mean/max)="
+            f"{eh['own_sum_min']:.0f}/{eh['own_sum_mean']:.1f}/{eh['own_sum_max']:.0f} "
+            f"| per_layer_busiest_sum={eh['per_layer_busiest_max_sum']:.0f} "
+            f"| skew={eh['skew_ratio']:.2f}x"
+        )
 
     if xprof_dir is not None:
         os.makedirs(xprof_dir, exist_ok=True)
@@ -544,9 +582,8 @@ def _run_bench_case(
             _sync_all(f"xprof_started_{tag}")
             for x_idx in range(xprof_steps):
                 with jax.profiler.StepTraceAnnotation("ergo_mk_step", step_num=x_idx):
-                    tok, kv_caches, aux, _lg = compiled(
-                        ctrls[x_idx % n_rot], pt_dev, weights, kv_caches
-                    )
+                    res_x = compiled(ctrls[x_idx % n_rot], pt_dev, weights, kv_caches)
+                    tok, kv_caches, aux = res_x[0], res_x[1], res_x[2]
                     jax.block_until_ready((tok, kv_caches, aux))
             _sync_all(f"xprof_done_{tag}")
             if started:
@@ -765,6 +802,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-comm", action="store_true")
     p.add_argument("--uniform-routing", action="store_true")
     p.add_argument("--comm-ablation", action="store_true")
+    p.add_argument("--row-buckets", type=str, default="")
     p.add_argument("--max-seq-pages", type=int, default=72)
     p.add_argument("--page-size", type=int, default=128)
     p.add_argument("--vmem-limit-mib", type=int, default=62)
@@ -1264,6 +1302,63 @@ def _run_expert_only_bench(
     return results
 
 
+def _parse_row_buckets(spec: str) -> tuple[tuple[str, int, int], ...]:
+    """Parse `--row-buckets` into `(label, max_reqs, rows)` tuples."""
+    if not spec.strip():
+        return (("r4_mr8", 1, 4), ("r16_mr16", 4, 16))
+    buckets: list[tuple[str, int, int]] = []
+    for raw in spec.split(","):
+        s = raw.strip()
+        if not s:
+            continue
+        rows = int(s)
+        if rows <= 0 or rows % 4 != 0:
+            raise ValueError(
+                f"--row-buckets {rows} must be positive and divisible by 4"
+            )
+        max_reqs = rows // 4
+        mr = max(8, rows)
+        buckets.append((f"r{rows}_mr{mr}", max_reqs, rows))
+    if not buckets:
+        raise ValueError("--row-buckets produced no valid buckets")
+    return tuple(buckets)
+
+
+def _tiles_for_mr(
+    cfg: ErgoMegakernelConfig, mr: int, args: argparse.Namespace
+) -> dict[str, int | None]:
+    """Select minimal VMEM tile parameters that fit `mr` within 62 MiB."""
+    base_k = min(args.k_tile, cfg.hidden_size, cfg.moe_intermediate_size)
+    base_n = min(args.n_tile, cfg.hidden_size, cfg.moe_intermediate_size)
+    tiles: dict[str, int | None] = {
+        "k_tile": base_k,
+        "n_tile": base_n,
+        "expert_k_tile": args.expert_k_tile,
+        "expert_n_tile": args.expert_n_tile,
+        "expert_buffer_count": args.expert_buffer_count,
+    }
+    if (
+        cfg.quantization == "mxfp4"
+        and cfg.hidden_size >= 4096
+        and cfg.moe_intermediate_size >= 4096
+        and args.expert_k_tile is None
+        and args.expert_n_tile is None
+    ):
+        if mr >= 128:
+            tiles["k_tile"] = min(base_k, 256)
+            tiles["n_tile"] = min(base_n, 256)
+            tiles["expert_k_tile"] = 1024
+            tiles["expert_n_tile"] = 256
+            tiles["expert_buffer_count"] = min(args.expert_buffer_count, 1)
+        elif mr >= 64:
+            tiles["expert_k_tile"] = 4096
+            tiles["expert_n_tile"] = 512
+            tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
+        elif mr >= 32:
+            tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
+    return tiles
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -1310,7 +1405,9 @@ def main(argv: list[str] | None = None) -> int:
             "or --dry-run-cpu"
         )
 
-    num_pages = 4 * args.max_seq_pages
+    row_buckets = _parse_row_buckets(args.row_buckets)
+    max_req_bucket = max(mq for _, mq, _ in row_buckets)
+    num_pages = max(4, max_req_bucket) * args.max_seq_pages
     w_s, kv_s = _build_weight_and_kv_specs(
         mesh, cfg, num_pages=num_pages, page_size=args.page_size
     )
@@ -1347,16 +1444,22 @@ def main(argv: list[str] | None = None) -> int:
     hier = 0 if args.dry_run_cpu else args.hier
     rsag = False if args.dry_run_cpu else args.rsag
     comm_mode = "flat" if args.dry_run_cpu else args.comm_mode
-    k_tile = min(args.k_tile, cfg.hidden_size, cfg.moe_intermediate_size)
-    n_tile = min(args.n_tile, cfg.hidden_size, cfg.moe_intermediate_size)
 
-    # Compile both buckets BEFORE loading weights so any compile failure exits fast.
+    # Compile requested buckets BEFORE loading weights to fail fast.
+    compile_skipped: dict[str, str] = {}
+
     def _compile_buckets(
-        *, use_skip_comm: bool, use_uniform_routing: bool, tag_prefix: str = ""
+        *,
+        use_skip_comm: bool,
+        use_uniform_routing: bool,
+        buckets: tuple[tuple[str, int, int], ...] = row_buckets,
+        tag_prefix: str = "",
     ) -> dict[str, tuple[Any, float, dict[str, Any]]]:
         out: dict[str, tuple[Any, float, dict[str, Any]]] = {}
-        for label, max_reqs in (("r4_mr8", 1), ("r16_mr16", 4)):
+        pfx = f"{tag_prefix} " if tag_prefix else ""
+        for label, max_reqs, rows in buckets:
             mr = max(8, max_reqs * 4)
+            tiles = _tiles_for_mr(cfg, mr, args)
             step_fn = make_ergo_decode_step(
                 mesh,
                 cfg,
@@ -1368,11 +1471,12 @@ def main(argv: list[str] | None = None) -> int:
                 comm_mode=comm_mode,
                 interpret=interpret,
                 return_logits=False,
-                k_tile=k_tile,
-                n_tile=n_tile,
-                expert_k_tile=args.expert_k_tile,
-                expert_n_tile=args.expert_n_tile,
-                expert_buffer_count=args.expert_buffer_count,
+                return_expert_hits=True,
+                k_tile=int(tiles["k_tile"] or 1024),
+                n_tile=int(tiles["n_tile"] or 1024),
+                expert_k_tile=tiles["expert_k_tile"],
+                expert_n_tile=tiles["expert_n_tile"],
+                expert_buffer_count=int(tiles["expert_buffer_count"] or 3),
                 skip_comm=use_skip_comm,
                 uniform_routing=use_uniform_routing,
                 vmem_limit_mib=args.vmem_limit_mib,
@@ -1386,9 +1490,21 @@ def main(argv: list[str] | None = None) -> int:
                 sharding=NamedSharding(mesh, P()),
             )
             t_c0 = time.perf_counter()
-            compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+            try:
+                compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+            except Exception as exc:
+                msg = str(exc)
+                if rows >= 128 and (
+                    "vmem" in msg.lower() or "resource_exhausted" in msg.lower()
+                ):
+                    key = f"{tag_prefix + '_' if tag_prefix else ''}{label}"
+                    compile_skipped[key] = msg[:500]
+                    _log(f"[compile] SKIP {pfx}{label} (vmem_oom): {msg[:300]}")
+                    continue
+                raise
             compile_s = time.perf_counter() - t_c0
             c_info = _extract_compile_info(compiled)
+            c_info["tiles"] = tiles
             r_tok = max_reqs * 4
             ar_meta = ErgoAllReduce(
                 tp=mesh.size,
@@ -1412,7 +1528,6 @@ def main(argv: list[str] | None = None) -> int:
                 for sp in ar_meta.slot_specs.values()
             ]
             out[label] = (compiled, compile_s, c_info)
-            pfx = f"{tag_prefix} " if tag_prefix else ""
             _log(
                 f"[compile] {pfx}{label}: {compile_s:.2f}s | info={json.dumps(c_info)}"
             )
@@ -1477,6 +1592,7 @@ def main(argv: list[str] | None = None) -> int:
             compiled_r4,
             tokenizer_path,
             prompts,
+            num_pages=num_pages,
             max_seq_pages=args.max_seq_pages,
             page_size=args.page_size,
             greedy_tokens=args.greedy_tokens,
@@ -1496,6 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
             label: {"compile_s": c_s, **c_info}
             for label, (_, c_s, c_info) in compiled_cases.items()
         },
+        "compile_skipped": compile_skipped,
         "hbm": {
             "pre_load": hbm_pre,
             "post_compile": hbm_post_compile,
@@ -1524,9 +1641,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.dry_run_cpu:
-        bench_plan = (
-            ("r4_mr8_ctx64", "r4_mr8", 8, 1, 1, 64, False),
-            ("r16_mr16_ctx64", "r16_mr16", 16, 4, 4, 64, False),
+        bench_plan = tuple(
+            (f"{label}_ctx64", label, max(8, rows), max_reqs, max_reqs, 64, False)
+            for label, max_reqs, rows in row_buckets
+        )
+    elif args.row_buckets.strip():
+        bench_plan = tuple(
+            (
+                f"{label}_ctx1k",
+                label,
+                max(8, rows),
+                max_reqs,
+                max_reqs,
+                1024,
+                args.capture_xprof and rows in (4, 16, 64),
+            )
+            for label, max_reqs, rows in row_buckets
         )
     else:
         bench_plan = (
@@ -1538,6 +1668,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     for tag, ckey, mr, active_reqs, max_reqs, ctx_base, do_xprof in bench_plan:
+        if ckey not in compiled_cases:
+            _log(f"[bench] SKIP {tag}: compile skipped")
+            continue
         if (ctx_base + 32 * 4) >= args.max_seq_pages * args.page_size:
             raise ValueError(
                 f"ctx_base={ctx_base} exceeds max_seq_pages={args.max_seq_pages}"
@@ -1566,52 +1699,48 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.comm_ablation:
         ablation_out: dict[str, Any] = {"baseline": report["benchmarks"]}
-        ablation_plan = (
-            (
-                ("r4_mr8_ctx64", "r4_mr8", 8, 1, 1, 64, False),
-                ("r16_mr16_ctx64", "r16_mr16", 16, 4, 4, 64, False),
-            )
-            if args.dry_run_cpu
-            else (
-                ("r4_mr8_ctx1k", "r4_mr8", 8, 1, 1, 1024, False),
-                ("r16_mr16_ctx1k", "r16_mr16", 16, 4, 4, 1024, False),
-            )
+        ablation_compile: dict[str, Any] = {}
+        ctx_ablation = 64 if args.dry_run_cpu else 1024
+        small_buckets = tuple(b for b in row_buckets if b[2] <= 16) or row_buckets
+        ablation_variants = (
+            ("skip_comm", True, False, row_buckets),
+            ("uniform_routing", False, True, small_buckets),
+            ("skip_comm_uniform", True, True, small_buckets),
         )
-        for v_name, v_skip, v_uni in (
-            ("uniform_routing", False, True),
-            ("skip_comm_uniform", True, True),
-        ):
+        for v_name, v_skip, v_uni, v_buckets in ablation_variants:
             del compiled_cases
             gc.collect()
             compiled_cases = _compile_buckets(
                 use_skip_comm=v_skip,
                 use_uniform_routing=v_uni,
+                buckets=v_buckets,
                 tag_prefix=v_name,
             )
+            ablation_compile[v_name] = {
+                label: {"compile_s": c_s, **c_info}
+                for label, (_, c_s, c_info) in compiled_cases.items()
+            }
             v_bench: dict[str, Any] = {}
-            for (
-                tag,
-                ckey,
-                mr,
-                active_reqs,
-                max_reqs,
-                ctx_base,
-                do_xprof,
-            ) in ablation_plan:
+            for label, max_reqs, rows in v_buckets:
+                if label not in compiled_cases:
+                    _log(f"[bench] SKIP {v_name}_{label}: compile skipped")
+                    continue
+                mr = max(8, rows)
+                tag = f"{label}_ctx{'64' if args.dry_run_cpu else '1k'}"
                 stats, kv_caches = _run_bench_case(
                     mesh,
                     cfg,
                     weights,
                     kv_caches,
-                    compiled_cases[ckey][0],
+                    compiled_cases[label][0],
                     tag=f"{v_name}_{tag}",
                     mr=mr,
                     t_step=4,
-                    active_reqs=active_reqs,
+                    active_reqs=max_reqs,
                     max_reqs=max_reqs,
                     max_seq_pages=args.max_seq_pages,
                     page_size=args.page_size,
-                    ctx_base=ctx_base,
+                    ctx_base=ctx_ablation,
                     warmup_steps=args.warmup,
                     bench_steps=args.steps,
                     xprof_dir=None,
@@ -1620,6 +1749,7 @@ def main(argv: list[str] | None = None) -> int:
                 v_bench[tag] = stats
             ablation_out[v_name] = v_bench
         report["ablation"] = ablation_out
+        report["ablation_compile"] = ablation_compile
 
     hbm_post_run = _gather_hbm_stats(mesh)
     report["hbm"]["post_run"] = hbm_post_run

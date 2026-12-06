@@ -130,6 +130,7 @@ def make_ergo_decode_step(
     comm_mode: str = "auto",
     interpret: bool = False,
     return_logits: bool = False,
+    return_expert_hits: bool = False,
     k_tile: int = 1024,
     n_tile: int = 1024,
     expert_k_tile: int | None = None,
@@ -277,6 +278,7 @@ def make_ergo_decode_step(
     )
     routed_scale = cfg.moe_routed_scaling_factor
     logits_out_shape = (mr, v_r) if return_logits else (8, 128)
+    l_moe_pad = round_up(max(1, l_moe), 8)
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
@@ -375,10 +377,13 @@ def make_ergo_decode_step(
         n_w = len(_WT_KEYS)
         w = dict(zip(_WT_KEYS, all_args[2 : 2 + n_w]))
         kv_in_ref = all_args[2 + n_w]
-        next_tok_out, kv_new_out, aux_out_ref, logits_out_ref = all_args[
-            3 + n_w : 7 + n_w
-        ]
-        scr = dict(zip(scr_names, all_args[7 + n_w :]))
+        n_out = 5 if return_expert_hits else 4
+        out_refs = all_args[3 + n_w : 3 + n_w + n_out]
+        next_tok_out, kv_new_out, aux_out_ref, logits_out_ref = out_refs[:4]
+        hits_out_ref = out_refs[4] if return_expert_hits else None
+        scr = dict(zip(scr_names, all_args[3 + n_w + n_out :]))
+        if hits_out_ref is not None:
+            hits_out_ref[...] = jnp.zeros((l_moe_pad, 128), I32)
 
         me = lax.axis_index("tp") if tp > 1 else jnp.int32(0)
         ar = ar_engine.bind(scr, me)
@@ -935,7 +940,7 @@ def make_ergo_decode_step(
                 # Keep router GEMM + bias load live while assigning round-robin balanced
                 # experts so ablation isolates routing skew from compute/comm.
                 rtr_live = jnp.abs(
-                    rtr_logits[0, 0] + scr["rbias"][slot, 0]
+                    jnp.sum(rtr_logits) + jnp.sum(scr["rbias"][slot])
                 ) >= jnp.float32(0.0)
                 g_idx = lax.broadcasted_iota(
                     I32, (mr, topk), 0
@@ -1110,7 +1115,7 @@ def make_ergo_decode_step(
                     val = _relu2_bf16(acc) if apply_relu2 else round_bf16(acc)
                     out_vmem[:, nc * en : (nc + 1) * en] = val
 
-            def _expert_step(e_loc: Any, _: Any) -> None:
+            def _expert_step(e_loc: Any, hit_acc: Any) -> Any:
                 g_e = e_base + e_loc
                 tok_w_1d = jnp.sum(jnp.where(topk_ids == g_e, topk_w, 0.0), axis=1)
                 is_hit = jnp.max(tok_w_1d) > 0.0
@@ -1170,7 +1175,18 @@ def make_ergo_decode_step(
                         scr["routed_acc"][...] + y_norm.astype(F32) * tok_w_mat
                     )
 
-            lax.fori_loop(0, er, _expert_step, None)
+                if return_expert_hits:
+                    return hit_acc + jnp.where(is_hit, jnp.int32(1), jnp.int32(0))
+                return None
+
+            hit_cnt = lax.fori_loop(
+                0, er, _expert_step, jnp.int32(0) if return_expert_hits else None
+            )
+            if hits_out_ref is not None:
+                hit_rows = lax.broadcasted_iota(I32, (l_moe_pad, 128), 0)
+                hits_out_ref[...] = jnp.where(
+                    hit_rows == mi, hit_cnt, hits_out_ref[...]
+                )
 
             # Pack routed_acc + shared_part live rows into ONE collective.
             comb_sum = ar.allreduce(
@@ -1342,8 +1358,8 @@ def make_ergo_decode_step(
             ],
             axis=1,
         )
-        scr["pairs"][me] = scr["pairbuf"][...]
         if tp > 1 and not skip_comm:
+            scr["pairs"][me] = scr["pairbuf"][...]
             descs = [
                 pltpu.make_async_remote_copy(
                     src_ref=scr["pairbuf"],
@@ -1362,14 +1378,16 @@ def make_ergo_decode_step(
             for d in descs:
                 d.wait_send()
 
-        all_vals = scr["pairs"][:, :, 0]  # [tp, mr]
-        top_val = jnp.max(all_vals, axis=0)  # [mr]
-        wiota = lax.broadcasted_iota(I32, (tp, mr), 0)
-        win_r = jnp.min(jnp.where(all_vals == top_val[None, :], wiota, tp), axis=0)
-        tok_ids = jnp.sum(
-            jnp.where(wiota == win_r[None, :], scr["pairs"][:, :, 1], 0.0), axis=0
-        ).astype(I32)
-        next_tok_out[...] = tok_ids
+            all_vals = scr["pairs"][:, :, 0]  # [tp, mr]
+            top_val = jnp.max(all_vals, axis=0)  # [mr]
+            wiota = lax.broadcasted_iota(I32, (tp, mr), 0)
+            win_r = jnp.min(jnp.where(all_vals == top_val[None, :], wiota, tp), axis=0)
+            tok_ids = jnp.sum(
+                jnp.where(wiota == win_r[None, :], scr["pairs"][:, :, 1], 0.0), axis=0
+            ).astype(I32)
+            next_tok_out[...] = tok_ids
+        else:
+            next_tok_out[...] = (me * v_r + loc_idx[:, 0]).astype(I32)
 
     def _scatter_kv_body(
         ctrl_ref: Any,
@@ -1455,6 +1473,16 @@ def make_ergo_decode_step(
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM if return_logits else pltpu.VMEM),
     ]
+    out_shapes_pallas: list[Any] = [
+        jax.ShapeDtypeStruct((mr,), I32),
+        jax.ShapeDtypeStruct((l_tot, mr, 1, 4, hd), FP8),
+        jax.ShapeDtypeStruct((n_aux_out, mr, h), F32),
+        jax.ShapeDtypeStruct(logits_out_shape, F32),
+    ]
+    if return_expert_hits:
+        out_specs_pallas.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+        out_shapes_pallas.append(jax.ShapeDtypeStruct((l_moe_pad, 128), I32))
+    out_shape_tuple = tuple(out_shapes_pallas)
     scatter_in_specs = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -1473,18 +1501,13 @@ def make_ergo_decode_step(
         page_table: jax.Array,
         weights: Mapping[str, jax.Array],
         kv_caches: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, ...]:
         w_list = [weights[k][0] for k in _WT_KEYS]
         ctrl_l = ctrl[0] if ctrl.ndim == 3 else ctrl
         pt_l = page_table[0] if page_table.ndim == 3 else page_table
         call = pl.pallas_call(
             kernel_body,
-            out_shape=(
-                jax.ShapeDtypeStruct((mr,), I32),
-                jax.ShapeDtypeStruct((l_tot, mr, 1, 4, hd), FP8),
-                jax.ShapeDtypeStruct((n_aux_out, mr, h), F32),
-                jax.ShapeDtypeStruct(logits_out_shape, F32),
-            ),
+            out_shape=out_shape_tuple,
             in_specs=in_specs_pallas,
             out_specs=out_specs_pallas,
             scratch_shapes=scr_specs,
@@ -1497,7 +1520,8 @@ def make_ergo_decode_step(
             interpret=interpret,
             name="ergo_decode_megakernel",
         )
-        tok, kv_new_all, aux_out, lg = call(ctrl_l, pt_l, *w_list, kv_caches)
+        call_res = call(ctrl_l, pt_l, *w_list, kv_caches)
+        tok, kv_new_all, aux_out, lg = call_res[:4]
         scatter_call = pl.pallas_call(
             _scatter_kv_body,
             out_shape=jax.ShapeDtypeStruct(kv_caches.shape, kv_caches.dtype),
@@ -1515,6 +1539,15 @@ def make_ergo_decode_step(
             name="ergo_scatter_kv",
         )
         kv_updated = scatter_call(ctrl_l, pt_l, kv_new_all, kv_caches)
+        if return_expert_hits:
+            hits_vmem = call_res[4]
+            return (
+                tok[None],
+                kv_updated,
+                aux_out[None],
+                lg[None],
+                hits_vmem[None, :l_moe, 0],
+            )
         return tok[None], kv_updated, aux_out[None], lg[None]
 
     in_shard_specs = (
@@ -1523,7 +1556,11 @@ def make_ergo_decode_step(
         {k: P("tp") for k in _WT_KEYS},
         P("tp"),
     )
-    out_shard_specs = (P("tp"), P("tp"), P("tp"), P("tp"))
+    out_shard_specs: tuple[Any, ...] = (
+        (P("tp"), P("tp"), P("tp"), P("tp"), P("tp"))
+        if return_expert_hits
+        else (P("tp"), P("tp"), P("tp"), P("tp"))
+    )
     step_sharded = jax.shard_map(
         _run_per_rank,
         mesh=mesh,

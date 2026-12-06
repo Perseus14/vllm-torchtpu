@@ -552,7 +552,7 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
             np.argmax(ref_l, axis=-1)[clear],
         )
 
-    # Subtest C: uniform_routing + skip_comm diagnostic mode (race-free & finite).
+    # Subtest C: uniform_routing + skip_comm + return_expert_hits diagnostic mode.
     step_diag = make_ergo_decode_step(
         mesh,
         cfg,
@@ -564,6 +564,7 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
         uniform_routing=True,
         interpret=pltpu.InterpretParams(detect_races=True),
         return_logits=True,
+        return_expert_hits=True,
         k_tile=128,
         n_tile=128,
     )
@@ -573,13 +574,49 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
         ),
         sp_tp,
     )
-    nxt_c, _, aux_c, lg_c = step_diag(
+    nxt_c, _, aux_c, lg_c, hits_c = step_diag(
         jax.device_put(jnp.array(ctrl_b), sp_rep), pt, w_jax, kv_c
     )
     assert ipc.races is not None and not ipc.races.races_found
     assert np.all(np.isfinite(np.asarray(aux_c)))
     assert np.all(np.isfinite(np.asarray(lg_c)))
-    assert np.asarray(nxt_c).shape == (4, 16)
+    nxt_c_np = np.asarray(nxt_c)
+    assert nxt_c_np.shape == (4, 16)
+    assert np.all((nxt_c_np >= 0) & (nxt_c_np < cfg.vocab_size))
+    hits_c_np = np.asarray(hits_c)
+    er = cfg.num_experts // 4
+    expected_uni_hits = min(er, (16 * cfg.num_experts_per_tok) // 4)
+    assert hits_c_np.shape == (4, cfg.num_moe_layers)
+    assert np.all(hits_c_np == expected_uni_hits)
+
+    # Subtest D: return_expert_hits=True on real routing preserves aux parity.
+    step_hits = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=4,
+        page_size=8,
+        hier=0,
+        interpret=pltpu.InterpretParams(detect_races=False),
+        return_logits=False,
+        return_expert_hits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    kv_d = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    _, _, aux_d, _, hits_d = step_hits(
+        jax.device_put(jnp.array(ctrl_b), sp_rep), pt, w_jax, kv_d
+    )
+    assert np.allclose(np.asarray(aux_d), np.asarray(aux_b), rtol=0.0, atol=0.0)
+    hits_d_np = np.asarray(hits_d)
+    assert hits_d_np.shape == (4, cfg.num_moe_layers)
+    assert np.all((hits_d_np >= 0) & (hits_d_np <= er))
+    assert np.all(hits_d_np.sum(axis=0) >= cfg.num_experts_per_tok)
 
 
 def _inproc_tp2_safetensors_and_single_tok() -> None:
@@ -898,7 +935,9 @@ def _inproc_tp32_collectives_z_rsag_and_races() -> None:
     )
 
 
-def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
+def _inproc_tpu7x_mosaic_compile(
+    max_reqs: int, *, rsag: bool = False, skip_comm: bool = False
+) -> None:
     from jax.experimental import topologies
 
     from vllm_torchtpu.kernels.ergo_megakernel import make_ergo_tp_mesh
@@ -908,6 +947,23 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
     cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(64,))
     tp = mesh.size
     mr = max(8, max_reqs * 4)
+    ek_tile: int | None = None
+    en_tile: int | None = None
+    nbe = 3
+    k_tile = 1024
+    n_tile = 1024
+    if mr >= 128:
+        k_tile = 256
+        n_tile = 256
+        ek_tile = 1024
+        en_tile = 256
+        nbe = 1
+    elif mr >= 64:
+        ek_tile = 4096
+        en_tile = 512
+        nbe = 2
+    elif mr >= 32:
+        nbe = 2
     step_fn = make_ergo_decode_step(
         mesh,
         cfg,
@@ -918,8 +974,13 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
         rsag=rsag,
         interpret=False,
         return_logits=False,
-        k_tile=1024,
-        n_tile=1024,
+        return_expert_hits=True,
+        k_tile=k_tile,
+        n_tile=n_tile,
+        expert_k_tile=ek_tile,
+        expert_n_tile=en_tile,
+        expert_buffer_count=nbe,
+        skip_comm=skip_comm,
         vmem_limit_mib=62,
     )
     sp_rep = NamedSharding(mesh, P())
@@ -985,8 +1046,9 @@ def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
             (tp, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_tp
         ),
     }
+    kv_pages = max(4, max_reqs) * 72
     kv_s = jax.ShapeDtypeStruct(
-        (tp, l_tot, 288, 128, 1, 4, cfg.head_dim),
+        (tp, l_tot, kv_pages, 128, 1, 4, cfg.head_dim),
         jnp.float8_e4m3fn,
         sharding=sp_tp,
     )
@@ -1010,6 +1072,9 @@ _SUBTESTS = {
     "tp32_collectives_z_rsag_and_races": _inproc_tp32_collectives_z_rsag_and_races,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
+    "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
+    "tpu7x_mosaic_r64": lambda: _inproc_tpu7x_mosaic_compile(16),
+    "tpu7x_mosaic_r128_skip": lambda: _inproc_tpu7x_mosaic_compile(32, skip_comm=True),
 }
 
 
@@ -1091,6 +1156,8 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
             "--dry-run-cpu",
             "--random-weights",
             "--comm-ablation",
+            "--row-buckets",
+            "4,32",
             "--out-dir",
             out_dir,
             "--steps",
@@ -1115,16 +1182,21 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
     assert report["random_weights"] is True
     assert report["tp_size"] == 2
     assert report["comm_ablation"] is True
-    for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
+    for key in ("r4_mr8_ctx64", "r32_mr32_ctx64"):
         b = report["benchmarks"][key]
         assert b["steps"] == 2.0
         assert b["finite_ok"] == 1.0
         assert 0.0 < b["min_ms"] <= b["p50_ms"] <= b["p99_ms"] <= b["max_ms"]
-    for v_name in ("baseline", "uniform_routing", "skip_comm_uniform"):
-        for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
-            b = report["ablation"][v_name][key]
-            assert b["steps"] == 2.0
-            assert b["finite_ok"] == 1.0
+        eh = b["expert_hits"]
+        assert eh["tp"] == 2 and eh["l_moe"] == 3
+        assert len(eh["per_layer_busiest_max"]) == 3
+        assert eh["skew_ratio"] >= 1.0
+        assert report["ablation"]["skip_comm"][key]["finite_ok"] == 1.0
+    for v_name in ("uniform_routing", "skip_comm_uniform"):
+        b = report["ablation"][v_name]["r4_mr8_ctx64"]
+        assert b["steps"] == 2.0
+        assert b["finite_ok"] == 1.0
+        assert b["expert_hits"]["skew_ratio"] == 1.0
 
 
 def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
@@ -1171,11 +1243,21 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
         assert c["eff_hbm_gbs"] > 0.0
 
 
-@pytest.mark.parametrize("max_reqs", [1, 4])
+@pytest.mark.parametrize("max_reqs", [1, 4, 8, 16])
 def test_tpu7x_2x2x4_full_mosaic_compile(max_reqs: int) -> None:
     tag = f"tpu7x_mosaic_r{max_reqs * 4}"
     out = subprocess.run(
         [sys.executable or "python3", __file__, tag],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+
+
+def test_tpu7x_2x2x4_mosaic_r128_skip_compile() -> None:
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, "tpu7x_mosaic_r128_skip"],
         capture_output=True,
         text=True,
         timeout=_TIMEOUT_S,
