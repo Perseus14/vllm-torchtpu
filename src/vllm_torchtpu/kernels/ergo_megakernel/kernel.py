@@ -251,13 +251,17 @@ def _kv_dma(
     *,
     read: bool,
     wait: bool,
+    sync: bool = False,
 ) -> None:
     op = (
         pltpu.make_async_copy(ref.at[idx], vmem_ref, sem)
         if read
         else pltpu.make_async_copy(vmem_ref, ref.at[idx], sem)
     )
-    if wait:
+    if sync:
+        op.start()
+        op.wait()
+    elif wait:
         op.wait()
     else:
         op.start()
@@ -299,12 +303,13 @@ def make_ergo_decode_step(
     return_expert_hits: bool = False,
     return_hidden: bool = False,
     per_layer_kv: bool = False,
+    layer_kv_pool: tuple[int, ...] | None = None,
     two_page_tables: bool = False,
     k_tile: int = 1024,
     n_tile: int = 1024,
     expert_k_tile: int | None = None,
     expert_n_tile: int | None = None,
-    expert_buffer_count: int = 3,
+    expert_buffer_count: int | None = None,
     skip_comm: bool = False,
     uniform_routing: bool = False,
     expert_body: str = "r5",
@@ -452,9 +457,14 @@ def make_ergo_decode_step(
 
     t_up_tiles = (h // ek_u) * (i_moe // en_u)
     t_dn_tiles = (i_moe // ek_d) * (h // en_d)
-    if expert_buffer_count < 1:
-        raise ValueError(f"expert_buffer_count={expert_buffer_count} must be >= 1")
-    nbe = min(expert_buffer_count, max(t_up_tiles, t_dn_tiles))
+    eff_buf_cnt = (
+        (2 if (mr_e >= 32 and is_mxfp4 and h >= 4096) else 3)
+        if expert_buffer_count is None
+        else expert_buffer_count
+    )
+    if eff_buf_cnt < 1:
+        raise ValueError(f"expert_buffer_count={eff_buf_cnt} must be >= 1")
+    nbe = min(eff_buf_cnt, max(t_up_tiles, t_dn_tiles))
 
     for name, val, div in (
         ("ck_qkv", h, ck_qkv),
@@ -511,7 +521,20 @@ def make_ergo_decode_step(
     chunks_per_dp = mr // row_chunk
     c_tile = 16 if mr_e % 16 == 0 else 8
     hidden_out_shape = (mr, h) if return_hidden else (8, 128)
-    n_kv = l_tot if per_layer_kv else 1
+    if per_layer_kv:
+        layer_pool = (
+            tuple(range(l_tot)) if layer_kv_pool is None else tuple(layer_kv_pool)
+        )
+        if len(layer_pool) != l_tot or any(p < 0 for p in layer_pool):
+            raise ValueError(
+                f"layer_kv_pool must map all {l_tot} layers to non-negative pool ids"
+            )
+        n_kv = max(layer_pool) + 1 if layer_pool else 0
+        if sorted(set(layer_pool)) != list(range(n_kv)):
+            raise ValueError(f"layer_kv_pool ids must cover 0..{n_kv - 1} densely")
+    else:
+        layer_pool = (0,) * l_tot
+        n_kv = 1
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
@@ -1184,10 +1207,12 @@ def make_ergo_decode_step(
                 scr["kv_wr_sem"].at[slot],
             ).start()
 
-            # Process each sequence `b` over `[b*T : (b+1)*T]`.
-            scr["att_out"][...] = jnp.zeros((mr, nh * hd), BF16)
+            # Process each sequence `b` over `[b*T : (b+1)*T]` with fori_loop.
             pt_active = pt_swa_ref if is_local else pt_gl_ref
             max_seq_pages = pt_active.shape[1]
+            q_heads_f32 = [qh.astype(F32) for qh in q_heads]
+            k_loc_f32 = k_fp8.astype(BF16).astype(F32)
+            v_loc_f32 = v_fp8.astype(BF16).astype(F32)
 
             def _kv_rd_start(pg_idx: Any, dst_ref: Any, sem_ref: Any) -> None:
                 if not per_layer_kv:
@@ -1196,7 +1221,7 @@ def make_ergo_decode_step(
                     ).start()
                 elif isinstance(li, int):
                     pltpu.make_async_copy(
-                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                        kv_in_refs[layer_pool[li]].at[pg_idx], dst_ref, sem_ref
                     ).start()
                 else:
                     bswitch(
@@ -1204,14 +1229,14 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_dma,
-                                ref,
+                                kv_in_refs[p],
                                 pg_idx,
                                 dst_ref,
                                 sem_ref,
                                 read=True,
                                 wait=False,
                             )
-                            for ref in kv_in_refs
+                            for p in layer_pool
                         ],
                     )
 
@@ -1222,7 +1247,7 @@ def make_ergo_decode_step(
                     ).wait()
                 elif isinstance(li, int):
                     pltpu.make_async_copy(
-                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                        kv_in_refs[layer_pool[li]].at[pg_idx], dst_ref, sem_ref
                     ).wait()
                 elif interpret:
                     bswitch(
@@ -1230,30 +1255,36 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_dma,
-                                ref,
+                                kv_in_refs[p],
                                 pg_idx,
                                 dst_ref,
                                 sem_ref,
                                 read=True,
                                 wait=True,
                             )
-                            for ref in kv_in_refs
+                            for p in layer_pool
                         ],
                     )
                 else:
                     pltpu.make_async_copy(dst_ref, dst_ref, sem_ref).wait()
 
-            for b in range(max_reqs):
+            def _seq_step(b: Any, att_acc: jax.Array) -> jax.Array:
                 r0 = b * T
                 p0 = ctrl_ref[1, r0]
 
-                @pl.when(p0 >= 0)
-                def _seq_attn(*, b: int = b, r0: int = r0, p0: Any = p0) -> None:
+                def _seq_attn() -> jax.Array:
                     # Build Q block `[q_nh_t, hd]` (rows t*nh + h).
                     q_list = []
                     for t in range(T):
+                        m_t = mr_rows_iota == (r0 + t)
                         for hi in range(nh):
-                            q_list.append(q_heads[hi][r0 + t : r0 + t + 1])
+                            q_list.append(
+                                jnp.sum(
+                                    jnp.where(m_t, q_heads_f32[hi], 0.0),
+                                    axis=0,
+                                    keepdims=True,
+                                ).astype(BF16)
+                            )
                     while len(q_list) < q_nh_t:
                         q_list.append(jnp.zeros((1, hd), BF16))
                     q_blk = jnp.concatenate(q_list, axis=0)  # [q_nh_t, hd] BF16
@@ -1347,19 +1378,27 @@ def make_ergo_decode_step(
                     )
 
                     # Local `T` tokens attention (padded to `[kv_pad_len, hd]`).
+                    k_loc_rows = [
+                        jnp.sum(
+                            jnp.where(mr_rows_iota == (r0 + t), k_loc_f32, 0.0),
+                            axis=0,
+                            keepdims=True,
+                        ).astype(BF16)
+                        for t in range(T)
+                    ]
+                    v_loc_rows = [
+                        jnp.sum(
+                            jnp.where(mr_rows_iota == (r0 + t), v_loc_f32, 0.0),
+                            axis=0,
+                            keepdims=True,
+                        ).astype(BF16)
+                        for t in range(T)
+                    ]
                     k_loc = jnp.concatenate(
-                        [
-                            k_fp8[r0 : r0 + T].astype(BF16),
-                            jnp.zeros((kv_pad_len - T, hd), BF16),
-                        ],
-                        axis=0,
+                        [*k_loc_rows, jnp.zeros((kv_pad_len - T, hd), BF16)], axis=0
                     )
                     v_loc = jnp.concatenate(
-                        [
-                            v_fp8[r0 : r0 + T].astype(BF16),
-                            jnp.zeros((kv_pad_len - T, hd), BF16),
-                        ],
-                        axis=0,
+                        [*v_loc_rows, jnp.zeros((kv_pad_len - T, hd), BF16)], axis=0
                     )
                     sc_loc = (
                         lax.dot_general(
@@ -1370,11 +1409,9 @@ def make_ergo_decode_step(
                         )
                         * attn_scale
                     )
-                    new_pos = jnp.concatenate(
-                        [
-                            q_pos_all[r0 : r0 + T],
-                            jnp.full((kv_pad_len - T,), -1, I32),
-                        ]
+                    new_pos = jnp.stack(
+                        [ctrl_ref[1, r0 + t] for t in range(T)]
+                        + [jnp.int32(-1)] * (kv_pad_len - T)
                     )[None, :]
                     allow_loc = (
                         q_valid
@@ -1414,21 +1451,20 @@ def make_ergo_decode_step(
                         ],
                         axis=0,
                     )
-                    pad_parts = []
-                    if r0 > 0:
-                        pad_parts.append(jnp.zeros((r0, nh * hd), BF16))
-                    pad_parts.append(seq_att_rows)
-                    if mr - r0 - T > 0:
-                        pad_parts.append(jnp.zeros((mr - r0 - T, nh * hd), BF16))
-                    padded_seq = (
-                        pad_parts[0]
-                        if len(pad_parts) == 1
-                        else jnp.concatenate(pad_parts, axis=0)
-                    )
-                    seq_mask = (mr_rows_iota >= r0) & (mr_rows_iota < r0 + T)
-                    scr["att_out"][...] = jnp.where(
-                        seq_mask, padded_seq, scr["att_out"][...]
-                    )
+                    next_att = att_acc
+                    for t in range(T):
+                        next_att = jnp.where(
+                            mr_rows_iota == (r0 + t),
+                            seq_att_rows[t : t + 1],
+                            next_att,
+                        )
+                    return next_att
+
+                return lax.cond(p0 >= 0, _seq_attn, lambda: att_acc)
+
+            scr["att_out"][...] = lax.fori_loop(
+                0, max_reqs, _seq_step, jnp.zeros((mr, nh * hd), BF16)
+            )
 
             _tiled_gemm_kn(
                 scr["att_out"][...],
@@ -2906,7 +2942,7 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
-                                r,
+                                kv_out_refs[p],
                                 pt_w,
                                 off,
                                 sz,
@@ -2914,7 +2950,7 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=True,
                             )
-                            for r in kv_out_refs
+                            for p in layer_pool
                         ],
                     )
                 else:
@@ -2924,7 +2960,7 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
-                                fp,
+                                kv_out_flats[p],
                                 pt_w,
                                 row_start,
                                 sz,
@@ -2932,7 +2968,7 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=False,
                             )
-                            for fp in kv_out_flats
+                            for p in layer_pool
                         ],
                     )
 

@@ -1348,7 +1348,7 @@ def _inproc_tp2_per_layer_kv_and_hidden() -> None:
     sp_kv = NamedSharding(mesh, P(None, None, "tp", None, None))
     cfg = _tiny_cfg(quantization="mxfp4")
     ckpt = _build_ckpt(cfg, seed=77)
-    seq_tokens = [12, 45, 78, 199, 3, 210, 88, 5]
+    seq_tokens = [12, 45, 78, 199, 3, 210, 88, 5, 17, 63]
     [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_tokens])
     # Final RMSNorm matches `lm.model.norm(stream, out_dtype=torch.bfloat16)`.
     fnorm_w = ckpt["norm.weight"].float().numpy()
@@ -1389,20 +1389,22 @@ def _inproc_tp2_per_layer_kv_and_hidden() -> None:
     pt_swa = jax.device_put(jnp.array([[2, 5, 0, 0], [3, 6, 0, 0]], jnp.int32), sp_rep)
     pt_gl = jax.device_put(jnp.array([[4, 7, 0, 0], [1, 0, 0, 0]], jnp.int32), sp_rep)
 
+    # Exercise full block [0..3], sub-T block [4..5], and page-crossing [6..9].
     mk_hids, mk_auxs, mk_lgs, mk_nexts = [], [], [], []
-    for blk in range(2):
+    for p_start, p_end in ((0, 4), (4, 6), (6, 10)):
+        n_b = p_end - p_start
         ctrl = np.full((3, 8), -1, np.int32)
-        ctrl[0, :4] = seq_tokens[blk * 4 : (blk + 1) * 4]
-        ctrl[1, :4] = list(range(blk * 4, (blk + 1) * 4))
+        ctrl[0, :n_b] = seq_tokens[p_start:p_end]
+        ctrl[1, :n_b] = list(range(p_start, p_end))
         nxt, kv_tuple, aux, lg, hid = step(
             jax.device_put(jnp.array(ctrl), sp_rep), pt_swa, pt_gl, w_jax, kv_tuple
         )
-        mk_nexts.append(np.asarray(nxt[0, :4]))
-        mk_auxs.append(np.asarray(aux[0, :, :4]))
+        mk_nexts.append(np.asarray(nxt[0, :n_b]))
+        mk_auxs.append(np.asarray(aux[0, :, :n_b]))
         mk_lgs.append(
-            np.concatenate([np.asarray(lg[r, :4]) for r in range(2)], axis=-1)
+            np.concatenate([np.asarray(lg[r, :n_b]) for r in range(2)], axis=-1)
         )
-        mk_hids.append(np.asarray(hid[0, :4], dtype=np.float32))
+        mk_hids.append(np.asarray(hid[0, :n_b], dtype=np.float32))
 
     assert ipc.races is not None and not ipc.races.races_found
 
@@ -1426,13 +1428,21 @@ def _inproc_tp2_per_layer_kv_and_hidden() -> None:
     assert np.any(clear)
     assert np.array_equal(mk_next[clear], np.argmax(ref_logits, axis=-1)[clear])
 
-    # SWA layers only wrote pages [2, 5]; global layers only wrote pages [4, 7].
+    # SWA layers wrote both pages [2, 5]; global layers wrote both pages [4, 7].
     for li, kv_l in enumerate(kv_tuple):
         kv_np = np.asarray(kv_l)
         if cfg.is_local_layer(li):
-            assert np.any(kv_np[2] != 0) and np.all(kv_np[[0, 1, 3, 4, 6, 7]] == 0)
+            assert (
+                np.any(kv_np[2] != 0)
+                and np.any(kv_np[5] != 0)
+                and np.all(kv_np[[0, 1, 3, 4, 6, 7]] == 0)
+            )
         else:
-            assert np.any(kv_np[4] != 0) and np.all(kv_np[[0, 1, 2, 3, 5, 6]] == 0)
+            assert (
+                np.any(kv_np[4] != 0)
+                and np.any(kv_np[7] != 0)
+                and np.all(kv_np[[0, 1, 2, 3, 5, 6]] == 0)
+            )
 
 
 def _inproc_tp2_sanity_and_margin() -> None:
@@ -2198,6 +2208,9 @@ _SUBTESTS = {
     "tpu7x_mosaic_per_layer_r4": lambda: _inproc_tpu7x_mosaic_compile(
         1, per_layer_kv=True
     ),
+    "tpu7x_mosaic_per_layer_r16": lambda: _inproc_tpu7x_mosaic_compile(
+        4, per_layer_kv=True
+    ),
     "tpu7x_mosaic_per_layer_r64": lambda: _inproc_tpu7x_mosaic_compile(
         16, per_layer_kv=True
     ),
@@ -2527,7 +2540,7 @@ def test_tpu7x_2x2x4_mosaic_r128_skip_compile() -> None:
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
 
 
-@pytest.mark.parametrize("max_reqs", [1, 16])
+@pytest.mark.parametrize("max_reqs", [1, 4, 16])
 def test_tpu7x_2x2x4_per_layer_kv_mosaic_compile(max_reqs: int) -> None:
     tag = f"tpu7x_mosaic_per_layer_r{max_reqs * 4}"
     out = subprocess.run(

@@ -52,7 +52,7 @@ from .weights import (
 logger = init_logger(__name__)
 
 _DEFAULT_T = 4
-_DEFAULT_MAX_REQS = (1, 4, 8, 16)
+_DEFAULT_MAX_REQS = (1, 4)
 _DEFAULT_PAGE_SIZE = 128
 
 
@@ -218,25 +218,41 @@ def _pad_or_slice_1d(t: torch.Tensor, target_len: int) -> torch.Tensor:
     return F.pad(t, (0, target_len - n))
 
 
-def _format_block_table(
-    md: Any, max_reqs: int, max_pages: int, device: torch.device
-) -> torch.Tensor:
-    bt = md.block_tables
-    seq_lens = getattr(md, "seq_lens", None)
+def _resolve_block_table_2d(md: Any, default_seqs: int) -> torch.Tensor | None:
+    bt = getattr(md, "block_tables", None)
     if bt is None:
-        return torch.zeros((max_reqs, max_pages), dtype=torch.int32, device=device)
+        return None
     if bt.ndim == 1:
-        num_seqs = int(seq_lens.shape[0]) if seq_lens is not None else max_reqs
+        seq_lens = getattr(md, "seq_lens", None)
+        num_seqs = int(seq_lens.shape[0]) if seq_lens is not None else default_seqs
         if num_seqs <= 0 or bt.numel() % num_seqs != 0:
             raise ValueError(
                 f"Cannot reshape 1D block_tables of shape {tuple(bt.shape)} "
                 f"by num_seqs={num_seqs}"
             )
-        bt_2d = bt.reshape(num_seqs, bt.numel() // num_seqs)
-    else:
-        bt_2d = bt
+        return bt.reshape(num_seqs, bt.numel() // num_seqs)
+    return bt
+
+
+def _format_block_table(
+    md: Any,
+    max_reqs: int,
+    max_pages: int,
+    device: torch.device,
+    *,
+    num_reqs: int,
+) -> torch.Tensor:
+    bt_2d = _resolve_block_table_2d(md, max_reqs)
+    if bt_2d is None:
+        return torch.zeros((max_reqs, max_pages), dtype=torch.int32, device=device)
     r, c = int(bt_2d.shape[0]), int(bt_2d.shape[1])
-    bt_2d = bt_2d[: min(r, max_reqs), : min(c, max_pages)]
+    if r < num_reqs:
+        raise ValueError(f"block_tables has {r} rows, need at least {num_reqs}")
+    if c > max_pages:
+        raise ValueError(
+            f"block_tables width {c} exceeds max_pages_per_seq={max_pages}"
+        )
+    bt_2d = bt_2d[: min(r, max_reqs), :]
     r_use, c_use = int(bt_2d.shape[0]), int(bt_2d.shape[1])
     if r_use < max_reqs or c_use < max_pages:
         bt_2d = F.pad(bt_2d, (0, max_pages - c_use, 0, max_reqs - r_use))
@@ -289,6 +305,7 @@ class ErgoMonoProgram:
         self._mesh: Any = None
         self._weights: dict[str, torch.Tensor] | None = None
         self._kv_caches: tuple[torch.Tensor, ...] = ()
+        self._layer_kv_pool: tuple[int, ...] = ()
         self._swa_layer_name: str = ""
         self._gl_layer_name: str = ""
         self._max_pages: int = 1
@@ -374,13 +391,25 @@ class ErgoMonoProgram:
                     f"Expected {self._cfg.num_hidden_layers} layers, got {len(layers)}",
                 )
             )
+        if getattr(self._runner, "_kv_cache_bundle", None) is not None:
+            raise LayoutDecline(
+                EligibilityResult(
+                    False,
+                    "cache_layout_incompatible",
+                    "Ergo megakernel does not support block-major KV cache bundles "
+                    "(unset VLLM_TPU_BLOCK_MAJOR_KV)",
+                )
+            )
         fwd_ctx = getattr(
             getattr(view.vllm_config, "compilation_config", None),
             "static_forward_context",
             None,
         )
         expected_kv_heads = 1 if self._device_type == "tpu" else max(1, self._tp_size)
-        kv_list: list[torch.Tensor] = []
+        unique_pools: list[torch.Tensor] = []
+        layer_pool: list[int] = []
+        pool_by_key: dict[tuple[int, tuple[int, ...], torch.dtype], int] = {}
+        seen_storage: dict[int, tuple[int, tuple[int, ...], torch.dtype]] = {}
         swa_name = ""
         gl_name = ""
         for li, layer in enumerate(layers):
@@ -399,6 +428,21 @@ class ErgoMonoProgram:
                 or getattr(attn_mod, "prefix", None)
                 or f"layers.{li}.attention.attn"
             )
+            for attr in ("_k_scale_float", "_v_scale_float", "_q_scale_float"):
+                scale_val = getattr(attn_mod, attr, None)
+                if (
+                    scale_val is not None
+                    and float(scale_val) != 0.0
+                    and abs(float(scale_val) - 1.0) > 1e-6
+                ):
+                    raise LayoutDecline(
+                        EligibilityResult(
+                            False,
+                            "cache_layout_incompatible",
+                            f"Layer {li} ({layer_name}) {attr}={scale_val} requires "
+                            f"unit FP8 KV scales",
+                        )
+                    )
             raw_kv = getattr(attn_mod, "kv_cache", None)
             if (
                 raw_kv is None
@@ -441,7 +485,34 @@ class ErgoMonoProgram:
                         f"runner device {self._device}",
                     )
                 )
-            kv_list.append(kv)
+            if not kv.is_contiguous() or int(kv.storage_offset()) != 0:
+                raise LayoutDecline(
+                    EligibilityResult(
+                        False,
+                        "cache_layout_incompatible",
+                        f"Layer {li} ({layer_name}) KV cache must be a contiguous "
+                        f"unstrided tensor",
+                    )
+                )
+            cache_key = (int(kv.data_ptr()), tuple(kv.shape), kv.dtype)
+            stor_ptr = int(kv.untyped_storage().data_ptr())
+            prev_key = seen_storage.get(stor_ptr)
+            if prev_key is not None and prev_key != cache_key:
+                raise LayoutDecline(
+                    EligibilityResult(
+                        False,
+                        "cache_layout_incompatible",
+                        f"Layer {li} ({layer_name}) KV cache aliases another layer's "
+                        f"backing storage with a different view",
+                    )
+                )
+            seen_storage[stor_ptr] = cache_key
+            pool_idx = pool_by_key.get(cache_key)
+            if pool_idx is None:
+                pool_idx = len(unique_pools)
+                pool_by_key[cache_key] = pool_idx
+                unique_pools.append(kv)
+            layer_pool.append(pool_idx)
             if self._cfg.is_local_layer(li) and not swa_name:
                 swa_name = layer_name
             elif not self._cfg.is_local_layer(li) and not gl_name:
@@ -455,13 +526,15 @@ class ErgoMonoProgram:
                     "Ergo megakernel requires both local SWA and global layers",
                 )
             )
-        self._kv_caches = tuple(kv_list)
+        self._kv_caches = tuple(unique_pools)
+        self._layer_kv_pool = tuple(layer_pool)
         self._swa_layer_name = swa_name
         self._gl_layer_name = gl_name
         self._max_pages = max(1, int(view.max_pages_per_seq))
         self._warmed_buckets.clear()
         return {
-            "num_layers": len(kv_list),
+            "num_layers": len(layer_pool),
+            "num_kv_pools": len(unique_pools),
             "page_size": self._page_size,
             "max_pages_per_seq": self._max_pages,
             "buckets": [b.key for b in self.buckets(view.token_paddings)],
@@ -471,24 +544,8 @@ class ErgoMonoProgram:
         if self._mesh is None or self._weights is None or not self._kv_caches:
             raise RuntimeError("ErgoMonoProgram must load and bind before build()")
         max_reqs = bucket.B // bucket.T
-        mr = round_up(bucket.B, 8)
-        l_tot = self._cfg.num_hidden_layers
+        n_kv = len(self._kv_caches)
         n_w = len(_WT_KEYS)
-        use_large_mr_tiling = (
-            mr > 32
-            and self._cfg.quantization == "mxfp4"
-            and self._cfg.hidden_size >= 4096
-        )
-        en_tile = (
-            self._expert_n_tile
-            if self._expert_n_tile is not None
-            else (512 if use_large_mr_tiling else None)
-        )
-        nbe = (
-            self._expert_buffer_count
-            if self._expert_buffer_count is not None
-            else (2 if use_large_mr_tiling else 3)
-        )
 
         jax_step = make_ergo_decode_step(
             self._mesh,
@@ -503,11 +560,12 @@ class ErgoMonoProgram:
             return_logits=False,
             return_hidden=True,
             per_layer_kv=True,
+            layer_kv_pool=self._layer_kv_pool,
             two_page_tables=True,
             k_tile=self._k_tile,
             n_tile=self._n_tile,
-            expert_n_tile=en_tile,
-            expert_buffer_count=nbe,
+            expert_n_tile=self._expert_n_tile,
+            expert_buffer_count=self._expert_buffer_count,
         )
 
         def _jax_fn(ctrl: Any, pt_swa: Any, pt_gl: Any, *flat: Any) -> tuple[Any, ...]:
@@ -524,10 +582,10 @@ class ErgoMonoProgram:
             P(),
             P(),
             *(P("tp"),) * n_w,
-            *(kv_spec,) * l_tot,
+            *(kv_spec,) * n_kv,
         )
-        out_specs = (P("tp"), P("tp"), *(kv_spec,) * l_tot)
-        donate = {2 + li: 3 + n_w + li for li in range(l_tot)}
+        out_specs = (P("tp"), P("tp"), *(kv_spec,) * n_kv)
+        donate = {2 + pi: 3 + n_w + pi for pi in range(n_kv)}
         jax_op = build_jax_step_op(
             _jax_fn,
             mesh=self._mesh,
@@ -645,6 +703,7 @@ class ErgoMonoProgram:
         if any(q <= 0 for q in q_lens):
             return StepDecision(False, "stock_bad_qsl", num_reqs, 0)
 
+        max_ctx = self._max_pages * self._page_size
         runner = self._runner
         batch = getattr(runner, "input_batch", None)
         num_comp = getattr(batch, "num_computed_tokens_cpu", None) if batch else None
@@ -652,8 +711,11 @@ class ErgoMonoProgram:
         if num_comp is not None and num_prompt is not None:
             for i in range(num_reqs):
                 idx = start_idx + i
-                if int(num_comp[idx]) < int(num_prompt[idx]):
+                comp = int(num_comp[idx])
+                if comp < int(num_prompt[idx]):
                     return StepDecision(False, "stock_prefill", num_reqs, max(q_lens))
+                if comp + q_lens[i] - 1 >= max_ctx:
+                    return StepDecision(False, "stock_over_ctx", num_reqs, max(q_lens))
 
         if any(q > self._t_tok for q in q_lens):
             return StepDecision(False, "stock_prefill", num_reqs, max(q_lens))
@@ -664,12 +726,24 @@ class ErgoMonoProgram:
                 p0 = int(pos_np[off])
                 if p0 < 0 or any(int(pos_np[off + t]) != p0 + t for t in range(1, q)):
                     return StepDecision(False, "stock_noncontig", num_reqs, max(q_lens))
+                if p0 + q - 1 >= max_ctx:
+                    return StepDecision(False, "stock_over_ctx", num_reqs, max(q_lens))
 
         chosen_max_reqs = next(
             (r for r in self._max_reqs_buckets if r >= num_reqs), None
         )
         if chosen_max_reqs is None:
             return StepDecision(False, "stock_over_batch", num_reqs, max(q_lens))
+
+        for layer_name in (self._swa_layer_name, self._gl_layer_name):
+            try:
+                bt_2d = _resolve_block_table_2d(attn_md[layer_name], num_reqs)
+            except ValueError:
+                return StepDecision(False, "stock_bad_bt", num_reqs, max(q_lens))
+            if bt_2d is not None and (
+                int(bt_2d.shape[0]) < num_reqs or int(bt_2d.shape[1]) > self._max_pages
+            ):
+                return StepDecision(False, "stock_over_ctx", num_reqs, max(q_lens))
 
         self._last_q_lens = tuple(q_lens)
         bucket_rows = chosen_max_reqs * self._t_tok
@@ -717,10 +791,18 @@ class ErgoMonoProgram:
 
         assert fwd.attn_metadata is not None
         pt_swa = _format_block_table(
-            fwd.attn_metadata[self._swa_layer_name], max_reqs, self._max_pages, dev
+            fwd.attn_metadata[self._swa_layer_name],
+            max_reqs,
+            self._max_pages,
+            dev,
+            num_reqs=decision.num_reqs,
         )
         pt_gl = _format_block_table(
-            fwd.attn_metadata[self._gl_layer_name], max_reqs, self._max_pages, dev
+            fwd.attn_metadata[self._gl_layer_name],
+            max_reqs,
+            self._max_pages,
+            dev,
+            num_reqs=decision.num_reqs,
         )
 
         hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl)
@@ -728,38 +810,33 @@ class ErgoMonoProgram:
         total_tokens = flat_off
         out_rows = fwd.num_tokens if fwd.num_tokens is not None else total_tokens
         is_identity = active_slots == list(range(total_tokens))
-        if is_identity and out_rows <= mr:
+        if is_identity and total_tokens == out_rows and out_rows <= mr:
             hidden_out = hidden_mr[:out_rows]
             if self._cfg.aux_layers:
-                aux_list = [
+                return hidden_out, [
                     aux_mr[i, :out_rows] for i in range(len(self._cfg.aux_layers))
                 ]
-                return hidden_out, aux_list
             return hidden_out
 
-        if not is_identity:
-            slot_idx = torch.tensor(active_slots, dtype=torch.int64, device=dev)
-            h_active = torch.index_select(hidden_mr, 0, slot_idx)
-        else:
-            h_active = hidden_mr[:total_tokens]
-        if out_rows > total_tokens:
-            hidden_out = F.pad(h_active, (0, 0, 0, out_rows - total_tokens))
-        else:
-            hidden_out = h_active[:out_rows]
+        # Build reverse-scatter indices at fixed shape `(out_rows,)` so TPU eager
+        # mode compiles at most once per `token_paddings` size, not per `total_tokens`.
+        rev_list = [active_slots[k] if k < total_tokens else 0 for k in range(out_rows)]
+        rev_valid_list = [k < total_tokens for k in range(out_rows)]
+        rev_idx = torch.tensor(rev_list, dtype=torch.int64, device=dev)
+        rev_mask = torch.tensor(rev_valid_list, dtype=torch.bool, device=dev)
+        hidden_out = torch.where(
+            rev_mask[:, None], torch.index_select(hidden_mr, 0, rev_idx), 0
+        )
 
         if not self._cfg.aux_layers:
             return hidden_out
 
         n_aux = len(self._cfg.aux_layers)
-        if not is_identity:
-            slot_idx = torch.tensor(active_slots, dtype=torch.int64, device=dev)
-            a_active = torch.index_select(aux_mr[:n_aux], 1, slot_idx)
-        else:
-            a_active = aux_mr[:n_aux, :total_tokens]
-        if out_rows > total_tokens:
-            a_out = F.pad(a_active, (0, 0, 0, out_rows - total_tokens))
-        else:
-            a_out = a_active[:, :out_rows]
+        a_out = torch.where(
+            rev_mask[None, :, None],
+            torch.index_select(aux_mr[:n_aux], 1, rev_idx),
+            0,
+        )
         return hidden_out, [a_out[i] for i in range(n_aux)]
 
 
