@@ -298,7 +298,7 @@ def make_ergo_decode_step(
     hier: int | None = None,
     rsag: bool = False,
     comm_mode: str = "auto",
-    interpret: bool = False,
+    interpret: Any = False,
     return_logits: bool = False,
     return_expert_hits: bool = False,
     return_hidden: bool = False,
@@ -323,6 +323,8 @@ def make_ergo_decode_step(
     ``page_table``, and ``kv_caches``, in-host ``ErgoAllReduce``, and cross-host
     Z-axis MoE row gather / reduce-scatter).
     """
+    if interpret is True:
+        interpret = pltpu.InterpretParams(detect_races=False)
     if layout not in ("tp", "dp4"):
         raise ValueError(f"layout={layout!r} must be 'tp' or 'dp4'")
     is_dp_layout = layout == "dp4"
@@ -3127,9 +3129,10 @@ def make_ergo_decode_step(
         return tuple(out_items)
 
     if is_dp_layout:
-        base_kv_spec = P("dp", None, "tp", None, None)
         kv_shard_spec: Any = (
-            tuple([base_kv_spec] * n_kv) if per_layer_kv else base_kv_spec
+            tuple([P("dp", None, "tp", None, None)] * n_kv)
+            if per_layer_kv
+            else P(("dp", "tp"))
         )
         ctrl_pt_spec: Any = P("dp")
         w_shard_spec = {

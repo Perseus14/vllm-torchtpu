@@ -2008,6 +2008,150 @@ def _inproc_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
     assert np.all(hits_pair[0] == 4)
 
 
+def _inproc_dp2_tp2_per_layer_kv_and_hidden() -> None:
+    """Verify `layout='dp4'` + `per_layer_kv=True` + `layer_kv_pool` +
+    `two_page_tables=True` + `return_hidden=True` with idle DP host and zero races."""
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        quantization="mxfp4",
+        aux_layers=(0, 1, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=19)
+    mesh_d = make_ergo_dp_tp_mesh(jax.devices("cpu"), dp_size=2)
+    sp_dp = NamedSharding(mesh_d, P("dp"))
+    sp_kv = NamedSharding(mesh_d, P("dp", None, "tp", None, None))
+    w_d = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2, ep_size=4),
+        mesh_d,
+    )
+    seqs = [
+        [10, 20, 30, 40, 50, 60],
+        [50, 60, 70, 80, 90, 100],
+    ]
+    refs = _run_ergo_stack_cpu(cfg, ckpt, seqs)
+    fnorm_w = ckpt["norm.weight"].float().numpy()
+
+    def _ref_hid(last_s: np.ndarray) -> np.ndarray:
+        rms = last_s / np.sqrt(
+            np.mean(last_s * last_s, axis=-1, keepdims=True) + cfg.rms_norm_eps
+        )
+        return (
+            torch.from_numpy((rms * fnorm_w).astype(np.float32))
+            .to(torch.bfloat16)
+            .float()
+            .numpy()
+        )
+
+    step = make_ergo_decode_step(
+        mesh_d,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=False,
+        return_hidden=True,
+        per_layer_kv=True,
+        layer_kv_pool=(0, 1, 2, 3),
+        two_page_tables=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    # 1 KV pool per layer (layers 0,1,2 are local SWA; layer 3 is global).
+    # Each pool has 8 pages per DP group (16 total along axis 0).
+    kv_tuple = tuple(
+        jax.device_put(jnp.zeros((16, 8, 2, 4, cfg.head_dim), jnp.float8_e4m3fn), sp_kv)
+        for _ in range(cfg.num_hidden_layers)
+    )
+    pt_swa = jax.device_put(
+        np.array(
+            [[[2, 5, 0, 0], [3, 6, 0, 0]], [[1, 4, 0, 0], [7, 0, 0, 0]]], np.int32
+        ),
+        sp_dp,
+    )
+    pt_gl = jax.device_put(
+        np.array(
+            [[[4, 7, 0, 0], [1, 2, 0, 0]], [[0, 3, 0, 0], [5, 6, 0, 0]]], np.int32
+        ),
+        sp_dp,
+    )
+
+    # Step 1: DP0 active (req 0), DP1 completely idle (ctrl=-1).
+    ctrl1 = np.full((2, 3, 8), -1, np.int32)
+    ctrl1[0, 0, :4] = seqs[0][:4]
+    ctrl1[0, 1, :4] = [0, 1, 2, 3]
+    nxt1, kv_tuple, aux1, _, hid1 = step(
+        jax.device_put(jnp.array(ctrl1), sp_dp), pt_swa, pt_gl, w_d, kv_tuple
+    )
+    jax.block_until_ready((nxt1, aux1, hid1))
+    assert ipc.races is not None and not ipc.races.races_found
+    for kv_p in kv_tuple:
+        kv_np = np.asarray(kv_p)
+        # DP1 pages [8..15] must remain bitwise zero while DP1 is idle.
+        assert np.all(kv_np[8:] == 0)
+
+    # Step 2: DP0 continues seqs[0] at pos=[4, 5], while DP1 runs seqs[1] at pos=[0..3].
+    ctrl2 = np.full((2, 3, 8), -1, np.int32)
+    ctrl2[0, 0, :2] = seqs[0][4:6]
+    ctrl2[0, 1, :2] = [4, 5]
+    ctrl2[1, 0, :4] = seqs[1][:4]
+    ctrl2[1, 1, :4] = [0, 1, 2, 3]
+    nxt2, kv_tuple, aux2, _, hid2 = step(
+        jax.device_put(jnp.array(ctrl2), sp_dp), pt_swa, pt_gl, w_d, kv_tuple
+    )
+    jax.block_until_ready((nxt2, aux2, hid2))
+    assert ipc.races is not None and not ipc.races.races_found
+
+    # Check DP0 hidden across steps 1+2 and DP1 hidden in step 2.
+    mk_hid0 = np.concatenate(
+        [
+            np.asarray(hid1[0, :4], dtype=np.float32),
+            np.asarray(hid2[0, :2], dtype=np.float32),
+        ],
+        axis=0,
+    )
+    ref_hid0 = _ref_hid(refs[0][0][-1])
+    rel0 = float(np.linalg.norm(mk_hid0 - ref_hid0) / (np.linalg.norm(ref_hid0) + 1e-8))
+    assert rel0 < 0.03, f"dp0 hidden rel={rel0:.5f}"
+
+    mk_hid1 = np.asarray(hid2[2, :4], dtype=np.float32)
+    ref_hid1 = _ref_hid(refs[1][0][-1][:4])
+    rel1 = float(np.linalg.norm(mk_hid1 - ref_hid1) / (np.linalg.norm(ref_hid1) + 1e-8))
+    assert rel1 < 0.03, f"dp1 hidden rel={rel1:.5f}"
+
+    for ai, lidx in enumerate(cfg.aux_layers):
+        mk_a0 = np.concatenate(
+            [np.asarray(aux1[0, ai, :4]), np.asarray(aux2[0, ai, :2])], axis=0
+        )
+        rel_a0 = float(
+            np.linalg.norm(mk_a0 - refs[0][0][lidx])
+            / (np.linalg.norm(refs[0][0][lidx]) + 1e-8)
+        )
+        assert rel_a0 < 0.03, f"dp0 aux l={lidx} rel={rel_a0:.5f}"
+
+        mk_a1 = np.asarray(aux2[2, ai, :4])
+        rel_a1 = float(
+            np.linalg.norm(mk_a1 - refs[1][0][lidx][:4])
+            / (np.linalg.norm(refs[1][0][lidx][:4]) + 1e-8)
+        )
+        assert rel_a1 < 0.03, f"dp1 aux l={lidx} rel={rel_a1:.5f}"
+
+    # Verify SWA pools [0,1,2] vs global pool 3 only populated active request pages.
+    for si in range(3):
+        kv_swa = np.asarray(kv_tuple[si])
+        assert np.any(kv_swa[2, :4] != 0)
+        assert np.all(kv_swa[4, :4] == 0)  # global page 4 untouched in SWA pools
+        assert np.any(kv_swa[8 + 1, :4] != 0)  # DP1 req 0 SWA page 1
+    kv_g = np.asarray(kv_tuple[3])
+    assert np.any(kv_g[4, :4] != 0)
+    assert np.all(kv_g[2, :4] == 0)  # SWA page 2 untouched in global pool
+    assert np.any(kv_g[8 + 0, :4] != 0)  # DP1 req 0 global page 0
+
+
 def _inproc_tpu7x_mosaic_compile(
     max_reqs: int,
     *,
@@ -2196,6 +2340,7 @@ _SUBTESTS = {
     "tp2_sanity_and_margin": _inproc_tp2_sanity_and_margin,
     "dp2_tp2_layout_d": _inproc_dp2_tp2_layout_d_parity_and_races,
     "dp2_tp2_uniform_hits": _inproc_dp2_tp2_uniform_skip_comm_hits_parity,
+    "dp2_tp2_per_layer_kv_and_hidden": _inproc_dp2_tp2_per_layer_kv_and_hidden,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
@@ -2278,6 +2423,10 @@ def test_dp2_tp2_layout_d_parity_and_races() -> None:
 
 def test_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
     _spawn_cpu_subtest(4, "dp2_tp2_uniform_hits")
+
+
+def test_dp2_tp2_per_layer_kv_and_hidden() -> None:
+    _spawn_cpu_subtest(4, "dp2_tp2_per_layer_kv_and_hidden")
 
 
 def test_tp2_safetensors_and_single_tok() -> None:
@@ -2543,6 +2692,18 @@ def test_tpu7x_2x2x4_mosaic_r128_skip_compile() -> None:
 @pytest.mark.parametrize("max_reqs", [1, 4, 16])
 def test_tpu7x_2x2x4_per_layer_kv_mosaic_compile(max_reqs: int) -> None:
     tag = f"tpu7x_mosaic_per_layer_r{max_reqs * 4}"
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, tag],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+
+
+@pytest.mark.parametrize("max_reqs", [1, 4, 8])
+def test_tpu7x_2x2x4_dp4_per_layer_kv_mosaic_compile(max_reqs: int) -> None:
+    tag = f"tpu7x_mosaic_dp4_per_layer_rh{max_reqs * 4}"
     out = subprocess.run(
         [sys.executable or "python3", __file__, tag],
         capture_output=True,
