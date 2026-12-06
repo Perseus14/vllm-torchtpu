@@ -20,17 +20,22 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import jax
+import numpy as np
 import torch
 import torch.nn.functional as F
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.ergo_megakernel import (
     ErgoMegakernelConfig,
     make_ergo_decode_step,
 )
-from vllm_torchtpu.kernels.ergo_megakernel.kernel import _WT_KEYS
+from vllm_torchtpu.kernels.ergo_megakernel.kernel import _EXPERT_WT_KEYS, _WT_KEYS
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
+from vllm_torchtpu.megakernel.adapter.driver import MeshDecline
 from vllm_torchtpu.megakernel.adapter.jax_bridge import build_jax_step_op
 from vllm_torchtpu.megakernel.core.ops import round_up
 from vllm_torchtpu.megakernel.core.runtime.contract import (
@@ -53,7 +58,102 @@ logger = init_logger(__name__)
 
 _DEFAULT_T = 4
 _DEFAULT_MAX_REQS = (1, 4)
+_DEFAULT_DP4_MAX_REQS = (1, 4, 8)
 _DEFAULT_PAGE_SIZE = 128
+
+
+def _verify_dp4_mesh_topology(mesh: Any, dp_size: int, tp_size: int) -> None:
+    """Assert v7x physical 2x2x4 torus invariants for rank-ordered `("dp", "tp")`:
+    identical Z within each DP host, intra-chip `me^1` pairs, and matching `(x,y,core)`
+    across all DP hosts for every `tp_rank`. Raises `MeshDecline` on mismatch."""
+    try:
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        attrs = tpu_distributed.global_device_attributes()
+    except Exception as exc:
+        raise MeshDecline(
+            EligibilityResult(
+                False,
+                "pallas_mesh_unavailable",
+                f"Ergo DP4 could not read TPU device attributes: {exc}",
+            )
+        ) from exc
+    if not attrs:
+        raise MeshDecline(
+            EligibilityResult(
+                False,
+                "pallas_mesh_unavailable",
+                "Ergo DP4 got empty TPU global_device_attributes()",
+            )
+        )
+    by_id = {int(a.id): a for a in attrs}
+    devs = np.asarray(mesh.devices)
+    if devs.shape != (dp_size, tp_size):
+        raise MeshDecline(
+            EligibilityResult(
+                False,
+                "pallas_mesh_mismatch",
+                f"Ergo DP4 mesh shape ({dp_size}, {tp_size}) != {devs.shape}",
+            )
+        )
+    try:
+        info = []
+        for d_idx in range(dp_size):
+            row = []
+            for t_idx in range(tp_size):
+                attr = by_id[int(devs[d_idx, t_idx].id)]
+                coords = tuple(int(c) for c in (getattr(attr, "coords", None) or ()))
+                core = (
+                    int(attr.core_on_chip)
+                    if getattr(attr, "core_on_chip", None) is not None
+                    else 0
+                )
+                row.append((coords, core))
+            info.append(row)
+    except KeyError as exc:
+        raise MeshDecline(
+            EligibilityResult(
+                False,
+                "pallas_mesh_mismatch",
+                f"Ergo DP4 device id {exc} missing from device attributes",
+            )
+        ) from exc
+
+    for d_idx in range(dp_size):
+        z_vals = {c[2] if len(c) > 2 else 0 for c, _ in info[d_idx]}
+        if len(z_vals) != 1:
+            raise MeshDecline(
+                EligibilityResult(
+                    False,
+                    "pallas_mesh_mismatch",
+                    f"Ergo DP4 dp_rank={d_idx} spans multiple z {sorted(z_vals)}",
+                )
+            )
+        for t_idx in range(tp_size):
+            c_a, core_a = info[d_idx][t_idx]
+            c_b, core_b = info[d_idx][t_idx ^ 1]
+            if c_a[:3] != c_b[:3] or core_a == core_b:
+                raise MeshDecline(
+                    EligibilityResult(
+                        False,
+                        "pallas_mesh_mismatch",
+                        f"Ergo DP4 dp_rank={d_idx} tp_rank={t_idx} and {t_idx ^ 1} "
+                        f"are not intra-chip pairs: {(c_a, core_a)} vs {(c_b, core_b)}",
+                    )
+                )
+    for t_idx in range(tp_size):
+        ref_xyc = (info[0][t_idx][0][:2], info[0][t_idx][1])
+        for d_idx in range(1, dp_size):
+            cur_xyc = (info[d_idx][t_idx][0][:2], info[d_idx][t_idx][1])
+            if cur_xyc != ref_xyc:
+                raise MeshDecline(
+                    EligibilityResult(
+                        False,
+                        "pallas_mesh_mismatch",
+                        f"Ergo DP4 tp_rank={t_idx} misaligned across dp_rank 0 vs "
+                        f"{d_idx}: {ref_xyc} vs {cur_xyc}",
+                    )
+                )
 
 
 def _has_safetensors_dir(path: Any) -> bool:
@@ -281,12 +381,26 @@ class ErgoMonoProgram:
         expert_buffer_count: int | None,
         weights_dir: str | None,
         from_model: bool,
+        layout: str = "tp",
+        dp_size: int = 1,
+        dp_rank: int = 0,
+        ep_rank: int | None = None,
     ) -> None:
         self._view = view
         self._runner = view._runner
         self._cfg = cfg
         self._tp_size = int(view.tp_size)
         self._tp_rank = int(view.tp_rank)
+        self._layout = layout
+        self._is_dp = layout == "dp4"
+        self._dp_size = int(dp_size)
+        self._dp_rank = int(dp_rank)
+        self._ep_size = self._tp_size * self._dp_size
+        self._ep_rank = (
+            self._dp_rank * self._tp_size + self._tp_rank
+            if ep_rank is None
+            else int(ep_rank)
+        )
         self._device = view.device
         self._device_type = str(getattr(self._device, "type", "cpu"))
         self._t_tok = t_tok
@@ -312,13 +426,90 @@ class ErgoMonoProgram:
         self._warmed_buckets: set[tuple[int, int]] = set()
         self._last_q_lens: tuple[int, ...] = ()
 
+    def build_mesh(self, view: Any, fallback_mesh: Any = None) -> Mesh:
+        """Build the 2D `("dp", "tp")` mesh for `DOMAIN_KERNEL_MESH`."""
+        del view
+        ep_size = self._ep_size
+        if jax.default_backend() == "tpu":
+            try:
+                from torch.tpu.pallas import get_pallas_mesh
+            except Exception as exc:
+                raise MeshDecline(
+                    EligibilityResult(
+                        False,
+                        "pallas_mesh_unavailable",
+                        f"Ergo DP4 get_pallas_mesh unavailable: {exc}",
+                    )
+                ) from exc
+            ep_pg = None
+            try:
+                from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+                ep_group = get_ep_group()
+                if ep_group is not None and ep_group.world_size == ep_size:
+                    ep_pg = ep_group.device_group
+            except Exception:
+                ep_pg = None
+            try:
+                if ep_pg is not None:
+                    mesh = get_pallas_mesh(
+                        axis_names=("dp", "tp"),
+                        mesh_shape=(self._dp_size, self._tp_size),
+                        process_group=ep_pg,
+                    )
+                else:
+                    base_mesh = get_pallas_mesh(axis_names=("tp",))
+                    devs = np.asarray(base_mesh.devices).ravel()
+                    if devs.size < ep_size:
+                        raise MeshDecline(
+                            EligibilityResult(
+                                False,
+                                "mesh_size_mismatch",
+                                f"Ergo DP4 needs {ep_size} devices, got {devs.size}",
+                            )
+                        )
+                    mesh = Mesh(
+                        devs[:ep_size].reshape(self._dp_size, self._tp_size),
+                        ("dp", "tp"),
+                    )
+            except MeshDecline:
+                raise
+            except Exception as exc:
+                raise MeshDecline(
+                    EligibilityResult(
+                        False,
+                        "pallas_mesh_unavailable",
+                        f"Ergo DP4 failed to build 2D Pallas mesh: {exc}",
+                    )
+                ) from exc
+            _verify_dp4_mesh_topology(mesh, self._dp_size, self._tp_size)
+            return mesh
+
+        devs_arr = (
+            np.asarray(fallback_mesh.devices).ravel()
+            if fallback_mesh is not None
+            and getattr(fallback_mesh, "devices", None) is not None
+            else np.asarray(jax.devices())
+        )
+        if devs_arr.size < ep_size:
+            raise MeshDecline(
+                EligibilityResult(
+                    False,
+                    "mesh_size_mismatch",
+                    f"Ergo DP4 needs {ep_size} devices, got {devs_arr.size}",
+                )
+            )
+        return Mesh(
+            devs_arr[:ep_size].reshape(self._dp_size, self._tp_size), ("dp", "tp")
+        )
+
     def buckets(self, token_paddings: tuple[int, ...]) -> Sequence[Bucket]:
         del token_paddings
         return [Bucket(self._t_tok, r * self._t_tok) for r in self._max_reqs_buckets]
 
     def load(self, mesh: Any) -> None:
         self._mesh = mesh
-        if self._tp_rank == 0:
+        if self._ep_rank == 0:
             devs = list(mesh.devices.flat)
             sample = [
                 (
@@ -332,8 +523,11 @@ class ErgoMonoProgram:
                 for idx, d in enumerate(devs[: min(16, len(devs))])
             ]
             logger.info(
-                "Ergo megakernel loading weights (tp=%d, dev=%s, aux=%s, mesh[:%d]=%s)",
+                "Ergo megakernel loading weights "
+                "(layout=%s, tp=%d, dp=%d, dev=%s, aux=%s, mesh[:%d]=%s)",
+                self._layout,
                 self._tp_size,
+                self._dp_size,
                 self._device,
                 self._cfg.aux_layers,
                 len(sample),
@@ -346,6 +540,8 @@ class ErgoMonoProgram:
                 self._cfg,
                 tp_rank=self._tp_rank,
                 tp_size=self._tp_size,
+                ep_rank=self._ep_rank,
+                ep_size=self._ep_size,
                 device=self._device,
             )
         else:
@@ -535,6 +731,7 @@ class ErgoMonoProgram:
         return {
             "num_layers": len(layer_pool),
             "num_kv_pools": len(unique_pools),
+            "num_kv_blocks": int(unique_pools[0].shape[0]),
             "page_size": self._page_size,
             "max_pages_per_seq": self._max_pages,
             "buckets": [b.key for b in self.buckets(view.token_paddings)],
@@ -556,7 +753,12 @@ class ErgoMonoProgram:
             hier=self._hier,
             rsag=self._rsag,
             comm_mode=self._comm_mode,
-            interpret=(self._device_type != "tpu"),
+            layout=self._layout,
+            interpret=(
+                pltpu.InterpretParams(detect_races=False)
+                if self._device_type != "tpu"
+                else False
+            ),
             return_logits=False,
             return_hidden=True,
             per_layer_kv=True,
@@ -576,15 +778,26 @@ class ErgoMonoProgram:
             )
             return (hidden_out, aux_out, *kv_updated)
 
-        kv_spec = P(None, None, "tp", None, None)
+        if self._is_dp:
+            kv_spec = P("dp", None, "tp", None, None)
+            ctrl_pt_spec = P("dp")
+            w_specs = tuple(
+                P(("dp", "tp")) if k in _EXPERT_WT_KEYS else P("tp") for k in _WT_KEYS
+            )
+            scalar_out_spec = P(("dp", "tp"))
+        else:
+            kv_spec = P(None, None, "tp", None, None)
+            ctrl_pt_spec = P()
+            w_specs = (P("tp"),) * n_w
+            scalar_out_spec = P("tp")
         in_specs = (
-            P(),
-            P(),
-            P(),
-            *(P("tp"),) * n_w,
+            ctrl_pt_spec,
+            ctrl_pt_spec,
+            ctrl_pt_spec,
+            *w_specs,
             *(kv_spec,) * n_kv,
         )
-        out_specs = (P("tp"), P("tp"), *(kv_spec,) * n_kv)
+        out_specs = (scalar_out_spec, scalar_out_spec, *(kv_spec,) * n_kv)
         donate = {2 + pi: 3 + n_w + pi for pi in range(n_kv)}
         jax_op = build_jax_step_op(
             _jax_fn,
@@ -592,11 +805,16 @@ class ErgoMonoProgram:
             in_specs=in_specs,
             out_specs=out_specs,
             donate=donate,
-            name=f"ergo_mk_t{bucket.T}_b{bucket.B}",
+            name=f"ergo_mk_{self._layout}_t{bucket.T}_b{bucket.B}",
         )
 
         weights_list = tuple(self._weights[k] for k in _WT_KEYS)
         kv_caches = self._kv_caches
+        is_dp = self._is_dp
+        is_cpu = self._device_type != "tpu"
+        dp_size = self._dp_size
+        dp_rank = self._dp_rank
+        ep_rank = self._ep_rank
 
         def step(
             tok_in: torch.Tensor,
@@ -614,6 +832,32 @@ class ErgoMonoProgram:
             ctrl = torch.stack(
                 (ctrl_tok, ctrl_pos, torch.zeros_like(ctrl_tok)), dim=0
             ).to(torch.int32)
+            if is_dp:
+                if is_cpu and dp_size > 1:
+                    ctrl_in = torch.full(
+                        (dp_size, *ctrl.shape), -1, dtype=ctrl.dtype, device=ctrl.device
+                    )
+                    ctrl_in[dp_rank].copy_(ctrl)
+                    pt_swa_in = torch.zeros(
+                        (dp_size, *pt_swa.shape),
+                        dtype=pt_swa.dtype,
+                        device=pt_swa.device,
+                    )
+                    pt_swa_in[dp_rank].copy_(pt_swa)
+                    pt_gl_in = torch.zeros(
+                        (dp_size, *pt_gl.shape),
+                        dtype=pt_gl.dtype,
+                        device=pt_gl.device,
+                    )
+                    pt_gl_in[dp_rank].copy_(pt_gl)
+                    outs = jax_op(
+                        ctrl_in, pt_swa_in, pt_gl_in, *weights_list, *kv_caches
+                    )
+                    return outs[0][ep_rank], outs[1][ep_rank]
+                outs = jax_op(
+                    ctrl[None], pt_swa[None], pt_gl[None], *weights_list, *kv_caches
+                )
+                return outs[0][0], outs[1][0]
             outs = jax_op(ctrl, pt_swa, pt_gl, *weights_list, *kv_caches)
             return outs[0][0], outs[1][0]
 
@@ -691,6 +935,21 @@ class ErgoMonoProgram:
         ):
             return None
 
+        runner = self._runner
+        dp_max_reqs = (
+            int(getattr(runner, "_dp_step_max_reqs", 0) or 0) if self._is_dp else 0
+        )
+        if self._is_dp and getattr(runner, "_dp_dummy_active", False):
+            eff_reqs = max(1, dp_max_reqs)
+            chosen_max_reqs = next(
+                (r for r in self._max_reqs_buckets if r >= eff_reqs), None
+            )
+            if chosen_max_reqs is None:
+                return StepDecision(False, "stock_over_batch", 0, 0)
+            self._last_q_lens = ()
+            bucket_rows = chosen_max_reqs * self._t_tok
+            return StepDecision(True, f"mk_dp_idle_b{bucket_rows}", 0, 0, bucket_rows)
+
         num_reqs, start_idx, q_vals, pos_np = self._host_batch_info(fwd)
         if num_reqs <= 0:
             return StepDecision(False, "stock_n0", 0, 0)
@@ -715,7 +974,6 @@ class ErgoMonoProgram:
                 eff_pages = min(eff_pages, int(bt_2d.shape[1]))
 
         max_ctx = eff_pages * self._page_size
-        runner = self._runner
         batch = getattr(runner, "input_batch", None)
         num_comp = getattr(batch, "num_computed_tokens_cpu", None) if batch else None
         num_prompt = getattr(batch, "num_prompt_tokens", None) if batch else None
@@ -740,8 +998,9 @@ class ErgoMonoProgram:
                 if p0 + q - 1 >= max_ctx:
                     return StepDecision(False, "stock_over_ctx", num_reqs, max(q_lens))
 
+        eff_reqs = max(num_reqs, dp_max_reqs) if self._is_dp else num_reqs
         chosen_max_reqs = next(
-            (r for r in self._max_reqs_buckets if r >= num_reqs), None
+            (r for r in self._max_reqs_buckets if r >= eff_reqs), None
         )
         if chosen_max_reqs is None:
             return StepDecision(False, "stock_over_batch", num_reqs, max(q_lens))
@@ -769,52 +1028,76 @@ class ErgoMonoProgram:
         step = fwd.steps[bucket_key]
         max_reqs = decision.bucket_t // self._t_tok
         mr = round_up(decision.bucket_t, 8)
-        q_lens = self._last_q_lens
-        if len(q_lens) != decision.num_reqs:
-            _n, _s, q_vals, _p = self._host_batch_info(fwd)
-            assert q_vals is not None
-            q_lens = tuple(q_vals[i + 1] - q_vals[i] for i in range(decision.num_reqs))
-
-        gather_list = [0] * mr
-        valid_list = [False] * mr
-        active_slots: list[int] = []
-        flat_off = 0
-        for b_idx, q_len in enumerate(q_lens):
-            r0 = b_idx * self._t_tok
-            for t in range(q_len):
-                slot = r0 + t
-                gather_list[slot] = flat_off + t
-                valid_list[slot] = True
-                active_slots.append(slot)
-            flat_off += q_len
-
         dev = ctx.input_ids.device
-        tok_in = _pad_or_slice_1d(ctx.input_ids, mr)
-        pos_in = _pad_or_slice_1d(ctx.positions, mr)
-        gather_idx = torch.tensor(gather_list, dtype=torch.int32, device=dev)
-        valid_mask = torch.tensor(valid_list, dtype=torch.bool, device=dev)
+        if decision.num_reqs == 0:
+            tok_in = torch.zeros((mr,), dtype=torch.int32, device=dev)
+            pos_in = torch.full((mr,), -1, dtype=torch.int32, device=dev)
+            gather_idx = torch.zeros((mr,), dtype=torch.int32, device=dev)
+            valid_mask = torch.zeros((mr,), dtype=torch.bool, device=dev)
+            pt_swa = torch.zeros(
+                (max_reqs, self._max_pages), dtype=torch.int32, device=dev
+            )
+            pt_gl = torch.zeros(
+                (max_reqs, self._max_pages), dtype=torch.int32, device=dev
+            )
+            active_slots: list[int] = []
+            flat_off = 0
+        else:
+            q_lens = self._last_q_lens
+            if len(q_lens) != decision.num_reqs:
+                _n, _s, q_vals, _p = self._host_batch_info(fwd)
+                assert q_vals is not None
+                q_lens = tuple(
+                    q_vals[i + 1] - q_vals[i] for i in range(decision.num_reqs)
+                )
 
-        assert fwd.attn_metadata is not None
-        pt_swa = _format_block_table(
-            fwd.attn_metadata[self._swa_layer_name],
-            max_reqs,
-            self._max_pages,
-            dev,
-            num_reqs=decision.num_reqs,
-        )
-        pt_gl = _format_block_table(
-            fwd.attn_metadata[self._gl_layer_name],
-            max_reqs,
-            self._max_pages,
-            dev,
-            num_reqs=decision.num_reqs,
-        )
+            gather_list = [0] * mr
+            valid_list = [False] * mr
+            active_slots = []
+            flat_off = 0
+            for b_idx, q_len in enumerate(q_lens):
+                r0 = b_idx * self._t_tok
+                for t in range(q_len):
+                    slot = r0 + t
+                    gather_list[slot] = flat_off + t
+                    valid_list[slot] = True
+                    active_slots.append(slot)
+                flat_off += q_len
+
+            tok_in = _pad_or_slice_1d(ctx.input_ids, mr)
+            pos_in = _pad_or_slice_1d(ctx.positions, mr)
+            gather_idx = torch.tensor(gather_list, dtype=torch.int32, device=dev)
+            valid_mask = torch.tensor(valid_list, dtype=torch.bool, device=dev)
+
+            assert fwd.attn_metadata is not None
+            pt_swa = _format_block_table(
+                fwd.attn_metadata[self._swa_layer_name],
+                max_reqs,
+                self._max_pages,
+                dev,
+                num_reqs=decision.num_reqs,
+            )
+            pt_gl = _format_block_table(
+                fwd.attn_metadata[self._gl_layer_name],
+                max_reqs,
+                self._max_pages,
+                dev,
+                num_reqs=decision.num_reqs,
+            )
 
         hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl)
 
         total_tokens = flat_off
-        out_rows = fwd.num_tokens if fwd.num_tokens is not None else total_tokens
-        is_identity = active_slots == list(range(total_tokens))
+        out_rows = (
+            fwd.num_tokens
+            if fwd.num_tokens is not None
+            else (
+                int(ctx.input_ids.shape[0]) if decision.num_reqs == 0 else total_tokens
+            )
+        )
+        is_identity = decision.num_reqs > 0 and active_slots == list(
+            range(total_tokens)
+        )
         if is_identity and total_tokens == out_rows and out_rows <= mr:
             hidden_out = hidden_mr[:out_rows]
             if self._cfg.aux_layers:
@@ -845,7 +1128,32 @@ class ErgoMonoProgram:
         return hidden_out, [a_out[i] for i in range(n_aux)]
 
 
-def create(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
+def _dp_and_ep_ranks(tp_rank: int, tp_size: int) -> tuple[int, int]:
+    """Best-effort `(dp_rank, ep_rank)` from vLLM/EP groups."""
+    dp_rank = 0
+    try:
+        from vllm.distributed import get_dp_group
+
+        dp_group = get_dp_group()
+        if dp_group is not None:
+            dp_rank = int(dp_group.rank_in_group)
+    except (AssertionError, AttributeError, ImportError, RuntimeError):
+        dp_rank = 0
+    ep_rank = dp_rank * tp_size + tp_rank
+    try:
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        ep_group = get_ep_group()
+        if ep_group is not None:
+            ep_rank = int(ep_group.rank_in_group)
+    except (AssertionError, AttributeError, ImportError, RuntimeError):
+        pass
+    return dp_rank, ep_rank
+
+
+def _create_impl(
+    view: Any, options: Mapping[str, Any], *, layout: str
+) -> ErgoMonoProgram | Decline:
     """Validate Ergo runner/checkpoint config and instantiate `ErgoMonoProgram`."""
     hf_cfg = view.hf_config
     if hf_cfg is None:
@@ -866,13 +1174,26 @@ def create(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
             f"got {cfg.quantization!r}",
         )
 
+    is_dp = layout == "dp4"
+    parallel_cfg = getattr(view._runner, "parallel_config", None) or getattr(
+        view.vllm_config, "parallel_config", None
+    )
+    dp_size = int(getattr(parallel_cfg, "data_parallel_size", 1) or 1) if is_dp else 1
+    if is_dp and dev_type == "tpu" and dp_size <= 1:
+        return Decline(
+            "ergo_unsupported_config",
+            f"Ergo DP4 requires data_parallel_size > 1 on TPU, got {dp_size}",
+        )
+    ep_size = view.tp_size * dp_size
+
     try:
         t_tok = int(options.get("T", _DEFAULT_T))
         page_size = int(options.get("page_size", _DEFAULT_PAGE_SIZE))
+        default_buckets = _DEFAULT_DP4_MAX_REQS if is_dp else _DEFAULT_MAX_REQS
         max_reqs_buckets = _parse_int_tuple(
-            options.get("max_reqs", options.get("buckets")), _DEFAULT_MAX_REQS
+            options.get("max_reqs", options.get("buckets")), default_buckets
         )
-        cfg.validate(view.tp_size, page_size)
+        cfg.validate(view.tp_size, page_size, ep_size=ep_size)
     except (TypeError, ValueError) as exc:
         return Decline("ergo_unsupported_config", str(exc))
 
@@ -886,6 +1207,9 @@ def create(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
             "Ergo megakernel needs a local safetensors directory or loaded model",
         )
 
+    dp_rank, ep_rank = (
+        _dp_and_ep_ranks(view.tp_rank, view.tp_size) if is_dp else (0, view.tp_rank)
+    )
     k_default = 1024 if cfg.hidden_size >= 4096 else 128
     hier = options.get("hier")
     expert_n_tile = options.get("expert_n_tile")
@@ -907,7 +1231,21 @@ def create(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
         ),
         weights_dir=os.fspath(weights_dir) if weights_dir is not None else None,
         from_model=from_model,
+        layout=layout,
+        dp_size=dp_size,
+        dp_rank=dp_rank,
+        ep_rank=ep_rank,
     )
 
 
-__all__ = ["ErgoMonoProgram", "create"]
+def create(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
+    """Create `ErgoMonoProgram` for `layout='tp'` (`TP=32, EP=32`)."""
+    return _create_impl(view, options, layout="tp")
+
+
+def create_dp4(view: Any, options: Mapping[str, Any]) -> ErgoMonoProgram | Decline:
+    """Create `ErgoMonoProgram` for Layout D (`layout='dp4'`, `TP8 x DP4 + EP32`)."""
+    return _create_impl(view, options, layout="dp4")
+
+
+__all__ = ["ErgoMonoProgram", "create", "create_dp4"]

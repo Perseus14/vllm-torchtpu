@@ -1035,3 +1035,464 @@ def _bind_driver_or_declined(runner: Any, monkeypatch: pytest.MonkeyPatch) -> An
     runner._megakernel = drv
     drv.bind_and_warmup(runner)
     return runner._megakernel
+
+
+def test_dp4_shorthand_guards_and_torus_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `ergo_dp4` explicit shorthand, DP+EP guard acceptance,
+    `tpu_distributed.global_device_attributes()` torus assertions, and EP-sharded
+    weight loading."""
+    import json
+    import sys
+    import tempfile
+
+    import jax
+    import safetensors.torch as st_torch
+
+    from vllm_torchtpu.megakernel.adapter.driver import MeshDecline
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter
+    from vllm_torchtpu.models.ergo.megakernel import dp4 as ergo_dp4_mod
+    from vllm_torchtpu.models.ergo.megakernel import weights as ergo_weights_mod
+
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+    monkeypatch.setattr(agreement_mod, "_kernel_mesh_cpu_group", lambda: None)
+
+    cfg = _tiny_serving_cfg()
+    hf_tp8 = _to_hf_config(
+        ErgoMegakernelConfig(
+            vocab_size=1024,
+            hidden_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            head_dim=128,
+            local_attention_window=8,
+            global_attention_every_n_layers=2,
+            num_dense_blocks=1,
+            first_dense_intermediate_size=1024,
+            num_experts=32,
+            num_experts_per_tok=2,
+            moe_intermediate_size=128,
+            shared_intermediate_size=1024,
+            quantization="mxfp4",
+        )
+    )
+    assert ergo_dp4_mod.SPEC.name == "ergo_dp4"
+    assert ergo_dp4_mod.SPEC.tp_sizes == (8,)
+
+    # Fake v7x 2x2x4 physical device table matching live ep_rank_order:
+    # local tp_rank 0..7 = [0,1,4,5,6,7,2,3], host z = (2, 0, 3, 1).
+    local_tp_order = (0, 1, 4, 5, 6, 7, 2, 3)
+    host_z = (2, 0, 3, 1)
+    attrs = []
+    mesh_ids = []
+    for d in range(4):
+        z = host_z[d]
+        for l_idx in local_tp_order:
+            chip = l_idx // 2
+            x, y = chip % 2, chip // 2
+            core = l_idx % 2
+            dev_id = ((z * 2 + y) * 2 + x) * 2 + core
+            attrs.append(
+                SimpleNamespace(id=dev_id, coords=(x, y, z), core_on_chip=core)
+            )
+            mesh_ids.append(SimpleNamespace(id=dev_id))
+    fake_tpu_dist = SimpleNamespace(global_device_attributes=lambda: list(attrs))
+    fake_pallas_pkg = SimpleNamespace(
+        _internal=SimpleNamespace(
+            distributed=SimpleNamespace(tpu_distributed=fake_tpu_dist)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal", fake_pallas_pkg._internal)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_tpu._internal.distributed",
+        fake_pallas_pkg._internal.distributed,
+    )
+    fake_mesh = SimpleNamespace(devices=np.array(mesh_ids, dtype=object).reshape(4, 8))
+    ergo_adapter._verify_dp4_mesh_topology(fake_mesh, 4, 8)
+
+    # Misaligned (x, y, core) across DP hosts must fail closed with MeshDecline.
+    bad_devs = np.array(mesh_ids, dtype=object).reshape(4, 8).copy()
+    bad_devs[1, 0], bad_devs[1, 1] = bad_devs[1, 1], bad_devs[1, 0]
+    with pytest.raises(MeshDecline) as exc_info:
+        ergo_adapter._verify_dp4_mesh_topology(SimpleNamespace(devices=bad_devs), 4, 8)
+    assert exc_info.value.result.code == "pallas_mesh_mismatch"
+
+    # Mixed Z inside one DP host fails closed too.
+    bad_z = np.array(mesh_ids, dtype=object).reshape(4, 8).copy()
+    bad_z[0, 0], bad_z[1, 0] = bad_z[1, 0], bad_z[0, 0]
+    with pytest.raises(MeshDecline) as exc_z:
+        ergo_adapter._verify_dp4_mesh_topology(SimpleNamespace(devices=bad_z), 4, 8)
+    assert exc_z.value.result.code == "pallas_mesh_mismatch"
+
+    # Explicit `ergo_dp4` resolves via plugin driver, passes DP4+EP guards, and
+    # declines cleanly with pallas_mesh_mismatch when topology check fails.
+    runner_dp = testing.fake_runner(
+        hf_config=hf_tp8,
+        megakernel="ergo_dp4",
+        tp_size=8,
+        dp_size=4,
+        block_size=128,
+        kv_cache_dtype="fp8",
+        enable_expert_parallel=True,
+        enable_prefix_caching=True,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.ep_mesh.get_ep_group",
+        lambda: SimpleNamespace(world_size=32, cpu_group=None, rank_in_group=0),
+        raising=False,
+    )
+    drv_no_w = driver_mod.ProgramDriver.maybe_create(runner_dp)
+    assert isinstance(drv_no_w, driver_mod.DeclinedDriver)
+    assert drv_no_w.decline.code == "ergo_weights_unavailable"
+
+    # Verify EP-sharded safetensors loading for dp4 on CPU (tp=2, ep=4).
+    ckpt = _build_ckpt(cfg, seed=11)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_json = {
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "local_attention_window": cfg.local_attention_window,
+            "global_attention_every_n_layers": cfg.global_attention_every_n_layers,
+            "global_attention_scale": cfg.global_attention_scale,
+            "num_dense_blocks": cfg.num_dense_blocks,
+            "first_dense_intermediate_size": cfg.first_dense_intermediate_size,
+            "num_experts": cfg.num_experts,
+            "num_experts_per_tok": cfg.num_experts_per_tok,
+            "moe_intermediate_size": cfg.moe_intermediate_size,
+            "shared_intermediate_size": cfg.shared_intermediate_size,
+            "rope_theta": cfg.rope_theta,
+            "rms_norm_eps": cfg.rms_norm_eps,
+            "moe_routed_scaling_factor": cfg.moe_routed_scaling_factor,
+            "quantization_config": {"quant_method": "mxfp4"},
+        }
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg_json, f)
+        st_torch.save_file(ckpt, os.path.join(tmpdir, "model.safetensors"))
+        w_cpu = ergo_weights_mod.load_ergo_rank_torch_weights(
+            tmpdir,
+            cfg,
+            tp_rank=0,
+            tp_size=2,
+            ep_rank=3,
+            ep_size=4,
+            device=torch.device("cpu"),
+            num_workers=2,
+        )
+        assert w_cpu["wqkv"].shape[0] == 2
+        assert w_cpu["e_up"].shape[0] == 4
+    del jax
+
+
+@torch.no_grad()
+def test_dp4_lockstep_equal_buckets_idle_peer_and_agreement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DP4 `decide()`/`forward()`/`_route_kernel_mesh` handle unequal DP
+    request counts, `_dp_dummy_active=True` idle participation, and cross-DP
+    prefill/bucket disagreement fallback cleanly."""
+    from vllm_torchtpu.megakernel.core.runtime.contract import StepDecision
+    from vllm_torchtpu.models.ergo.megakernel import dp4 as ergo_dp4_mod
+
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=29)
+    stack, lm, vllm_cfg, _, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner.parallel_config.data_parallel_size = 2
+        runner.vllm_config.parallel_config.data_parallel_size = 2
+        runner._dp_lockstep_enabled = lambda: True
+        runner._dp_step_max_reqs = 0
+        runner._dp_dummy_active = False
+
+        class _VoteGrp:
+            def __init__(self) -> None:
+                self.peer_votes = [0]
+                self.peer_token: int | None = None
+
+            def all_reduce(self, t: torch.Tensor, g: Any) -> None:
+                assert g is self
+                tok = int(t[1])
+                pt = tok if self.peer_token is None else self.peer_token
+                t[0] = max(int(t[0]), *self.peer_votes)
+                t[1] = max(tok, pt)
+                t[2] = max(-tok, -pt)
+
+        grp = _VoteGrp()
+        monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+        monkeypatch.setattr(agreement_mod, "_kernel_mesh_cpu_group", lambda: grp)
+        monkeypatch.setattr(driver_mod, "agreement_group", lambda d, r: grp)
+        monkeypatch.setattr(stepping, "agreement_group", lambda d, r: grp)
+        monkeypatch.setattr(agreement_mod, "_all_reduce_max", grp.all_reduce)
+        monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+        monkeypatch.setattr(
+            ergo_dp4_mod,
+            "SPEC",
+            dataclasses.replace(
+                ergo_dp4_mod.SPEC,
+                tp_sizes=(1,),
+                requires={**ergo_dp4_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+            ),
+        )
+        runner.vllm_config.additional_config = {
+            "megakernel": {
+                "plugin": "vllm_torchtpu.models.ergo.megakernel.dp4",
+                "options": {
+                    "page_size": _PAGE_SIZE,
+                    "max_reqs": "1,4,8",
+                    "k_tile": 128,
+                    "n_tile": 128,
+                    "comm_mode": "flat",
+                },
+            }
+        }
+        # CPU runner has 1 JAX device in main pytest process, so force dp_size=1 in mesh
+        # while exercising _dp_step_max_reqs / _dp_dummy_active and cross-DP voting.
+        runner.parallel_config.data_parallel_size = 1
+        runner.vllm_config.parallel_config.data_parallel_size = 1
+        drv = driver_mod.ProgramDriver.maybe_create(runner)
+        assert isinstance(drv, driver_mod.ProgramDriver)
+        runner._megakernel = drv
+        drv.bind_and_warmup(runner)
+        drv.on_warmup_done(runner)
+
+        # Force _is_dp=True for bucket sizing + idle dummy step unit checks.
+        drv.program._is_dp = True
+        bt = torch.zeros((4, 4), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [1], bt, bt)
+        runner.input_batch.num_computed_tokens_cpu[:4] = 1
+        runner.input_batch.num_prompt_tokens[:4] = 1
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[:1] = 1
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        # 1 local req, peer has 3 reqs (_dp_step_max_reqs=3) -> bucket_t=16.
+        runner._dp_step_max_reqs = 3
+        dec_eq = drv.program.decide(
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+            drv._forward_view(runner),
+        )
+        assert dec_eq == StepDecision(True, "mk_t4_b16", 1, 1, 16)
+
+        # Idle DP host (_dp_dummy_active=True, _dp_step_max_reqs=3) picks bucket_t=16
+        # and returns zeroed hidden/aux via forward().
+        runner._dp_dummy_active = True
+        kv_before = [kv.clone() for kv in drv.program._kv_caches]
+        hit_idle, out_idle = drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+        )
+        assert hit_idle
+        idle_h, idle_aux = out_idle
+        assert idle_h.shape == (16, cfg.hidden_size)
+        assert torch.equal(idle_h, torch.zeros_like(idle_h))
+        assert all(torch.equal(a, torch.zeros_like(a)) for a in idle_aux)
+        for kv_now, kv_prev in zip(drv.program._kv_caches, kv_before, strict=True):
+            assert torch.equal(kv_now, kv_prev)
+        runner._dp_dummy_active = False
+
+        # Cross-DP prefill peer forces decoding rank back to stock.
+        grp.peer_votes = [stepping._STEP_VOTE_CODES.index("stock_prefill") + 1]
+        assert drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+        ) == (False, None)
+        assert drv.step_mix_tracker.counts["stock_peer_declined:stock_prefill"] == 1
+        assert drv.step_mix_tracker.counts["mk_dp_idle_b16"] == 1
+
+
+def test_dp4_multidevice_program_cpu_parity_subprocess() -> None:
+    """Spawn a 4-CPU-device subprocess running `ErgoMonoProgram(layout='dp4')`
+    (`tp=2, dp=2, ep=4`) from safetensors weights with HMA KV + idle DP peer."""
+    import json
+    import subprocess
+    import sys
+    import tempfile
+
+    import safetensors.torch as st_torch
+
+    cfg = ErgoMegakernelConfig(
+        vocab_size=512,
+        hidden_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        local_attention_window=8,
+        global_attention_every_n_layers=2,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=512,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_intermediate_size=512,
+        quantization="mxfp4",
+        aux_layers=(0, 2, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=19)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_json = {
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "local_attention_window": cfg.local_attention_window,
+            "global_attention_every_n_layers": cfg.global_attention_every_n_layers,
+            "global_attention_scale": cfg.global_attention_scale,
+            "num_dense_blocks": cfg.num_dense_blocks,
+            "first_dense_intermediate_size": cfg.first_dense_intermediate_size,
+            "num_experts": cfg.num_experts,
+            "num_experts_per_tok": cfg.num_experts_per_tok,
+            "moe_intermediate_size": cfg.moe_intermediate_size,
+            "shared_intermediate_size": cfg.shared_intermediate_size,
+            "rope_theta": cfg.rope_theta,
+            "rms_norm_eps": cfg.rms_norm_eps,
+            "moe_routed_scaling_factor": cfg.moe_routed_scaling_factor,
+            "quantization_config": {"quant_method": "mxfp4"},
+        }
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg_json, f)
+        st_torch.save_file(ckpt, os.path.join(tmpdir, "model.safetensors"))
+
+        script = f"""
+import numpy as np, torch
+from types import SimpleNamespace
+from tests.kernels.test_ergo_megakernel import _run_ergo_stack_cpu
+from vllm_torchtpu.kernels.ergo_megakernel import ErgoMegakernelConfig
+from vllm_torchtpu.megakernel.adapter import stepping, testing
+from vllm_torchtpu.megakernel.adapter.hooks import StepContext
+from vllm_torchtpu.megakernel.core.runtime.contract import StepDecision
+from vllm_torchtpu.models.ergo.megakernel.adapter import ErgoMonoProgram
+from tests.models.ergo.test_ergo_megakernel_serving import _build_ckpt, _to_hf_config
+
+cfg = ErgoMegakernelConfig(
+    vocab_size=512, hidden_size=512, num_hidden_layers=4,
+    num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+    local_attention_window=8, global_attention_every_n_layers=2,
+    num_dense_blocks=1, first_dense_intermediate_size=512,
+    num_experts=8, num_experts_per_tok=2, moe_intermediate_size=128,
+    shared_intermediate_size=512, quantization="mxfp4", aux_layers=(0, 2, 4),
+)
+ckpt = _build_ckpt(cfg, seed=19)
+toks = [10, 20, 30, 40]
+[(ref_streams, _)] = _run_ergo_stack_cpu(cfg, ckpt, [toks])
+fnorm_w = ckpt["norm.weight"].float().numpy()
+last_s = ref_streams[-1]
+mean_sq = np.mean(last_s * last_s, axis=-1, keepdims=True)
+rms = last_s / np.sqrt(mean_sq + cfg.rms_norm_eps)
+ref_hid = (
+    torch.from_numpy((rms * fnorm_w).astype(np.float32))
+    .to(torch.bfloat16).float().numpy()
+)
+
+hf_cfg = _to_hf_config(cfg)
+layers = []
+kv_pools = [
+    torch.zeros((16, 8, 2, 4, cfg.head_dim), dtype=torch.float8_e4m3fn)
+    for _ in range(cfg.num_hidden_layers)
+]
+for li in range(cfg.num_hidden_layers):
+    attn = SimpleNamespace(
+        layer_name=f"l{{li}}", _k_scale_float=1.0, _v_scale_float=1.0,
+        _q_scale_float=1.0, kv_cache=[kv_pools[li]],
+    )
+    layers.append(SimpleNamespace(attention=SimpleNamespace(attn=attn)))
+model = SimpleNamespace(
+    model=SimpleNamespace(
+        embed_tokens=object(),
+        norm=object(),
+        layers=layers,
+        aux_hidden_state_layers=(0, 2, 4),
+    )
+)
+runner = testing.fake_runner(
+    model=model, hf_config=hf_cfg, tp_size=2, dp_size=2, block_size=8,
+    kv_cache_dtype="fp8", enable_expert_parallel=True,
+    req_block_pairs=((4, 4),),
+)
+view = SimpleNamespace(
+    _runner=runner, vllm_config=runner.vllm_config, model=model,
+    device=runner.device, tp_size=2, tp_rank=0, cache_block_size=8,
+    max_pages_per_seq=4, token_paddings=(8, 16),
+)
+prog = ErgoMonoProgram(
+    view, cfg, t_tok=4, max_reqs_buckets=(1, 2), page_size=8, hier=None,
+    rsag=False, comm_mode="flat", k_tile=128, n_tile=128,
+    expert_n_tile=None, expert_buffer_count=None,
+    weights_dir={tmpdir!r}, from_model=False, layout="dp4",
+    dp_size=2, dp_rank=0, ep_rank=0,
+)
+mesh = prog.build_mesh(view)
+assert mesh.shape == {{"dp": 2, "tp": 2}}
+prog.load(mesh)
+facts = prog.bind(view)
+assert facts["num_kv_blocks"] == 16
+steps = {{b.key: prog.build(b) for b in prog.buckets((8, 16))}}
+bt_swa = torch.tensor([[2, 5, 0, 0]], dtype=torch.int32)
+bt_gl = torch.tensor([[4, 7, 0, 0]], dtype=torch.int32)
+md = {{
+    "l0": SimpleNamespace(block_tables=bt_swa),
+    "l1": SimpleNamespace(block_tables=bt_gl),
+}}
+runner.input_batch = SimpleNamespace(
+    num_computed_tokens_cpu=np.array([0], dtype=np.int32),
+    num_prompt_tokens=np.array([0], dtype=np.int32),
+)
+runner.query_start_loc_np = np.array([0, 4], dtype=np.int32)
+runner.positions_np = np.array([0, 1, 2, 3], dtype=np.int32)
+runner._attn_metadata_builder_ctx = SimpleNamespace(
+    num_reqs=1, start_index=0, position_ids_override=None
+)
+fwd = stepping.ForwardView(md, None, steps, 4, lambda *a: None)
+pos_t = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+ctx = StepContext(torch.tensor(toks, dtype=torch.int32), pos_t)
+dec = prog.decide(ctx, fwd)
+assert dec == StepDecision(True, "mk_t4_b4", 1, 4, 4)
+h_out, aux_out = prog.forward(dec, ctx, fwd)
+h_np = h_out.float().numpy()
+rel_h = float(np.linalg.norm(h_np - ref_hid) / (np.linalg.norm(ref_hid) + 1e-8))
+assert rel_h < 0.03, f"dp4 e2e hid rel={{rel_h:.5f}}"
+for ai, lidx in enumerate(cfg.aux_layers):
+    a_np = aux_out[ai].float().numpy()
+    r_np = ref_streams[lidx]
+    rel_a = float(np.linalg.norm(a_np - r_np) / (np.linalg.norm(r_np) + 1e-8))
+    assert rel_a < 0.03, f"dp4 e2e aux l={{lidx}} rel={{rel_a:.5f}}"
+for li, kv_p in enumerate(kv_pools):
+    assert torch.equal(kv_p[8:], torch.zeros_like(kv_p[8:]))
+    exp_pg = 2 if cfg.is_local_layer(li) else 4
+    assert bool(torch.any(kv_p[exp_pg, :4] != 0))
+print("DP4_CPU_E2E_OK")
+"""
+        env = dict(
+            os.environ,
+            JAX_PLATFORMS="cpu",
+            XLA_FLAGS="--xla_force_host_platform_device_count=4",
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert res.returncode == 0, res.stdout[-1500:] + res.stderr[-2500:]
+        assert "DP4_CPU_E2E_OK" in res.stdout

@@ -994,6 +994,7 @@ class TPUModelRunner(GPUModelRunner):
         # DP-wide (min, max) active request count reported to TpuDpScheduler,
         # or None when DP lockstep coordination did not run.
         self._dp_step_running_reqs_bounds: tuple[int, int] | None = None
+        self._dp_dummy_active = False
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
 
@@ -7129,8 +7130,11 @@ class TPUModelRunner(GPUModelRunner):
                 kv_cache_bundle=self._kv_cache_bundle,
             ),
             # Dummy, precompile and profile forwards always run (and so
-            # compile) the stock model, even where the megakernel would serve.
-            megakernel_adapter.suppressed(self),
+            # compile) the stock model, except DP lockstep idle chunks where
+            # cross-DP megakernels participate as zero-row peers.
+            contextlib.nullcontext()
+            if dp_lockstep
+            else megakernel_adapter.suppressed(self),
         ):
             if self.supports_mm_inputs and self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(input_ids, None)
@@ -7143,12 +7147,18 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
-            out, _ = self.forward_model(
-                input_ids=input_ids,
-                positions=position_ids,
-                inputs_embeds=inputs_embeds,
-                intermediate_tensors=intermediate_tensors,
-            )
+            if dp_lockstep:
+                self._dp_dummy_active = True
+            try:
+                out, _ = self.forward_model(
+                    input_ids=input_ids,
+                    positions=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    intermediate_tensors=intermediate_tensors,
+                )
+            finally:
+                if dp_lockstep:
+                    self._dp_dummy_active = False
             if isinstance(out, IntermediateTensors):
                 if through_handoff:
                     # The output leaves at the bucket's row count; it is
