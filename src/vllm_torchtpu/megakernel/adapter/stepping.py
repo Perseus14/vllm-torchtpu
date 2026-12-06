@@ -28,6 +28,8 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.adapter.agreement import (
     agree_on_decline,
     agreement_group,
+    decline_code_from_vote,
+    vote_code_for_decline,
 )
 from vllm_torchtpu.megakernel.adapter.guards import _aux_hidden_layers
 from vllm_torchtpu.megakernel.adapter.hooks import StepContext, is_suppressed
@@ -248,7 +250,63 @@ class StepRouting:
         ctx = StepContext(input_ids, positions, inputs_embeds, intermediate_tensors)
         return self._route(ctx, runner)
 
+    def dp_step_pre_vote(
+        self,
+        runner: Any,
+        scheduler_output: Any,
+        local_num_chunks: int,
+        local_max_chunk_reqs: int,
+    ) -> tuple[bool, int]:
+        """Vote on step eligibility before `_dp_coordinated_step` so all DP
+        hosts can share that single CPU `all_reduce` instead of running a
+        second collective inside `_route_kernel_mesh`."""
+        if not getattr(self, "_bound", False) or (
+            getattr(self, "_domain", DOMAIN_TP) != DOMAIN_KERNEL_MESH
+        ):
+            return False, 0
+        pre_fn = getattr(self.program, "pre_decide_dp", None)
+        if not callable(pre_fn):
+            return False, 0
+        decline: EligibilityResult | None
+        if is_suppressed(runner) or (
+            not getattr(self, "_supports_aux_hidden_states", False)
+            and bool(_aux_hidden_layers(self._backbone))
+        ):
+            decline = EligibilityResult(False, "stock_early", "")
+        else:
+            decline = pre_fn(
+                runner, scheduler_output, local_num_chunks, local_max_chunk_reqs
+            )
+        return True, vote_code_for_decline(decline, _STEP_VOTE_CODES)
+
+    def dp_step_pre_resolve(
+        self,
+        runner: Any,
+        agreed_vote: int,
+        target_num_chunks: int,
+        local_num_reqs: int,
+    ) -> tuple[bool, int | str]:
+        """Resolve `_dp_coordinated_step`'s pre-vote outputs identically across
+        all DP hosts."""
+        if agreed_vote > 0:
+            return False, decline_code_from_vote(agreed_vote, _STEP_VOTE_CODES)
+        if target_num_chunks != 1:
+            return False, "stock_over_batch"
+        bucket_fn = getattr(self.program, "resolve_dp_bucket_t", None)
+        if not callable(bucket_fn):
+            return False, "stock_unsupported"
+        bucket_t = bucket_fn(runner, local_num_reqs)
+        if bucket_t is None:
+            return False, "stock_over_batch"
+        return True, int(bucket_t)
+
     def _route_kernel_mesh(self, ctx: StepContext, runner: Any) -> bool:
+        pre = getattr(runner, "_dp_step_mk_pre_decision", None)
+        if pre is not None and not pre[0]:
+            reason = str(pre[1])
+            key = reason if reason.startswith("stock_") else f"stock_{reason}"
+            return self._note_step(key, False, use_ab=False)
+
         local_decline: EligibilityResult | None = None
         decision: Any = None
         fwd: ForwardView | None = None
@@ -280,6 +338,24 @@ class StepRouting:
                     local_decline = EligibilityResult(False, decision.reason, "")
                 else:
                     token = int(decision.bucket_t)
+
+        if pre is not None:
+            expected_t = int(pre[1])
+            if (
+                local_decline is not None
+                or decision is None
+                or not decision.eligible
+                or token != expected_t
+            ):
+                raise RuntimeError(
+                    "Megakernel DP pre-vote mismatch after _dp_coordinated_step: "
+                    f"expected bucket_t={expected_t}, got "
+                    f"{local_decline or decision}"
+                )
+            assert decision is not None and fwd is not None
+            run = self._note_step(decision.reason, True, use_ab=False)
+            self._pending = (decision, fwd, ctx) if run else None
+            return run
 
         agreed = agree_on_decline(
             local_decline,

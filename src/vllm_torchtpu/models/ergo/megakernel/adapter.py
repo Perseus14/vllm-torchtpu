@@ -925,6 +925,93 @@ class ErgoMonoProgram:
         q_vals = [int(x) for x in qsl_host[: n_r + 1]]
         return n_r, start_index, q_vals, getattr(runner, "positions_np", None)
 
+    def resolve_dp_bucket_t(self, runner: Any, local_num_reqs: int) -> int | None:
+        """Choose the uniform DP-step `bucket_t` from `_dp_step_max_reqs`."""
+        dp_max_reqs = (
+            int(getattr(runner, "_dp_step_max_reqs", 0) or 0) if self._is_dp else 0
+        )
+        base = max(1, local_num_reqs) if local_num_reqs == 0 else local_num_reqs
+        eff_reqs = max(base, dp_max_reqs) if self._is_dp else base
+        chosen = next((r for r in self._max_reqs_buckets if r >= eff_reqs), None)
+        return None if chosen is None else chosen * self._t_tok
+
+    def pre_decide_dp(
+        self,
+        runner: Any,
+        scheduler_output: Any,
+        local_num_chunks: int,
+        local_max_chunk_reqs: int,
+    ) -> EligibilityResult | None:
+        """Check DP single-chunk megakernel eligibility prior to
+        `_dp_coordinated_step` (`None` means locally eligible)."""
+        if (
+            getattr(runner, "supports_mm_inputs", False)
+            or not getattr(runner, "_pp_is_first", True)
+            or not getattr(runner, "_pp_is_last", True)
+            or getattr(runner, "_adaptive_verification", None) is not None
+        ):
+            return EligibilityResult(False, "stock_early", "")
+        if scheduler_output is None:
+            return None
+        if local_num_chunks != 1:
+            code = "stock_over_batch" if local_num_chunks > 1 else "stock_n0"
+            return EligibilityResult(False, code, "")
+        if local_max_chunk_reqs <= 0:
+            return EligibilityResult(False, "stock_n0", "")
+        if local_max_chunk_reqs > max(self._max_reqs_buckets):
+            return EligibilityResult(False, "stock_over_batch", "")
+
+        batch = getattr(runner, "input_batch", None)
+        req_ids = getattr(batch, "req_ids", None)
+        num_comp = getattr(batch, "num_computed_tokens_cpu", None)
+        num_prompt = getattr(batch, "num_prompt_tokens", None)
+        num_reqs = int(getattr(batch, "num_reqs", 0) or 0)
+        sched_map = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if (
+            req_ids is None
+            or num_comp is None
+            or num_prompt is None
+            or sched_map is None
+            or num_reqs <= 0
+        ):
+            return EligibilityResult(False, "stock_no_qsl", "")
+
+        bt_list = getattr(batch, "block_table", None)
+        if isinstance(bt_list, Sequence):
+            for bt_obj in bt_list:
+                mnb = getattr(bt_obj, "max_num_blocks_per_req", None)
+                if mnb is not None and int(mnb) > self._max_pages:
+                    return EligibilityResult(False, "stock_over_ctx", "")
+
+        max_q = 0
+        q_lens: list[int] = []
+        for i in range(num_reqs):
+            rid = req_ids[i]
+            if rid is None or rid not in sched_map:
+                return EligibilityResult(False, "stock_bad_qsl", "")
+            q_len = int(sched_map[rid])
+            if q_len <= 0:
+                return EligibilityResult(False, "stock_bad_qsl", "")
+            if q_len > self._t_tok:
+                return EligibilityResult(False, "stock_prefill", "")
+            q_lens.append(q_len)
+            if q_len > max_q:
+                max_q = q_len
+
+        eff_pages = self._max_pages
+        most_len = getattr(runner, "most_model_len", None)
+        if most_len is not None and max_q <= int(most_len):
+            eff_pages = min(eff_pages, max(1, int(most_len) // self._page_size))
+        max_ctx = eff_pages * self._page_size
+
+        for i in range(num_reqs):
+            comp = int(num_comp[i])
+            if comp < int(num_prompt[i]):
+                return EligibilityResult(False, "stock_prefill", "")
+            if comp + q_lens[i] - 1 >= max_ctx:
+                return EligibilityResult(False, "stock_over_ctx", "")
+        return None
+
     def decide(self, ctx: Any, fwd: Any) -> StepDecision | None:
         if (
             ctx.input_ids is None

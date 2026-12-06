@@ -69,6 +69,18 @@ def _decline_vote(
     return codes.index(code) + 1
 
 
+def vote_code_for_decline(
+    result: EligibilityResult | None, codes: Sequence[str] = DECLINE_VOTE_CODES
+) -> int:
+    """Encode `result` as a non-negative integer vote (0 means eligible)."""
+    return _decline_vote(result, codes)
+
+
+def decline_code_from_vote(vote: int, codes: Sequence[str] = DECLINE_VOTE_CODES) -> str:
+    """Decode a positive integer vote back to a decline reason code."""
+    return codes[vote - 1] if 1 <= vote <= len(codes) else "other"
+
+
 def _tp_cpu_group() -> Any:
     """The TP group's CPU (gloo) process group, or `None` on a single rank."""
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):

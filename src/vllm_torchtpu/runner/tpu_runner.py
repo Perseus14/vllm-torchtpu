@@ -995,6 +995,7 @@ class TPUModelRunner(GPUModelRunner):
         # or None when DP lockstep coordination did not run.
         self._dp_step_running_reqs_bounds: tuple[int, int] | None = None
         self._dp_dummy_active = False
+        self._dp_step_mk_pre_decision: tuple[bool, int | str] | None = None
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
 
@@ -4327,17 +4328,27 @@ class TPUModelRunner(GPUModelRunner):
         local_any_decode: bool = False,
         local_prompt_logprob_rows: int = 0,
         local_running_reqs: int = 0,
+        local_mk_scheduler_output: Any = None,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
         self._dp_step_running_reqs_bounds = None
+        self._dp_step_mk_pre_decision = None
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
 
         dp_group = get_dp_group()
         dp_rank, dp_size = dp_group.rank_in_group, dp_group.world_size
+        mk_drv = getattr(self, "_megakernel", None)
+        mk_pre_vote_fn = getattr(mk_drv, "dp_step_pre_vote", None)
+        if callable(mk_pre_vote_fn):
+            mk_active, mk_vote = mk_pre_vote_fn(
+                self, local_mk_scheduler_output, local_num_chunks, local_num_reqs
+            )
+        else:
+            mk_active, mk_vote = False, 0
         # Token/chunk metadata is synchronized on vLLM's CPU DP group. The
         # model forward below receives this result explicitly as
         # num_tokens_across_dp, so set_forward_context does not run a second
@@ -4356,6 +4367,8 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_prompt_logprob_rows),
                 running_reqs,
                 -running_reqs,
+                int(not mk_active),
+                int(mk_vote),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4376,7 +4389,14 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
         )
-        return bucket, int(t[1].item())
+        target_chunks = int(t[1].item())
+        if int(t[9].item()) == 0 and target_chunks > 0 and mk_active:
+            mk_resolve_fn = getattr(mk_drv, "dp_step_pre_resolve", None)
+            if callable(mk_resolve_fn):
+                self._dp_step_mk_pre_decision = mk_resolve_fn(
+                    self, int(t[10].item()), target_chunks, local_num_reqs
+                )
+        return bucket, target_chunks
 
     def _any_decode(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step schedules a request past its prompt; computed
@@ -4458,8 +4478,11 @@ class TPUModelRunner(GPUModelRunner):
         # equal-token shape.
         self._dp_target_bucket = bucket
         # Phase 1: all TARGET dummy forwards.
-        for _ in range(num_chunks):
-            self._run_dp_dummy_chunk(bucket)
+        try:
+            for _ in range(num_chunks):
+                self._run_dp_dummy_chunk(bucket)
+        finally:
+            self._dp_step_mk_pre_decision = None
         if self._pp_is_last:
             # Only the last pipeline stage scores prompt rows.
             self._dp_prompt_logprob_dummies(
@@ -4568,6 +4591,7 @@ class TPUModelRunner(GPUModelRunner):
                 scheduler_output
             ),
             local_running_reqs=len(self.requests),
+            local_mk_scheduler_output=scheduler_output,
         )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
@@ -5013,6 +5037,7 @@ class TPUModelRunner(GPUModelRunner):
             start_index = end_index
             chunk_index += 1
 
+        self._dp_step_mk_pre_decision = None
         if not self._pp_is_last:
             self._pp_pending_scheduler_output = scheduler_output
             self._pp_pending_kv_save_nan_check = nan_check
@@ -6409,8 +6434,8 @@ class TPUModelRunner(GPUModelRunner):
             # pyrefly: ignore[missing-attribute]
             model_runner_output.other_rank_decoding = self._dp_step_other_decode
             # pyrefly: ignore[missing-attribute]
-            model_runner_output.dp_running_reqs_bounds = (
-                self._dp_step_running_reqs_bounds
+            model_runner_output.dp_running_reqs_bounds = getattr(
+                self, "_dp_step_running_reqs_bounds", None
             )
 
             async_output = AsyncTPUModelRunnerOutput(

@@ -1343,6 +1343,202 @@ def test_dp4_lockstep_equal_buckets_idle_peer_and_agreement(
         assert drv.step_mix_tracker.counts["mk_dp_idle_b16"] == 2
 
 
+@torch.no_grad()
+def test_dp4_coordinated_step_folds_agree_on_decline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_dp_coordinated_step` coordinates `ErgoMonoProgram` eligibility
+    across busy and idle DP ranks so `_route_kernel_mesh` skips the second
+    `agree_on_decline` collective."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.models.ergo.megakernel import dp4 as ergo_dp4_mod
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=31)
+    stack, lm, vllm_cfg, _, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner._dp_lockstep_enabled = lambda: True
+        runner._dp_step_max_reqs = 0
+        runner._dp_dummy_active = False
+        runner._dp_step_mk_pre_decision = None
+        runner.supports_mm_inputs = False
+        runner._pp_is_first = True
+        runner._pp_is_last = True
+        runner._adaptive_verification = None
+        runner.most_model_len = None
+        runner.num_tokens_paddings = [16, 32]
+        runner.input_batch.req_ids = ["r0"]
+        runner.input_batch.num_reqs = 1
+        runner.input_batch.req_id_to_index = {"r0": 0}
+        runner.input_batch.block_table = [SimpleNamespace(max_num_blocks_per_req=4)]
+
+        monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+        monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+        monkeypatch.setattr(
+            ergo_dp4_mod,
+            "SPEC",
+            dataclasses.replace(
+                ergo_dp4_mod.SPEC,
+                tp_sizes=(1,),
+                requires={**ergo_dp4_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+            ),
+        )
+        runner.vllm_config.additional_config = {
+            "megakernel": {
+                "plugin": "vllm_torchtpu.models.ergo.megakernel.dp4",
+                "options": {
+                    "page_size": _PAGE_SIZE,
+                    "max_reqs": "1,4,8",
+                    "k_tile": 128,
+                    "n_tile": 128,
+                    "comm_mode": "flat",
+                },
+            }
+        }
+        drv = driver_mod.ProgramDriver.maybe_create(runner)
+        assert isinstance(drv, driver_mod.ProgramDriver)
+        runner._megakernel = drv
+        drv.bind_and_warmup(runner)
+        drv.on_warmup_done(runner)
+        drv.program._is_dp = True
+
+        # Pair active runner (rank 0) with an idle peer (rank 1) sharing the
+        # same bound driver contract for _dp_coordinated_step.
+        idle = object.__new__(TPUModelRunner)
+        idle._dp_lockstep_enabled = lambda: True
+        idle.num_tokens_paddings = [16, 32]
+        idle._dp_step_other_decode = False
+        idle._dp_step_prompt_logprob_rows = 0
+        idle._dp_step_running_reqs_bounds = None
+        idle._dp_step_mk_pre_decision = None
+        idle._dp_dummy_active = True
+        idle.supports_mm_inputs = False
+        idle._pp_is_first = True
+        idle._pp_is_last = True
+        idle._adaptive_verification = None
+        idle._megakernel = drv
+
+        def _sync_dp(
+            active_args: tuple[Any, ...],
+            active_kwargs: dict[str, Any],
+        ) -> tuple[tuple[int | None, int], tuple[int | None, int]]:
+            sent: list[torch.Tensor] = []
+            for rank, r_obj, args, kw in (
+                (0, runner, active_args, active_kwargs),
+                (1, idle, (0, 0), {}),
+            ):
+                grp = SimpleNamespace(rank_in_group=rank, world_size=2, cpu_group=None)
+                monkeypatch.setattr(parallel_state, "get_dp_group", lambda grp=grp: grp)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "all_reduce",
+                    lambda t, op=None, group=None: sent.append(t.clone()),
+                )
+                TPUModelRunner._dp_coordinated_step(r_obj, *args, **kw)
+            reduced = torch.stack(sent).amax(dim=0)
+            outs: list[tuple[int | None, int]] = []
+            for rank, r_obj, args, kw in (
+                (0, runner, active_args, active_kwargs),
+                (1, idle, (0, 0), {}),
+            ):
+                grp = SimpleNamespace(rank_in_group=rank, world_size=2, cpu_group=None)
+                monkeypatch.setattr(parallel_state, "get_dp_group", lambda grp=grp: grp)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "all_reduce",
+                    lambda t, op=None, group=None: t.copy_(reduced),
+                )
+                outs.append(TPUModelRunner._dp_coordinated_step(r_obj, *args, **kw))
+            return outs[0], outs[1]
+
+        def _fail_agree(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("agree_on_decline called despite pre-decision")
+
+        monkeypatch.setattr(stepping, "agree_on_decline", _fail_agree)
+
+        # Case A: decode on rank 0 + idle rank 1 -> BOTH pre-agree on bucket_t=4.
+        bt = torch.zeros((4, 4), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [1], bt, bt)
+        runner.input_batch.num_computed_tokens_cpu[:4] = 1
+        runner.input_batch.num_prompt_tokens[:4] = 1
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[:1] = 1
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        sched_dec = SimpleNamespace(num_scheduled_tokens={"r0": 1})
+        out_act, out_idl = _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert out_act == (16, 1) and out_idl == (16, 1)
+        assert runner._dp_step_mk_pre_decision == (True, 4)
+        assert idle._dp_step_mk_pre_decision == (True, 4)
+
+        hit_a, _ = drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+        )
+        assert hit_a
+        # Idle peer reuses the pre-decision with zero agree_on_decline calls.
+        runner._dp_dummy_active = True
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=0,
+            start_index=0,
+            position_ids_override=torch.zeros((16,), dtype=torch.int32),
+        )
+        runner._dp_step_mk_pre_decision = idle._dp_step_mk_pre_decision
+        hit_i, out_i = drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+        )
+        assert hit_i and torch.equal(out_i[0], torch.zeros_like(out_i[0]))
+        runner._dp_dummy_active = False
+
+        # Case B: rank 0 prefill -> BOTH pre-agree on False / stock_prefill.
+        sched_pf = SimpleNamespace(num_scheduled_tokens={"r0": 8})
+        _sync_dp(
+            (8, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_pf},
+        )
+        assert runner._dp_step_mk_pre_decision == (False, "stock_prefill")
+        assert idle._dp_step_mk_pre_decision == (False, "stock_prefill")
+        assert drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.zeros((16,), dtype=torch.int32),
+            ),
+        ) == (False, None)
+        assert drv.step_mix_tracker.counts["stock_prefill"] == 1
+
+        # Case C: multi-chunk step -> BOTH decline as stock_over_batch.
+        _sync_dp(
+            (16, 2),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision == (False, "stock_over_batch")
+        assert idle._dp_step_mk_pre_decision == (False, "stock_over_batch")
+
+        # Case D: missing/unbound peer -> falls back to None (agree_on_decline).
+        idle._megakernel = None
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision is None
+        assert idle._dp_step_mk_pre_decision is None
+
+
 def test_dp4_multidevice_program_cpu_parity_subprocess() -> None:
     """Spawn a 4-CPU-device subprocess running `ErgoMonoProgram(layout='dp4')`
     (`tp=2, dp=2, ep=4`) from safetensors weights with HMA KV + idle DP peer."""

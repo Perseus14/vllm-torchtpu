@@ -971,3 +971,22 @@ def test_kernel_mesh_step_routing_agrees_across_peers(
     g.peer_token = 999999
     assert drv.try_forward(runner, StepContext(ids, torch.zeros(3))) == (False, None)
     assert drv.step_mix_tracker.counts["stock_bucket_set_mismatch"] == 1
+
+    # When _dp_step_mk_pre_decision is populated by _dp_coordinated_step,
+    # _route_kernel_mesh skips the second agree_on_decline collective.
+    def _no_agree(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("agree_on_decline should not run when pre-decided")
+
+    monkeypatch.setattr(stepping, "agree_on_decline", _no_agree)
+    runner._dp_step_mk_pre_decision = (True, 4)
+    hit_pre, out_pre = drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    assert hit_pre and torch.equal(out_pre, ids.float() * 2.0 + 4)
+
+    runner._dp_step_mk_pre_decision = (False, "stock_prefill")
+    assert drv.try_forward(runner, StepContext(ids, torch.zeros(3))) == (False, None)
+    assert drv.step_mix_tracker.counts["stock_prefill"] == 1
+
+    runner._dp_step_mk_pre_decision = (True, 8)
+    with pytest.raises(RuntimeError, match="pre-vote mismatch"):
+        drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    runner._dp_step_mk_pre_decision = None
