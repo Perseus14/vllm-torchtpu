@@ -1902,6 +1902,56 @@ def _inproc_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
     assert np.array_equal(hits_pair[0], hits_pair[1])
     assert np.all(hits_pair[0] == 4)
 
+    # Non-uniform skip_comm on DP4 routes each dp_idx into its own slot without races.
+    ctrl_dp1 = np.full((2, 3, 8), -1, dtype=np.int32)
+    ctrl_dp1[1, 0, :4] = [10, 20, 30, 40]
+    ctrl_dp1[1, 1, :4] = [0, 1, 2, 3]
+    ctrl_dp1_dev = jax.device_put(jnp.array(ctrl_dp1), sp_dp)
+    aux_nu_pair: list[np.ndarray] = []
+    hits_nu_pair: list[np.ndarray] = []
+    for eb in ("r1", "r5"):
+        step_nu_sk = make_ergo_decode_step(
+            mesh_d,
+            cfg,
+            T=4,
+            max_reqs=1,
+            page_size=8,
+            comm_mode="flat",
+            layout="dp4",
+            skip_comm=True,
+            uniform_routing=False,
+            expert_body=eb,
+            interpret=pltpu.InterpretParams(detect_races=True),
+            return_logits=False,
+            return_expert_hits=True,
+            k_tile=128,
+            n_tile=128,
+        )
+        kv_nu_sk = jax.device_put(
+            jnp.zeros(
+                (4, cfg.num_hidden_layers, 4, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_ep,
+        )
+        nxt_s, _, aux_s, _, hits_s = step_nu_sk(ctrl_dp1_dev, pt_u, w_d, kv_nu_sk)
+        jax.block_until_ready((nxt_s, aux_s, hits_s))
+        assert ipc.races is not None and not ipc.races.races_found
+        aux_nu_pair.append(np.asarray(aux_s))
+        hits_nu_pair.append(np.asarray(hits_s))
+
+    assert np.all(hits_nu_pair[0][:2] == 0)
+    assert np.any(hits_nu_pair[0][2:] > 0)
+    assert np.array_equal(hits_nu_pair[0], hits_nu_pair[1])
+    assert np.all(np.isfinite(aux_nu_pair[1]))
+    aux_r1_dp1 = aux_nu_pair[0][2:, :, :4].astype(np.float32)
+    aux_r5_dp1 = aux_nu_pair[1][2:, :, :4].astype(np.float32)
+    assert float(np.linalg.norm(aux_r5_dp1)) > 0.0
+    rel_l2 = float(
+        np.linalg.norm(aux_r5_dp1 - aux_r1_dp1)
+        / max(float(np.linalg.norm(aux_r1_dp1)), 1e-6)
+    )
+    assert rel_l2 < 1e-2, f"non-uniform dp4 skip_comm r5 vs r1 rel_l2={rel_l2}"
+
 
 def _inproc_tpu7x_mosaic_compile(
     max_reqs: int,
