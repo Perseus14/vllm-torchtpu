@@ -991,7 +991,7 @@ def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
     w_jax = shard_weights_on_mesh(
         prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
     )
-    seq_tokens = [12, 45, 78, 199, 3, 210]
+    seq_tokens = [12, 12, 78, 199, 45, 45]
     [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_tokens])
 
     body_outputs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
