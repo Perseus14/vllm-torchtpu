@@ -1990,3 +1990,109 @@ def test_has_safetensors_dir_and_runai_streamer_decline(
     )
     assert isinstance(prog_tpu, ergo_adapter_mod.ErgoMonoProgram)
     assert prog_tpu._weights_dir == str(idx_only)
+
+
+def test_bind_normalizes_device_index_none_to_zero() -> None:
+    """Verify `bind()` normalizes `device.index=None` to `0` (`tpu` vs `tpu:0`)
+    while still rejecting mismatched device indices or types."""
+    from vllm_torchtpu.megakernel.core.runtime.contract import LayoutDecline
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter_mod
+
+    assert ergo_adapter_mod._normalize_device(torch.device("cpu")) == ("cpu", 0)
+    assert ergo_adapter_mod._normalize_device(torch.device("cpu:0")) == ("cpu", 0)
+    assert ergo_adapter_mod._normalize_device(
+        SimpleNamespace(type="tpu", index=None)
+    ) == ("tpu", 0)
+    assert ergo_adapter_mod._normalize_device(SimpleNamespace(type="tpu", index=0)) == (
+        "tpu",
+        0,
+    )
+    assert ergo_adapter_mod._normalize_device(SimpleNamespace(type="tpu", index=1)) == (
+        "tpu",
+        1,
+    )
+
+    class _FakeDevTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor, fake_dev: Any) -> _FakeDevTensor:
+            out = torch.Tensor._make_subclass(cls, data)
+            out._fake_dev = fake_dev
+            return out
+
+        @property  # type: ignore[override]
+        def device(self) -> Any:
+            return self._fake_dev
+
+    cfg = _tiny_serving_cfg()
+    tpu_dev_none = SimpleNamespace(type="tpu", index=None)
+    tpu_dev_zero = SimpleNamespace(type="tpu", index=0)
+    tpu_dev_one = SimpleNamespace(type="tpu", index=1)
+
+    def _make_bind_view(view_dev: Any, kv_devs: list[Any]) -> Any:
+        layers = []
+        for li, kv_d in enumerate(kv_devs):
+            raw_kv = torch.zeros(
+                (4, _PAGE_SIZE, 1, 4, cfg.head_dim), dtype=torch.float8_e4m3fn
+            )
+            kv = _FakeDevTensor(raw_kv, kv_d)
+            attn = SimpleNamespace(layer_name=f"l{li}", kv_cache=[kv])
+            layers.append(SimpleNamespace(attention=SimpleNamespace(attn=attn)))
+        model = SimpleNamespace(
+            model=SimpleNamespace(
+                embed_tokens=object(),
+                norm=object(),
+                layers=layers,
+                aux_hidden_state_layers=cfg.aux_layers,
+            )
+        )
+        return SimpleNamespace(
+            _runner=SimpleNamespace(_kv_cache_bundle=None),
+            vllm_config=SimpleNamespace(
+                compilation_config=SimpleNamespace(static_forward_context={})
+            ),
+            model=model,
+            device=view_dev,
+            tp_size=1,
+            tp_rank=0,
+            cache_block_size=_PAGE_SIZE,
+            max_pages_per_seq=4,
+            token_paddings=(8, 16),
+        )
+
+    # Form 1: runner device `tpu` (index=None), KV device `tpu:0` (index=0) -> passes.
+    view_a = _make_bind_view(
+        tpu_dev_none, [tpu_dev_zero for _ in range(cfg.num_hidden_layers)]
+    )
+    prog_a = ergo_adapter_mod.ErgoMonoProgram(
+        view_a,
+        cfg,
+        t_tok=4,
+        max_reqs_buckets=(1, 4),
+        page_size=_PAGE_SIZE,
+        hier=None,
+        rsag=False,
+        comm_mode="auto",
+        k_tile=128,
+        n_tile=128,
+        expert_n_tile=None,
+        expert_buffer_count=None,
+        weights_dir=None,
+        from_model=True,
+    )
+    facts_a = prog_a.bind(view_a)
+    assert facts_a["num_kv_pools"] == cfg.num_hidden_layers
+
+    # Form 2: runner device `tpu:0` (index=0), KV device `tpu` (index=None) -> passes.
+    view_b = _make_bind_view(
+        tpu_dev_zero, [tpu_dev_none for _ in range(cfg.num_hidden_layers)]
+    )
+    facts_b = prog_a.bind(view_b)
+    assert facts_b["num_kv_pools"] == cfg.num_hidden_layers
+
+    # Real mismatch: `tpu:1` vs `tpu` still declines with `cache_layout_incompatible`.
+    view_bad = _make_bind_view(
+        tpu_dev_none, [tpu_dev_one for _ in range(cfg.num_hidden_layers)]
+    )
+    with pytest.raises(LayoutDecline) as exc_info:
+        prog_a.bind(view_bad)
+    assert exc_info.value.result.code == "cache_layout_incompatible"
