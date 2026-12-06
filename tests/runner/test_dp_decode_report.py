@@ -84,8 +84,57 @@ def test_no_decode_report_without_dp_lockstep():
     runner = _runner()
     runner._dp_lockstep_enabled = lambda: False
     runner._dp_step_other_decode = True
-    assert runner._dp_coordinated_step(16, 1, local_any_decode=True) == (None, 1)
+    runner._dp_step_min_running_reqs = 3
+    runner._dp_step_max_running_reqs = 4
+    assert runner._dp_coordinated_step(
+        16, 1, local_any_decode=True, local_running_reqs=4
+    ) == (None, 1)
     assert runner._dp_step_other_decode is False
+    assert runner._dp_step_min_running_reqs == 0
+    assert runner._dp_step_max_running_reqs == 0
+
+
+def _step_running(monkeypatch, runner, rank, running_reqs, all_reduce):
+    group = SimpleNamespace(rank_in_group=rank, world_size=DP_SIZE, cpu_group=None)
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    return runner._dp_coordinated_step(16, 1, local_running_reqs=running_reqs)
+
+
+@pytest.mark.parametrize(
+    ("running_reqs", "expected_bounds"),
+    [
+        ([8, 8, 8, 8], (8, 8)),
+        ([8, 8, 8, 7], (7, 8)),
+        ([4, 0, 0, 0], (0, 4)),
+        ([0, 0, 0, 0], (0, 0)),
+    ],
+)
+def test_each_rank_learns_dp_running_req_bounds(
+    monkeypatch, running_reqs, expected_bounds
+):
+    runners = [_runner() for _ in range(DP_SIZE)]
+    sent: list[torch.Tensor] = []
+    for rank, (runner, count) in enumerate(zip(runners, running_reqs)):
+        _step_running(
+            monkeypatch,
+            runner,
+            rank,
+            count,
+            lambda t, op=None, group=None: sent.append(t.clone()),
+        )
+    reduced = torch.stack(sent).amax(dim=0)
+    for rank, (runner, count) in enumerate(zip(runners, running_reqs)):
+        _step_running(
+            monkeypatch,
+            runner,
+            rank,
+            count,
+            lambda t, op=None, group=None: t.copy_(reduced),
+        )
+    assert [
+        (r._dp_step_min_running_reqs, r._dp_step_max_running_reqs) for r in runners
+    ] == [expected_bounds] * DP_SIZE
 
 
 @pytest.mark.parametrize(

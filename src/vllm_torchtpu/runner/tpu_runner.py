@@ -986,6 +986,9 @@ class TPUModelRunner(GPUModelRunner):
         # Whether another DP rank ran a decode this step; SrptPrefillScheduler
         # applies VLLM_TPU_SRPT_ATTN_WORK_CAP only while some rank decodes.
         self._dp_step_other_decode = False
+        # DP-wide min/max active request count reported to TpuDpScheduler.
+        self._dp_step_min_running_reqs: int = 0
+        self._dp_step_max_running_reqs: int = 0
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
 
@@ -4316,10 +4319,13 @@ class TPUModelRunner(GPUModelRunner):
         has_encoder_inputs: bool = False,
         local_any_decode: bool = False,
         local_prompt_logprob_rows: int = 0,
+        local_running_reqs: int = 0,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
+        self._dp_step_min_running_reqs = 0
+        self._dp_step_max_running_reqs = 0
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4330,6 +4336,7 @@ class TPUModelRunner(GPUModelRunner):
         # model forward below receives this result explicitly as
         # num_tokens_across_dp, so set_forward_context does not run a second
         # DP synchronization.
+        running_reqs = int(local_running_reqs)
         t = torch.tensor(
             [
                 int(local_num_tokens),
@@ -4341,6 +4348,8 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_any_decode) * (dp_rank + 1),
                 int(local_any_decode) * (dp_size - dp_rank),
                 int(local_prompt_logprob_rows),
+                running_reqs,
+                -running_reqs,
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4356,6 +4365,8 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
+        self._dp_step_max_running_reqs = int(t[7].item())
+        self._dp_step_min_running_reqs = -int(t[8].item())
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
@@ -4551,6 +4562,7 @@ class TPUModelRunner(GPUModelRunner):
             local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
                 scheduler_output
             ),
+            local_running_reqs=len(self.requests),
         )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
@@ -6387,9 +6399,15 @@ class TPUModelRunner(GPUModelRunner):
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
             )
-            # Read by SrptPrefillScheduler.update_from_output.
+            # Read by SrptPrefillScheduler.update_from_output and
+            # TpuDpScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]
             model_runner_output.other_rank_decoding = self._dp_step_other_decode
+            # pyrefly: ignore[missing-attribute]
+            model_runner_output.dp_running_reqs_bounds = (
+                self._dp_step_min_running_reqs,
+                self._dp_step_max_running_reqs,
+            )
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
