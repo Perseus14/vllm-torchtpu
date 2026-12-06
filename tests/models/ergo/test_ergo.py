@@ -22,6 +22,7 @@ misreading of the upstream source shared by both.
 
 import json
 import math
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ import torch
 from torch import nn
 
 from tests.models.ergo import reference
+from tests.tp_collective_test_utils import TPCollectiveMock
 from vllm_torchtpu.models.ergo.config import ErgoConfig, register_hf_config
 
 _HERE = Path(__file__).parent
@@ -1661,3 +1663,263 @@ def test_ep256_stacked_slicing_and_gmm_single_expert_inputs(tmp_path, monkeypatc
             jnp.array([0], dtype=jnp.int32),
         )
         assert dims.size_group == 1 and dims.size_lhs_group == 1
+
+
+def _run_tp_threads(tp: int, mock: TPCollectiveMock, fn) -> None:
+    errors: list[Exception | None] = [None] * tp
+
+    def worker(rank: int) -> None:
+        try:
+            mock.rank.value = rank
+            fn(rank)
+        except Exception as exc:
+            errors[rank] = exc
+            mock.barrier.abort()
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+    if any(errors):
+        real_err = next(
+            (
+                e
+                for e in errors
+                if e is not None and not isinstance(e, threading.BrokenBarrierError)
+            ),
+            None,
+        )
+        raise real_err or next(e for e in errors if e is not None)
+
+
+def _build_tp_causal_lms(
+    ergo,
+    moe_module,
+    monkeypatch,
+    config,
+    ckpt,
+    *,
+    tp: int,
+    dtype: torch.dtype = torch.bfloat16,
+    use_ep: bool = True,
+):
+    from vllm.distributed import parallel_state
+
+    lms = []
+    vllm_cfg = _vllm_config(
+        config,
+        dtype,
+        parallel={"enable_expert_parallel": use_ep},
+    )
+    for rank in range(tp):
+        monkeypatch.setattr(
+            parallel_state, "_TP", SimpleNamespace(world_size=tp, rank_in_group=rank)
+        )
+        monkeypatch.setattr(
+            ergo, "get_tensor_model_parallel_world_size", lambda t=tp: t
+        )
+        monkeypatch.setattr(ergo, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        monkeypatch.setattr(
+            moe_module, "get_tensor_model_parallel_world_size", lambda t=tp: t
+        )
+        monkeypatch.setattr(
+            moe_module, "get_tensor_model_parallel_rank", lambda r=rank: r
+        )
+        monkeypatch.setattr(moe_module, "get_dp_group", lambda: None)
+        lm = _build(ergo.ErgoForCausalLM, dtype, vllm_config=vllm_cfg)
+        _load(lm, ckpt)
+        lms.append(lm)
+    return lms
+
+
+def _patch_ergo_collectives(ergo, moe_module, monkeypatch, mock: TPCollectiveMock):
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    tp_group = SimpleNamespace(
+        world_size=mock.tp_size,
+        rank_in_group=0,
+        all_reduce=mock.all_reduce,
+        all_gather=mock.all_gather,
+        reduce_scatter=mock.reduce_scatter,
+    )
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", mock.all_reduce)
+    monkeypatch.setattr(
+        ergo, "tensor_model_parallel_reduce_scatter", mock.reduce_scatter
+    )
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", mock.all_reduce)
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", mock.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", mock.all_gather
+    )
+
+
+@pytest.mark.parametrize(
+    ("tp", "dtype", "atol"),
+    [
+        (2, torch.bfloat16, 0.1),
+        (4, torch.float32, 1e-3),
+    ],
+    ids=["tp2-bf16", "tp4-fp32"],
+)
+@pytest.mark.parametrize("sharded", [True, False], ids=["sp", "replicated"])
+@pytest.mark.parametrize("aux_layers", [(), (0, 2, 5)], ids=["no_aux", "with_aux"])
+@torch.inference_mode()
+def test_sequence_parallel_matches_single_rank(
+    ergo, monkeypatch, tp, dtype, atol, sharded, aux_layers
+):
+    """Multi-rank ErgoForCausalLM with SP matches TP=1 reference and aux states."""
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "0")
+    config = _tiny_config(
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=8,
+        shared_intermediate_size=24,
+    )
+    ckpt = _checkpoint(config, dtype, seed=91)
+    tokens = 16
+    input_ids = torch.arange(tokens) % config.vocab_size
+    positions = torch.arange(tokens)
+
+    ref_lm = _build(
+        ergo.ErgoForCausalLM,
+        dtype,
+        vllm_config=_vllm_config(config, dtype),
+    )
+    _load(ref_lm, ckpt)
+    ref_lm.set_aux_hidden_state_layers(aux_layers)
+    ref_result = ref_lm(input_ids, positions)
+
+    lms = _build_tp_causal_lms(
+        ergo, moe_module, monkeypatch, config, ckpt, tp=tp, dtype=dtype
+    )
+    for lm in lms:
+        lm.set_aux_hidden_state_layers(aux_layers)
+
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "MIN_TOKENS_PER_RANK",
+        4 if sharded else tokens + 1,
+    )
+    mock = TPCollectiveMock(tp)
+    _patch_ergo_collectives(ergo, moe_module, monkeypatch, mock)
+
+    rank_results: list[object] = [None] * tp
+
+    def run_rank(rank: int) -> None:
+        rank_results[rank] = lms[rank](input_ids, positions)
+
+    with shape_variants.warmup():
+        _run_tp_threads(tp, mock, run_rank)
+
+    for res in rank_results:
+        if aux_layers:
+            out, aux = res  # type: ignore[misc]
+            ref_out, ref_aux = ref_result
+            torch.testing.assert_close(out, ref_out, rtol=0, atol=atol)
+            assert len(aux) == len(ref_aux)
+            for actual_h, expected_h in zip(aux, ref_aux):
+                torch.testing.assert_close(actual_h, expected_h, rtol=0, atol=atol)
+        else:
+            torch.testing.assert_close(res, ref_result, rtol=0, atol=atol)
+
+    num_layers = config.num_hidden_layers
+    moe_layers = num_layers - config.num_dense_blocks
+    if sharded:
+        # Only VocabParallelEmbedding uses all_reduce; decoder layers use RS + AG.
+        assert mock.calls == {
+            "all_reduce": 1,
+            "reduce_scatter": 2 * config.num_dense_blocks + 3 * moe_layers,
+            "all_gather": 2 * num_layers + 1 + (1 if aux_layers else 0),
+        }
+    else:
+        assert mock.calls == {
+            "all_reduce": 1 + 2 * num_layers,
+            "reduce_scatter": 0,
+            "all_gather": 0,
+        }
+
+
+def test_sequence_parallel_trace_signatures_match(ergo, monkeypatch):
+    """SP and non-SP buckets share one graph signature and rank-uniform fingerprint."""
+    from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    tp = 2
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "0")
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 4)
+    config = _tiny_config(
+        num_hidden_layers=1,
+        num_dense_blocks=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    ckpt = _checkpoint(config, torch.bfloat16, seed=92)
+    lms = _build_tp_causal_lms(
+        ergo, moe_module, monkeypatch, config, ckpt, tp=tp, use_ep=True
+    )
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(
+        ergo,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: x.repeat(tp, 1),
+    )
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(
+            world_size=tp,
+            rank_in_group=0,
+            all_reduce=lambda x: x,
+            all_gather=lambda x, dim=0: x.repeat(tp, 1),
+            reduce_scatter=lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+        ),
+    )
+
+    def trace_rank(rank: int):
+        signatures: list[tuple[object, ...]] = []
+        fingerprints: list[str | None] = []
+
+        def capture_backend(gm: torch.fx.GraphModule, _example_inputs: object):
+            signatures.append(shape_variants.graph_signature(gm))
+            fingerprints.append(graph_fingerprint._graph_fingerprint(gm))
+            return lambda *_args: torch.zeros(
+                1, config.hidden_size, dtype=torch.bfloat16
+            )
+
+        with shape_variants.warmup():
+            for num_tokens in (4, 8, 10):
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    lms[rank].model, backend=capture_backend, fullgraph=True
+                )
+                input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+                positions = torch.arange(num_tokens, dtype=torch.int32)
+                torch._dynamo.mark_dynamic(input_ids, 0)
+                torch._dynamo.mark_dynamic(positions, 0)
+                compiled(input_ids, positions)
+        return signatures, fingerprints
+
+    signatures, fingerprints = trace_rank(0)
+    assert len(signatures) == 3
+    assert signatures[0] == signatures[1] == signatures[2]
+    assert all(fp is not None for fp in fingerprints)
+    assert trace_rank(1) == (signatures, fingerprints)

@@ -16,6 +16,7 @@
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1480,6 +1481,271 @@ def _gloo_worker(rank: int, store_file: str, config, tensors, x, out_q):
             out_q.put((rank, out.cpu().float().tolist()))
     finally:
         dist.destroy_process_group()
+
+
+def test_a2a_sequence_parallel_matches_tp1_with_padding(monkeypatch):
+    """A2A SP skips MoE all-gather and respects TokenPaddingState."""
+    from tests.tp_collective_test_utils import TPCollectiveMock
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    tp, dp = 2, 1
+    tokens, num_valid = 8, 5
+    t_shard = tokens // tp
+    config = _tiny_config(
+        shared_intermediate_size=24, num_experts=8, num_experts_per_tok=2
+    )
+    hidden = config.hidden_size
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=913, quantization=None)
+    x = torch.randn(
+        tokens, hidden, generator=torch.Generator().manual_seed(914)
+    ).bfloat16()
+
+    single, _, _ = _make_rank_moe(
+        monkeypatch,
+        config,
+        tensors,
+        tp=1,
+        dp=1,
+        tp_rank=0,
+        dp_rank=0,
+        quantization=None,
+    )
+    state = token_padding.TokenPaddingState.create(tokens, torch.device("cpu"))
+    state.update(num_valid, tokens)
+    expected = single(x)
+    # Routed output is zeroed on padded rows (>= num_valid); shared expert still runs.
+    expected[num_valid:] = single.shared_expert(x[num_valid:])
+
+    rank_moes = [
+        _make_rank_moe(
+            monkeypatch,
+            config,
+            tensors,
+            tp=tp,
+            dp=dp,
+            tp_rank=r,
+            dp_rank=0,
+            quantization=None,
+        )
+        for r in range(tp)
+    ]
+
+    mock = TPCollectiveMock(tp)
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", mock.all_reduce)
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", mock.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", mock.all_gather
+    )
+
+    a2a_barrier = threading.Barrier(tp)
+    shared_inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [
+        None
+    ] * tp
+    seen: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * tp
+
+    for rank, (moe, tp_group, _dp_group) in enumerate(rank_moes):
+        tp_group.all_gather = lambda *_a, **_k: pytest.fail(
+            "SP A2A must not call MoE all_gather"
+        )
+
+        def fake_a2a(
+            x_shard,
+            weights,
+            ids,
+            *,
+            r=rank,
+            moe_ref=moe,
+        ):
+            seen[r] = (weights.clone(), ids.clone())
+            shared_inputs[r] = (x_shard.clone(), weights.clone(), ids.clone())
+            a2a_barrier.wait(timeout=10.0)
+            all_x = torch.cat(
+                [s[0] for s in shared_inputs],
+                dim=0,  # type: ignore[index]
+            )
+            all_w = torch.cat(
+                [s[1] for s in shared_inputs],
+                dim=0,  # type: ignore[index]
+            )
+            all_ids = torch.cat(
+                [s[2] for s in shared_inputs],
+                dim=0,  # type: ignore[index]
+            )
+            rows = moe_ref.experts(all_x, all_w, all_ids)
+            normed = moe_ref.expert_output_norm(rows, all_ids)
+            local_full = (normed.float() * all_w.unsqueeze(-1)).sum(dim=1)
+            a2a_barrier.wait(timeout=10.0)
+            return local_full.to(x_shard.dtype)
+
+        monkeypatch.setattr(moe, "_cpu_ep_all_to_all", fake_a2a)
+
+    # Combine per-rank routed partials after barrier via shared sum; run each rank's
+    # SP shard and verify padded mask + collective counts cleanly.
+    routed_lock = threading.Lock()
+    routed_total = torch.zeros(tokens, hidden, dtype=torch.float32)
+
+    for rank, (moe, _tp_group, _dp_group) in enumerate(rank_moes):
+        orig_fake = moe._cpu_ep_all_to_all
+
+        def combined_a2a(x_shard, weights, ids, *, r=rank, fn=orig_fake):
+            part = fn(x_shard, weights, ids)
+            with routed_lock:
+                routed_total.add_(part.float())
+            a2a_barrier.wait(timeout=10.0)
+            out_slice = routed_total[r * t_shard : (r + 1) * t_shard].to(x_shard.dtype)
+            a2a_barrier.wait(timeout=10.0)
+            return out_slice
+
+        monkeypatch.setattr(moe, "_cpu_ep_all_to_all", combined_a2a)
+
+    outputs: list[torch.Tensor | None] = [None] * tp
+    errors: list[Exception | None] = [None] * tp
+
+    def worker(rank: int) -> None:
+        try:
+            mock.rank.value = rank
+            moe, _tp_g, _ = rank_moes[rank]
+            shard = x[rank * t_shard : (rank + 1) * t_shard]
+            outputs[rank] = moe(shard, sequence_parallel=True, num_tokens=tokens)
+        except Exception as exc:
+            errors[rank] = exc
+            mock.barrier.abort()
+            a2a_barrier.abort()
+
+    token_padding.set_padding_state(state)
+    try:
+        threads = [threading.Thread(target=worker, args=(r,)) for r in range(tp)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+            assert not thread.is_alive()
+    finally:
+        token_padding.set_padding_state(None)
+
+    if any(errors):
+        raise next(e for e in errors if e is not None)
+
+    assert mock.calls == {"all_reduce": 0, "all_gather": 1, "reduce_scatter": 1}
+    for rank in range(tp):
+        torch.testing.assert_close(
+            outputs[rank],
+            expected[rank * t_shard : (rank + 1) * t_shard],
+            rtol=0,
+            atol=2**-4,
+        )
+        w_seen, ids_seen = seen[rank]  # type: ignore[misc]
+        for row in range(t_shard):
+            global_idx = rank * t_shard + row
+            if global_idx < num_valid:
+                assert (ids_seen[row] >= 0).all()
+                assert (w_seen[row] > 0).all()
+            else:
+                assert (ids_seen[row] == -1).all()
+                assert (w_seen[row] == 0).all()
+
+
+def test_a2a_sequence_parallel_trace_signatures_match(monkeypatch):
+    """A2A ErgoMoE shares one graph signature across SP and non-SP buckets."""
+    from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+
+    tp = 2
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 4)
+    config = _tiny_config(
+        shared_intermediate_size=24, num_experts=8, num_experts_per_tok=2
+    )
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=915, quantization=None)
+    state = token_padding.TokenPaddingState.create(16, torch.device("cpu"))
+    state.update(4, 16)
+    token_padding.set_padding_state(state)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self, rank: int):
+            super().__init__()
+            moe, tp_group, _ = _make_rank_moe(
+                monkeypatch,
+                config,
+                tensors,
+                tp=tp,
+                dp=1,
+                tp_rank=rank,
+                dp_rank=0,
+                quantization=None,
+            )
+            tp_group.all_gather = lambda val, dim=0: val.repeat(tp, 1)
+            moe._cpu_ep_all_to_all = lambda x_shard, _w, _i: x_shard.clone()
+            self.moe = moe
+            self.tp_size = tp
+            self.register_buffer(
+                "_tp_rank_buf",
+                torch.tensor([rank], dtype=torch.int32),
+                persistent=False,
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            num_tokens = x.shape[0]
+            sp = dense_sequence_parallel.use_sequence_parallel(num_tokens, self.tp_size)
+            tp_rank = self._tp_rank_buf
+            x_in = (
+                dense_sequence_parallel.slice_token_shard(
+                    x, num_tokens, tp_rank, self.tp_size
+                )
+                if sp
+                else dense_sequence_parallel.replicated_tokens(x, num_tokens, tp_rank)
+            )
+            out = self.moe(x_in, sequence_parallel=sp, num_tokens=num_tokens)
+            return (
+                dense_sequence_parallel.all_gather_tokens(out, num_tokens)
+                if sp
+                else out
+            )
+
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", lambda v: v)
+    monkeypatch.setattr(
+        moe_module,
+        "tensor_model_parallel_reduce_scatter",
+        lambda v, dim=0: v.narrow(dim, 0, v.shape[dim] // tp),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda v, dim=0: v.repeat(tp, 1),
+    )
+
+    def trace_rank(rank: int):
+        signatures: list[tuple[object, ...]] = []
+        fingerprints: list[str | None] = []
+        mod = _Wrapper(rank)
+
+        def capture_backend(gm: torch.fx.GraphModule, _example_inputs: object):
+            signatures.append(shape_variants.graph_signature(gm))
+            fingerprints.append(graph_fingerprint._graph_fingerprint(gm))
+            return lambda *_args: torch.zeros(
+                1, config.hidden_size, dtype=torch.bfloat16
+            )
+
+        with shape_variants.warmup():
+            for num_tokens in (4, 8, 10):
+                torch._dynamo.reset()
+                compiled = torch.compile(mod, backend=capture_backend, fullgraph=True)
+                x = torch.zeros(num_tokens, config.hidden_size, dtype=torch.bfloat16)
+                torch._dynamo.mark_dynamic(x, 0)
+                compiled(x)
+        return signatures, fingerprints
+
+    try:
+        signatures, fingerprints = trace_rank(0)
+        assert len(signatures) == 3
+        assert signatures[0] == signatures[1] == signatures[2]
+        assert all(fp is not None for fp in fingerprints)
+        assert trace_rank(1) == (signatures, fingerprints)
+    finally:
+        token_padding.set_padding_state(None)
 
 
 if __name__ == "__main__":
