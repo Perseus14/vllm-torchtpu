@@ -590,7 +590,27 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
     assert hits_c_np.shape == (4, cfg.num_moe_layers)
     assert np.all(hits_c_np == expected_uni_hits)
 
-    # Subtest D: return_expert_hits=True on real routing preserves aux parity.
+    # Verify 1-active-row uniform_routing hits strictly [1, 1, 0, 0] per MoE layer
+    # (catches hit_acc+1, inactive-row leaks, and uni_ids=0).
+    ctrl_1tok = np.full((3, 16), -1, np.int32)
+    ctrl_1tok[2, :] = 0
+    ctrl_1tok[0, 0] = seqs[0][0]
+    ctrl_1tok[1, 0] = 0
+    kv_c1 = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    _, _, _, _, hits_1tok = step_diag(
+        jax.device_put(jnp.array(ctrl_1tok), sp_rep), pt, w_jax, kv_c1
+    )
+    expected_1tok = np.broadcast_to(
+        np.array([[1], [1], [0], [0]], dtype=np.int32), (4, cfg.num_moe_layers)
+    )
+    assert np.array_equal(np.asarray(hits_1tok), expected_1tok)
+
+    # Subtest D: return_expert_hits=True preserves aux parity & sparse bounds/variance.
     step_hits = make_ergo_decode_step(
         mesh,
         cfg,
@@ -618,6 +638,23 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
     assert hits_d_np.shape == (4, cfg.num_moe_layers)
     assert np.all((hits_d_np >= 0) & (hits_d_np <= er))
     assert np.all(hits_d_np.sum(axis=0) >= cfg.num_experts_per_tok)
+
+    kv_d_sparse = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    _, _, _, _, hits_a = step_hits(
+        jax.device_put(jnp.array(ctrl_a), sp_rep), pt, w_jax, kv_d_sparse
+    )
+    hits_a_np = np.asarray(hits_a)
+    assert hits_a_np.shape == (4, cfg.num_moe_layers)
+    assert np.all((hits_a_np >= 0) & (hits_a_np <= er))
+    assert np.all(hits_a_np.sum(axis=0) >= 1)
+    assert np.all(hits_a_np.sum(axis=0) <= 4 * cfg.num_experts_per_tok)
+    assert np.any(hits_a_np < er)
+    assert np.any(hits_a_np[:, :-1] != hits_a_np[:, -1:])
 
 
 def _inproc_tp2_safetensors_and_single_tok() -> None:

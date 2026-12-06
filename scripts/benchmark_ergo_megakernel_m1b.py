@@ -486,29 +486,37 @@ def summarize_step_times_ms(times_ms: list[float]) -> dict[str, float]:
 
 
 def _summarize_expert_hits(hits_arr: jax.Array) -> dict[str, Any]:
-    """Gather `(tp, l_moe)` local hit counts and compute own vs busiest stats."""
+    """Gather `(tp, S, l_moe)` or `(tp, l_moe)` local hits across hosts."""
     hits = (
         np.asarray(multihost_utils.process_allgather(hits_arr, tiled=True))
         if jax.process_count() > 1
         else np.asarray(hits_arr)
     )
-    own_sum = hits.sum(axis=1)
-    layer_mean = hits.mean(axis=0)
-    layer_max = hits.max(axis=0)
+    if hits.ndim == 2:
+        hits = hits[:, None, :]
+    # Shape: (n_steps, tp, l_moe).
+    hits_s = np.transpose(hits, (1, 0, 2))
+    step_busiest_sums = hits_s.max(axis=1).sum(axis=1)
+    step_own_sums = hits_s.sum(axis=2)  # (n_steps, tp)
+    layer_mean = hits_s.mean(axis=(0, 1))
+    layer_max_mean = hits_s.max(axis=1).mean(axis=0)
     mean_sum = float(layer_mean.sum())
-    max_sum = float(layer_max.sum())
+    max_sum = float(layer_max_mean.sum())
     return {
-        "tp": int(hits.shape[0]),
-        "l_moe": int(hits.shape[1]),
-        "own_sum_min": float(own_sum.min()),
-        "own_sum_mean": float(own_sum.mean()),
-        "own_sum_max": float(own_sum.max()),
+        "tp": int(hits_s.shape[1]),
+        "l_moe": int(hits_s.shape[2]),
+        "num_sampled_steps": int(hits_s.shape[0]),
+        "own_sum_min": float(step_own_sums.min()),
+        "own_sum_mean": float(step_own_sums.mean()),
+        "own_sum_max": float(step_own_sums.max()),
         "per_layer_own_mean_sum": mean_sum,
         "per_layer_busiest_max_sum": max_sum,
+        "per_step_busiest_sum_p50": float(np.median(step_busiest_sums)),
+        "per_step_busiest_sum_max": float(step_busiest_sums.max()),
         "per_layer_own_mean": float(layer_mean.mean()),
-        "per_layer_busiest_mean": float(layer_max.mean()),
+        "per_layer_busiest_mean": float(layer_max_mean.mean()),
         "skew_ratio": float(max_sum / max(mean_sum, 1e-9)),
-        "per_layer_busiest_max": [int(x) for x in layer_max],
+        "per_layer_busiest_max": [int(x) for x in hits_s.max(axis=(0, 1))],
         "per_layer_own_mean_by_layer": [round(float(x), 3) for x in layer_mean],
     }
 
@@ -891,7 +899,7 @@ def _run_bench_case(
     n_rot = len(ctrls)
     tok = None
     aux = None
-    hits_arr = None
+    hits_steps: list[jax.Array] = []
 
     for w_idx in range(warmup_steps):
         res = compiled(ctrls[w_idx % n_rot], pt_dev, weights, kv_caches)
@@ -906,8 +914,8 @@ def _run_bench_case(
         t0 = time.perf_counter()
         res = compiled(ctrl_i, pt_dev, weights, kv_caches)
         tok, kv_caches, aux = res[0], res[1], res[2]
-        if len(res) >= 5:
-            hits_arr = res[4]
+        if len(res) >= 5 and len(hits_steps) < n_rot:
+            hits_steps.append(res[4])
         jax.block_until_ready((tok, kv_caches, aux))
         t1 = time.perf_counter()
         times_ms.append((t1 - t0) * 1000.0)
@@ -929,13 +937,19 @@ def _run_bench_case(
         f"vs_r9_verify(20.24ms)={stats['speedup_vs_r9_verify_p50']:.2f}x | "
         f"finite={finite_ok}"
     )
-    if hits_arr is not None:
-        eh = _summarize_expert_hits(hits_arr)
+    if hits_steps:
+        stacked_hits = jax.jit(
+            lambda xs: jnp.stack(xs, axis=1),
+            out_shardings=NamedSharding(mesh, P("tp")),
+        )(hits_steps)
+        eh = _summarize_expert_hits(stacked_hits)
         stats["expert_hits"] = eh
         _log(
-            f"[hits] {tag}: own_sum(min/mean/max)="
+            f"[hits] {tag} ({eh['num_sampled_steps']} steps): own_sum(min/mean/max)="
             f"{eh['own_sum_min']:.0f}/{eh['own_sum_mean']:.1f}/{eh['own_sum_max']:.0f} "
-            f"| per_layer_busiest_sum={eh['per_layer_busiest_max_sum']:.0f} "
+            f"| busiest_sum(mean/p50/max)={eh['per_layer_busiest_max_sum']:.1f}/"
+            f"{eh['per_step_busiest_sum_p50']:.0f}/"
+            f"{eh['per_step_busiest_sum_max']:.0f} "
             f"| skew={eh['skew_ratio']:.2f}x"
         )
 

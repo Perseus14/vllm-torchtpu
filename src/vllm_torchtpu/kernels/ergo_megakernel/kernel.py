@@ -422,6 +422,13 @@ def make_ergo_decode_step(
         ("pairbuf", pltpu.VMEM((mr, 128), F32)),
         ("pairs", pltpu.VMEM((tp, mr, 128), F32)),
         ("fn_sem", pltpu.SemaphoreType.DMA((5,))),
+        ("qkv_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("wo_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("shu_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("shd_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("rtr_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("du_sem", pltpu.SemaphoreType.DMA((2,))),
+        ("lm_sem", pltpu.SemaphoreType.DMA((2,))),
         ("kv_sem", pltpu.SemaphoreType.DMA((2,))),
         ("kv_wr_sem", pltpu.SemaphoreType.DMA((2,))),
         ("aux_sem", pltpu.SemaphoreType.DMA((1,))),
@@ -556,10 +563,103 @@ def make_ergo_decode_step(
                 )
             pl.semaphore_wait(barrier, tp - 1)
 
+        du_w_ref = (
+            pool_alias.view(
+                scr["fn_s_pool"].at[: du_bytes // 4096], (2, ck_du, cn_du), BF16
+            )
+            if use_pool_alias
+            else scr["du_w"]
+        )
+        dd_w_ref = (
+            pool_alias.view(
+                scr["fn_s_pool"].at[: dd_bytes // 4096], (2, ck_dd, cn_dd), BF16
+            )
+            if use_pool_alias
+            else scr["dd_w"]
+        )
+        lm_w_ref = (
+            pool_alias.view(
+                scr["fn_s_pool"].at[: lm_bytes // 4096], (2, ck_lm, cn_lm), BF16
+            )
+            if use_pool_alias
+            else scr["lm_w"]
+        )
+
+        def _prefetch_wqkv(li_next: Any) -> None:
+            for p in range(min(2, h // ck_qkv)):
+                pltpu.make_async_copy(
+                    w["wqkv"].at[li_next, pl.ds(p * ck_qkv, ck_qkv)],
+                    scr["qkv_w"].at[p],
+                    scr["qkv_sem"].at[p],
+                ).start()
+
+        def _prefetch_wo(li_idx: Any) -> None:
+            for p in range(min(2, h // cn_wo)):
+                pltpu.make_async_copy(
+                    w["wo"].at[li_idx, pl.ds(0, nh * hd), pl.ds(p * cn_wo, cn_wo)],
+                    scr["wo_w"].at[p],
+                    scr["wo_sem"].at[p],
+                ).start()
+
+        def _prefetch_dense_up(di_idx: Any) -> None:
+            k_du_c = h // ck_du
+            n_du_tot = (i_dense_r // cn_du) * k_du_c
+            for p in range(min(2, n_du_tot)):
+                p_nc, p_kc = p // k_du_c, p % k_du_c
+                pltpu.make_async_copy(
+                    w["dense_up"].at[
+                        di_idx, pl.ds(p_kc * ck_du, ck_du), pl.ds(p_nc * cn_du, cn_du)
+                    ],
+                    du_w_ref.at[p],
+                    scr["du_sem"].at[p],
+                ).start()
+
+        def _prefetch_moe_entry(mi_idx: Any, slot_idx: int) -> None:
+            pltpu.make_async_copy(
+                w["router_bias"].at[mi_idx],
+                scr["rbias"].at[slot_idx],
+                scr["fn_sem"].at[4],
+            ).start()
+            for p in range(min(2, h // ck_shu)):
+                pltpu.make_async_copy(
+                    w["sh_up"].at[mi_idx, pl.ds(p * ck_shu, ck_shu)],
+                    scr["shu_w"].at[p],
+                    scr["shu_sem"].at[p],
+                ).start()
+            n_shd_tot = h // cn_shd
+            for p in range(min(2, n_shd_tot)):
+                pltpu.make_async_copy(
+                    w["sh_down"].at[
+                        mi_idx, pl.ds(0, ck_shd), pl.ds(p * cn_shd, cn_shd)
+                    ],
+                    scr["shd_w"].at[p],
+                    scr["shd_sem"].at[p],
+                ).start()
+            for p in range(min(2, h // ck_rtr)):
+                pltpu.make_async_copy(
+                    w["router_w"].at[mi_idx, pl.ds(p * ck_rtr, ck_rtr)],
+                    scr["rtr_w"].at[p],
+                    scr["rtr_sem"].at[p],
+                ).start()
+
+        def _prefetch_lmw() -> None:
+            k_lm_c = h // ck_lm
+            n_lm_tot = (v_r // cn_lm) * k_lm_c
+            for p in range(min(2, n_lm_tot)):
+                p_nc, p_kc = p // k_lm_c, p % k_lm_c
+                pltpu.make_async_copy(
+                    w["lmw"].at[pl.ds(p_kc * ck_lm, ck_lm), pl.ds(p_nc * cn_lm, cn_lm)],
+                    lm_w_ref.at[p],
+                    scr["lm_sem"].at[p],
+                ).start()
+
         hi_emb = emb_acc[:r_tok].astype(BF16).astype(F32)
         lo_emb = round_bf16(emb_acc[:r_tok] - hi_emb)
         emb_red = ar.allreduce(
-            0, jnp.concatenate([hi_emb, lo_emb], axis=0), jnp.bool_(True)
+            0,
+            jnp.concatenate([hi_emb, lo_emb], axis=0),
+            jnp.bool_(True),
+            on_r0_start=(lambda: _prefetch_wqkv(0)) if l_tot > 0 else _prefetch_lmw,
         )
         scr["stream"][...] = _pad_live_rows(
             emb_red[:r_tok] + emb_red[r_tok : 2 * r_tok]
@@ -598,30 +698,90 @@ def make_ergo_decode_step(
             k_tot: int,
             n_tot: int,
             ck: int,
-            sem: Any,
+            sem_pair: Any,
+            preloaded: int = 0,
         ) -> jax.Array:
             n_chunks = k_tot // ck
-            pltpu.make_async_copy(w_hbm.at[l_idx, pl.ds(0, ck)], buf.at[0], sem).start()
+            for p in range(preloaded, min(2, n_chunks)):
+                pltpu.make_async_copy(
+                    w_hbm.at[l_idx, pl.ds(p * ck, ck)],
+                    buf.at[p],
+                    sem_pair.at[p],
+                ).start()
             acc = jnp.zeros((mr, n_tot), F32)
             for kc in range(n_chunks):
                 s = kc % 2
                 pltpu.make_async_copy(
-                    w_hbm.at[l_idx, pl.ds(kc * ck, ck)], buf.at[s], sem
+                    w_hbm.at[l_idx, pl.ds(kc * ck, ck)],
+                    buf.at[s],
+                    sem_pair.at[s],
                 ).wait()
-                if kc + 1 < n_chunks:
-                    pltpu.make_async_copy(
-                        w_hbm.at[l_idx, pl.ds((kc + 1) * ck, ck)],
-                        buf.at[1 - s],
-                        sem,
-                    ).start()
                 acc = acc + jnp.dot(
                     x_bf[:, kc * ck : (kc + 1) * ck],
                     buf[s],
                     preferred_element_type=F32,
                 )
+                nxt = kc + 2
+                if nxt < n_chunks:
+                    pltpu.make_async_copy(
+                        w_hbm.at[l_idx, pl.ds(nxt * ck, ck)],
+                        buf.at[s],
+                        sem_pair.at[s],
+                    ).start()
             return acc
 
         def _tiled_gemm_kn(
+            x_bf: jax.Array,
+            w_hbm: Any,
+            l_idx: Any,
+            buf: Any,
+            k_tot: int,
+            n_tot: int,
+            ck: int,
+            cn: int,
+            sem_pair: Any,
+            preloaded: int = 0,
+        ) -> jax.Array:
+            k_chunks = k_tot // ck
+            n_chunks = n_tot // cn
+            total_tiles = n_chunks * k_chunks
+            for p in range(preloaded, min(2, total_tiles)):
+                p_nc, p_kc = p // k_chunks, p % k_chunks
+                pltpu.make_async_copy(
+                    w_hbm.at[l_idx, pl.ds(p_kc * ck, ck), pl.ds(p_nc * cn, cn)],
+                    buf.at[p],
+                    sem_pair.at[p],
+                ).start()
+            outs: list[jax.Array] = []
+            step_idx = 0
+            for nc in range(n_chunks):
+                acc_n = jnp.zeros((mr, cn), F32)
+                for kc in range(k_chunks):
+                    s = step_idx % 2
+                    pltpu.make_async_copy(
+                        w_hbm.at[l_idx, pl.ds(kc * ck, ck), pl.ds(nc * cn, cn)],
+                        buf.at[s],
+                        sem_pair.at[s],
+                    ).wait()
+                    acc_n = acc_n + jnp.dot(
+                        x_bf[:, kc * ck : (kc + 1) * ck],
+                        buf[s],
+                        preferred_element_type=F32,
+                    )
+                    nxt = step_idx + 2
+                    if nxt < total_tiles:
+                        n_nc = nxt // k_chunks
+                        n_kc = nxt % k_chunks
+                        pltpu.make_async_copy(
+                            w_hbm.at[l_idx, pl.ds(n_kc * ck, ck), pl.ds(n_nc * cn, cn)],
+                            buf.at[s],
+                            sem_pair.at[s],
+                        ).start()
+                    step_idx += 1
+                outs.append(acc_n)
+            return outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=1)
+
+        def _tiled_gemm_kn_single_sem(
             x_bf: jax.Array,
             w_hbm: Any,
             l_idx: Any,
@@ -670,7 +830,13 @@ def make_ergo_decode_step(
         new_cols = lax.broadcasted_iota(I32, (1, kv_pad_len), 1)
         mr_rows_iota = lax.broadcasted_iota(I32, (mr, 1), 0)
 
-        def _run_attention(li: Any, slot: int, is_local: bool, first_attn: Any) -> None:
+        def _run_attention(
+            li: Any,
+            slot: int,
+            is_local: bool,
+            first_attn: Any,
+            on_ar_start: Callable[[], None] | None = None,
+        ) -> None:
             sm_slot = scr["smalls"][slot]
             qk_slot = scr["qkn"][slot]
             x_in = _rmsnorm_f32(scr["stream"][...], sm_slot[_S_ATTN_NORM], eps).astype(
@@ -684,8 +850,10 @@ def make_ergo_decode_step(
                 h,
                 qkv_w,
                 ck_qkv,
-                scr["fn_sem"].at[0],
+                scr["qkv_sem"],
+                preloaded=min(2, h // ck_qkv),
             ).astype(BF16)
+            _prefetch_wo(li)
 
             q_norm_w = qk_slot[0]
             k_norm_w = qk_slot[1]
@@ -937,42 +1105,26 @@ def make_ergo_decode_step(
                 h,
                 nh * hd,
                 cn_wo,
-                scr["fn_sem"].at[0],
+                scr["wo_sem"],
+                preloaded=min(2, h // cn_wo),
             )
-            wo_sum = _pad_live_rows(ar.allreduce(1, wo_out[:r_tok], first_attn))
+            wo_sum = _pad_live_rows(
+                ar.allreduce(1, wo_out[:r_tok], first_attn, on_r0_start=on_ar_start)
+            )
             wo_bf = round_bf16(wo_sum)
             post_att = _rmsnorm_f32(wo_bf, sm_slot[_S_POST_ATTN_NORM], eps)
             scr["stream"][...] = (
                 sm_slot[_S_ATTN_B] * post_att + sm_slot[_S_ATTN_R] * scr["stream"][...]
             )
 
-        du_w_ref = (
-            pool_alias.view(
-                scr["fn_s_pool"].at[: du_bytes // 4096], (2, ck_du, cn_du), BF16
-            )
-            if use_pool_alias
-            else scr["du_w"]
-        )
-        dd_w_ref = (
-            pool_alias.view(
-                scr["fn_s_pool"].at[: dd_bytes // 4096], (2, ck_dd, cn_dd), BF16
-            )
-            if use_pool_alias
-            else scr["dd_w"]
-        )
-        lm_w_ref = (
-            pool_alias.view(
-                scr["fn_s_pool"].at[: lm_bytes // 4096], (2, ck_lm, cn_lm), BF16
-            )
-            if use_pool_alias
-            else scr["lm_w"]
-        )
-
-        def _run_dense_ffn(di_idx: int, slot: int) -> None:
+        def _run_dense_ffn(
+            di_idx: int, slot: int, on_ar_start: Callable[[], None] | None = None
+        ) -> None:
             sm_slot = scr["smalls"][slot]
             x_ff = _rmsnorm_f32(scr["stream"][...], sm_slot[_S_FFN_NORM], eps).astype(
                 BF16
             )
+            n_du_tiles = (i_dense_r // cn_du) * (h // ck_du)
             up_out = _tiled_gemm_kn(
                 x_ff,
                 w["dense_up"],
@@ -982,10 +1134,11 @@ def make_ergo_decode_step(
                 i_dense_r,
                 ck_du,
                 cn_du,
-                scr["fn_sem"].at[0],
+                scr["du_sem"],
+                preloaded=min(2, n_du_tiles),
             )
             scr["mid_dense"][...] = _relu2_bf16(up_out)
-            dn_out = _tiled_gemm_kn(
+            dn_out = _tiled_gemm_kn_single_sem(
                 scr["mid_dense"][...],
                 w["dense_down"],
                 di_idx,
@@ -999,7 +1152,11 @@ def make_ergo_decode_step(
             dn_pack = jnp.concatenate(
                 [dn_out[:r_tok], jnp.zeros((r_tok, h), F32)], axis=0
             )
-            ffn_sum = _pad_live_rows(ar.allreduce(0, dn_pack, jnp.bool_(False))[:r_tok])
+            ffn_sum = _pad_live_rows(
+                ar.allreduce(0, dn_pack, jnp.bool_(False), on_r0_start=on_ar_start)[
+                    :r_tok
+                ]
+            )
             post_ff = _rmsnorm_f32(round_bf16(ffn_sum), sm_slot[_S_POST_FFN_NORM], eps)
             scr["stream"][...] = (
                 sm_slot[_S_FFN_B] * post_ff + sm_slot[_S_FFN_R] * scr["stream"][...]
@@ -1020,7 +1177,8 @@ def make_ergo_decode_step(
                 h,
                 is_r,
                 ck_shu,
-                scr["fn_sem"].at[0],
+                scr["shu_sem"],
+                preloaded=min(2, h // ck_shu),
             )
             scr["mid_sh"][...] = _relu2_bf16(sh_h)
             sh_part = _tiled_gemm_kn(
@@ -1032,13 +1190,11 @@ def make_ergo_decode_step(
                 h,
                 ck_shd,
                 cn_shd,
-                scr["fn_sem"].at[0],
+                scr["shd_sem"],
+                preloaded=min(2, h // cn_shd),
             )
 
             # 2. Router FP32 logits -> sigmoid + bias topk + normalized sqrt(8) weights.
-            pltpu.make_async_copy(
-                w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
-            ).start()
             rtr_logits = _tiled_gemm_k(
                 x_ff.astype(F32),
                 w["router_w"],
@@ -1047,7 +1203,8 @@ def make_ergo_decode_step(
                 h,
                 e_tot,
                 ck_rtr,
-                scr["fn_sem"].at[0],
+                scr["rtr_sem"],
+                preloaded=min(2, h // ck_rtr),
             )
             pltpu.make_async_copy(
                 w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
@@ -1402,12 +1559,24 @@ def make_ergo_decode_step(
                 )
 
             # Pack routed_acc + shared_part live rows into ONE collective.
+            li_abs = mi + l_dense
+
+            def _on_moe_ar() -> None:
+                @pl.when(li_abs + 1 < l_tot)
+                def _next_qkv():
+                    _prefetch_wqkv(li_abs + 1)
+
+                @pl.when(li_abs + 1 == l_tot)
+                def _next_lm():
+                    _prefetch_lmw()
+
             comb_sum = ar.allreduce(
                 0,
                 jnp.concatenate(
                     [round_bf16(scr["routed_acc"][:r_tok]), sh_part[:r_tok]], axis=0
                 ),
                 jnp.bool_(False),
+                on_r0_start=_on_moe_ar,
             )
             routed_sum = _pad_live_rows(round_bf16(comb_sum[:r_tok]))
             sh_normed = _rmsnorm_f32(
@@ -1443,8 +1612,20 @@ def make_ergo_decode_step(
                     scr["qkn"].at[1 - slot],
                     scr["fn_sem"].at[2],
                 ).start()
-            _run_attention(li, slot, cfg.is_local_layer(li), jnp.bool_(li == 0))
-            _run_dense_ffn(li, slot)
+            _run_attention(
+                li,
+                slot,
+                cfg.is_local_layer(li),
+                jnp.bool_(li == 0),
+                lambda li=li: _prefetch_dense_up(li),
+            )
+            _run_dense_ffn(
+                li,
+                slot,
+                (lambda li=li: _prefetch_wqkv(li + 1))
+                if (li + 1 < l_tot)
+                else _prefetch_lmw,
+            )
             _capture_aux_if_needed(li + 1)
 
         # Sparse MoE layers (l_dense .. l_tot - 1).
@@ -1472,10 +1653,14 @@ def make_ergo_decode_step(
 
             is_gl = lax.rem(li + 1, global_every) == 0
             first_att = (li == 0) if l_dense == 0 else jnp.bool_(False)
+
+            def _on_att_ar() -> None:
+                _prefetch_moe_entry(li - l_dense, slot)
+
             jax.lax.cond(
                 is_gl,
-                lambda: _run_attention(li, slot, False, first_att),
-                lambda: _run_attention(li, slot, True, first_att),
+                lambda: _run_attention(li, slot, False, first_att, _on_att_ar),
+                lambda: _run_attention(li, slot, True, first_att, _on_att_ar),
             )
             _run_moe_ffn(li - l_dense, slot)
             for ai, target_l in enumerate(cfg.aux_layers):
@@ -1509,11 +1694,7 @@ def make_ergo_decode_step(
 
         n_lm_chunks = v_r // cn_lm
         k_lm_chunks = h // ck_lm
-        pltpu.make_async_copy(
-            w["lmw"].at[pl.ds(0, ck_lm), pl.ds(0, cn_lm)],
-            lm_w_ref.at[0],
-            scr["fn_sem"].at[0],
-        ).start()
+        n_lm_total = n_lm_chunks * k_lm_chunks
 
         loc_max = jnp.full((mr, 1), -1e30, F32)
         loc_idx = jnp.zeros((mr, 1), I32)
@@ -1526,24 +1707,24 @@ def make_ergo_decode_step(
                 pltpu.make_async_copy(
                     w["lmw"].at[pl.ds(kc * ck_lm, ck_lm), pl.ds(nc * cn_lm, cn_lm)],
                     lm_w_ref.at[s],
-                    scr["fn_sem"].at[0],
+                    scr["lm_sem"].at[s],
                 ).wait()
-                nxt = lm_step + 1
-                if nxt < n_lm_chunks * k_lm_chunks:
+                acc_lm = acc_lm + jnp.dot(
+                    h_final[:, kc * ck_lm : (kc + 1) * ck_lm],
+                    lm_w_ref[s],
+                    preferred_element_type=F32,
+                )
+                nxt = lm_step + 2
+                if nxt < n_lm_total:
                     n_nc = nxt // k_lm_chunks
                     n_kc = nxt % k_lm_chunks
                     pltpu.make_async_copy(
                         w["lmw"].at[
                             pl.ds(n_kc * ck_lm, ck_lm), pl.ds(n_nc * cn_lm, cn_lm)
                         ],
-                        lm_w_ref.at[1 - s],
-                        scr["fn_sem"].at[0],
+                        lm_w_ref.at[s],
+                        scr["lm_sem"].at[s],
                     ).start()
-                acc_lm = acc_lm + jnp.dot(
-                    h_final[:, kc * ck_lm : (kc + 1) * ck_lm],
-                    lm_w_ref[s],
-                    preferred_element_type=F32,
-                )
                 lm_step += 1
 
             if return_logits:
