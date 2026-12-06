@@ -135,6 +135,8 @@ def make_ergo_decode_step(
     expert_k_tile: int | None = None,
     expert_n_tile: int | None = None,
     expert_buffer_count: int = 3,
+    skip_comm: bool = False,
+    uniform_routing: bool = False,
     vmem_limit_mib: int = 62,
 ) -> Callable[..., tuple[Any, ...]]:
     """Build an SPMD `jit(shard_map(...))` decode/verify step for Ergo."""
@@ -169,6 +171,7 @@ def make_ergo_decode_step(
         hier=hier,
         rsag=rsag,
         comm_mode=comm_mode,
+        skip_comm=skip_comm,
         slot0_rows=2 * r_tok,
         slot1_rows=r_tok,
         h=h,
@@ -420,7 +423,7 @@ def make_ergo_decode_step(
         pltpu.make_async_copy(
             w["qk_norms"].at[0], scr["qkn"].at[0], scr["fn_sem"].at[2]
         ).start()
-        if tp > 1:
+        if tp > 1 and not skip_comm:
             barrier = pltpu.get_barrier_semaphore()
             for off in range(1, tp):
                 pl.semaphore_signal(
@@ -928,30 +931,48 @@ def make_ergo_decode_step(
                 w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
             ).wait()
             q_active_f = jnp.where(q_pos_all >= 0, jnp.float32(1.0), jnp.float32(0.0))
-            scores = jax.nn.sigmoid(rtr_logits) * lax.broadcast_in_dim(
-                q_active_f, (mr, e_tot), (0,)
-            )  # [mr, e_tot] F32
-            ranked = scores + scr["rbias"][slot][None, :]
-            iota_e = lax.broadcasted_iota(I32, (mr, e_tot), 1)
-            chosen_ids_l = []
-            chosen_w_l = []
-            for _ in range(topk):
-                cmax = jnp.max(ranked, axis=-1, keepdims=True)
-                best_e = jnp.min(
-                    jnp.where(ranked == cmax, iota_e, e_tot), axis=-1, keepdims=True
+            if uniform_routing:
+                # Keep router GEMM + bias load live while assigning round-robin balanced
+                # experts so ablation isolates routing skew from compute/comm.
+                rtr_live = jnp.abs(
+                    rtr_logits[0, 0] + scr["rbias"][slot, 0]
+                ) >= jnp.float32(0.0)
+                g_idx = lax.broadcasted_iota(
+                    I32, (mr, topk), 0
+                ) * topk + lax.broadcasted_iota(I32, (mr, topk), 1)
+                uni_ids = (g_idx % tp) * er + ((g_idx // tp) % er)
+                topk_ids = jnp.where(rtr_live, uni_ids, jnp.int32(0))
+                topk_w = jnp.where(
+                    lax.broadcast_in_dim(q_active_f, (mr, topk), (0,)) > 0.0,
+                    jnp.float32(routed_scale / topk),
+                    jnp.float32(0.0),
                 )
-                hit_e = iota_e == best_e
-                chosen_ids_l.append(best_e[:, 0])
-                chosen_w_l.append(jnp.sum(jnp.where(hit_e, scores, 0.0), axis=-1))
-                ranked = jnp.where(hit_e, -1e30, ranked)
-            topk_ids = jnp.stack(chosen_ids_l, axis=1)  # [mr, topk]
-            topk_w_raw = jnp.stack(chosen_w_l, axis=1)  # [mr, topk]
-            topk_w = (
-                topk_w_raw
-                / (jnp.sum(topk_w_raw, axis=-1, keepdims=True) + 1e-20)
-                * routed_scale
-            )
-            topk_w = round_bf16(topk_w)
+                topk_w = round_bf16(topk_w)
+            else:
+                scores = jax.nn.sigmoid(rtr_logits) * lax.broadcast_in_dim(
+                    q_active_f, (mr, e_tot), (0,)
+                )  # [mr, e_tot] F32
+                ranked = scores + scr["rbias"][slot][None, :]
+                iota_e = lax.broadcasted_iota(I32, (mr, e_tot), 1)
+                chosen_ids_l = []
+                chosen_w_l = []
+                for _ in range(topk):
+                    cmax = jnp.max(ranked, axis=-1, keepdims=True)
+                    best_e = jnp.min(
+                        jnp.where(ranked == cmax, iota_e, e_tot), axis=-1, keepdims=True
+                    )
+                    hit_e = iota_e == best_e
+                    chosen_ids_l.append(best_e[:, 0])
+                    chosen_w_l.append(jnp.sum(jnp.where(hit_e, scores, 0.0), axis=-1))
+                    ranked = jnp.where(hit_e, -1e30, ranked)
+                topk_ids = jnp.stack(chosen_ids_l, axis=1)  # [mr, topk]
+                topk_w_raw = jnp.stack(chosen_w_l, axis=1)  # [mr, topk]
+                topk_w = (
+                    topk_w_raw
+                    / (jnp.sum(topk_w_raw, axis=-1, keepdims=True) + 1e-20)
+                    * routed_scale
+                )
+                topk_w = round_bf16(topk_w)
 
             # 3. EP-local routed experts (`e_loc in 0..er-1`).
             scr["routed_acc"][...] = jnp.zeros((mr, h), F32)
@@ -1322,7 +1343,7 @@ def make_ergo_decode_step(
             axis=1,
         )
         scr["pairs"][me] = scr["pairbuf"][...]
-        if tp > 1:
+        if tp > 1 and not skip_comm:
             descs = [
                 pltpu.make_async_remote_copy(
                     src_ref=scr["pairbuf"],
@@ -1468,7 +1489,7 @@ def make_ergo_decode_step(
             out_specs=out_specs_pallas,
             scratch_shapes=scr_specs,
             compiler_params=pltpu.CompilerParams(
-                collective_id=0 if tp > 1 else None,
+                collective_id=0 if (tp > 1 and not skip_comm) else None,
                 vmem_limit_bytes=vmem_limit_mib * 1024**2,
                 disable_bounds_checks=True,
                 shape_invariant_numerics=True,

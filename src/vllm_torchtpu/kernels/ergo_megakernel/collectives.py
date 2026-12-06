@@ -340,7 +340,13 @@ def make_slot_spec(
 
 
 class ErgoAllReduce:
-    """Per-slot collective engine with payload-based mode selection."""
+    """Per-slot collective engine with payload-based mode selection.
+
+    Contract: callers must strictly alternate between slot ``0`` and slot ``1``
+    so each intervening all-reduce on the other slot barriers all peers before
+    ``slot`` receive buffers are overwritten, and every rank must invoke all
+    used slots unconditionally before ``drain_sends()`` exits.
+    """
 
     def __init__(
         self,
@@ -349,11 +355,13 @@ class ErgoAllReduce:
         hier: int | None = None,
         rsag: bool = False,
         comm_mode: str = "auto",
+        skip_comm: bool = False,
         slot0_rows: int,
         slot1_rows: int,
         h: int,
     ):
         self.tp = tp
+        self.skip_comm = bool(skip_comm)
         self.mode = resolve_comm_mode(tp, h, hier, rsag, comm_mode)
         self.h = h
         s0 = make_slot_spec(slot=0, tp=tp, rows=slot0_rows, h=h, mode=self.mode)
@@ -566,7 +574,7 @@ class _BoundErgoAllReduce:
         ]
 
     def _wait_sends_slot(self, sp: SlotCommSpec) -> None:
-        if sp.tp <= 1:
+        if sp.tp <= 1 or self.parent.skip_comm:
             return
         for rnd_i in range(sp.n_rounds):
             for d in self._slot_descs(sp, rnd_i):
@@ -606,7 +614,7 @@ class _BoundErgoAllReduce:
         self._used_slots.add(slot)
         sp = self.parent.slot_specs[slot]
         val = self._pack_val(sp, x)
-        if sp.tp <= 1:
+        if sp.tp <= 1 or self.parent.skip_comm:
             out = round_bf16(val)
             if on_r0_start is not None:
                 on_r0_start()

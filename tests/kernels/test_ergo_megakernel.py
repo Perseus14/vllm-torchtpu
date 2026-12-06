@@ -552,6 +552,35 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
             np.argmax(ref_l, axis=-1)[clear],
         )
 
+    # Subtest C: uniform_routing + skip_comm diagnostic mode (race-free & finite).
+    step_diag = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=4,
+        page_size=8,
+        comm_mode="flat",
+        skip_comm=True,
+        uniform_routing=True,
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    kv_c = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    nxt_c, _, aux_c, lg_c = step_diag(
+        jax.device_put(jnp.array(ctrl_b), sp_rep), pt, w_jax, kv_c
+    )
+    assert ipc.races is not None and not ipc.races.races_found
+    assert np.all(np.isfinite(np.asarray(aux_c)))
+    assert np.all(np.isfinite(np.asarray(lg_c)))
+    assert np.asarray(nxt_c).shape == (4, 16)
+
 
 def _inproc_tp2_safetensors_and_single_tok() -> None:
     import json
@@ -692,18 +721,135 @@ def _inproc_tp2_safetensors_and_single_tok() -> None:
         assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
 
 
-def _inproc_tp16_collectives_modes_and_races() -> None:
-    """Verify TP16 `hier_group8` (3-round), `hier6` (5-round), `rsag`, and folding."""
+def _run_collective_suite(
+    tp: int, cases: list[tuple[str, int, int, int, int, bool]]
+) -> None:
+    """Verify collective modes (`hier_group8`, `hier6`, `rsag`, `skip_comm`) on `tp`."""
     from jax import lax
     from jax.experimental import pallas as pl
 
     from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 
-    tp = 16
-    h = 2048
     mesh = Mesh(np.array(jax.devices("cpu")), ("tp",))
     sp_tp = NamedSharding(mesh, P("tp"))
-    rng = np.random.default_rng(123)
+    rng = np.random.default_rng(123 + tp)
+
+    def _run_one(
+        comm_mode: str,
+        s0_rows: int,
+        s1_rows: int,
+        fold1: int,
+        cols: int,
+        skip_comm: bool,
+    ) -> None:
+        x0_np = rng.standard_normal((tp, s0_rows, cols)).astype(np.float32) * 0.25
+        x1_np = rng.standard_normal((tp, s1_rows, cols)).astype(np.float32) * 0.25
+        # Use distinct inputs on iteration 2 so stale recv/send buffers fail.
+        x0_iter2 = x0_np * 2.0 - 0.1
+        x1_iter2 = x1_np * 2.0 - 0.1
+        if skip_comm:
+            ref0 = x0_iter2
+            ref1 = x1_iter2
+        else:
+            sum0 = np.sum(x0_iter2, axis=0)
+            sum1 = np.sum(x1_iter2, axis=0)
+            ref0 = np.broadcast_to(sum0[None], (tp, s0_rows, cols))
+            ref1 = np.broadcast_to(sum1[None], (tp, s1_rows, cols))
+        ar_engine = ErgoAllReduce(
+            tp=tp,
+            comm_mode=comm_mode,
+            skip_comm=skip_comm,
+            slot0_rows=s0_rows,
+            slot1_rows=s1_rows,
+            h=cols,
+        )
+        assert ar_engine.slot_specs[1].fold_factor == fold1
+        scr_specs = ar_engine.scratch_specs()
+        scr_names = [n for n, _ in scr_specs]
+        scr_shapes = [s for _, s in scr_specs]
+        interp = pltpu.InterpretParams(detect_races=True)
+
+        def _body(x0_ref, x1_ref, o0_ref, o1_ref, cb_ref, *scr_refs):
+            scr = dict(zip(scr_names, scr_refs))
+            me = lax.axis_index("tp")
+            if not skip_comm:
+                barrier = pltpu.get_barrier_semaphore()
+                for off in range(1, tp):
+                    pl.semaphore_signal(
+                        barrier,
+                        1,
+                        device_id=(me ^ off,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                pl.semaphore_wait(barrier, tp - 1)
+            ar = ar_engine.bind(scr, me)
+            cb_ref[...] = jnp.zeros((8, 128), jnp.float32)
+
+            def _mark_r0() -> None:
+                cb_ref[...] = cb_ref[...] + jnp.float32(1.0)
+
+            _ = ar.allreduce(0, x0_ref[...], jnp.bool_(True), on_r0_start=_mark_r0)
+            _ = ar.allreduce(1, x1_ref[...], jnp.bool_(True), on_r0_start=_mark_r0)
+            o0_ref[...] = ar.allreduce(
+                0, x0_ref[...] * 2.0 - 0.1, jnp.bool_(False), on_r0_start=_mark_r0
+            )
+            o1_ref[...] = ar.allreduce(
+                1, x1_ref[...] * 2.0 - 0.1, jnp.bool_(False), on_r0_start=_mark_r0
+            )
+            ar.drain_sends()
+
+        def _per_rank(a0, a1):
+            call = pl.pallas_call(
+                _body,
+                out_shape=(
+                    jax.ShapeDtypeStruct((s0_rows, cols), jnp.float32),
+                    jax.ShapeDtypeStruct((s1_rows, cols), jnp.float32),
+                    jax.ShapeDtypeStruct((8, 128), jnp.float32),
+                ),
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                ],
+                out_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                ],
+                scratch_shapes=scr_shapes,
+                compiler_params=pltpu.CompilerParams(
+                    collective_id=None if skip_comm else 0
+                ),
+                interpret=interp,
+            )
+            r0, r1, cb = call(a0[0], a1[0])
+            return r0[None], r1[None], cb[None]
+
+        fn = jax.jit(
+            jax.shard_map(
+                _per_rank,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp")),
+                out_specs=(P("tp"), P("tp"), P("tp")),
+                check_vma=False,
+            )
+        )
+        o0, o1, cb_out = fn(
+            jax.device_put(jnp.asarray(x0_np), sp_tp),
+            jax.device_put(jnp.asarray(x1_np), sp_tp),
+        )
+        assert ipc.races is not None and not ipc.races.races_found
+        np.testing.assert_allclose(np.asarray(cb_out), 4.0, atol=0.0)
+        for r in range(tp):
+            np.testing.assert_allclose(np.asarray(o0[r]), ref0[r], atol=0.05, rtol=0.02)
+            np.testing.assert_allclose(np.asarray(o1[r]), ref1[r], atol=0.05, rtol=0.02)
+
+    for case in cases:
+        _run_one(*case)
+
+
+def _inproc_tp16_collectives_modes_and_races() -> None:
+    """Verify TP16 `hier_group8` (3-round), `hier6` (5-round), `rsag`, and folding."""
+    from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 
     # Verify per-slot payload mode selection on Ergo TP32 H=8192 without 32 ranks.
     ar_r4 = ErgoAllReduce(tp=32, comm_mode="auto", slot0_rows=8, slot1_rows=4, h=8192)
@@ -718,90 +864,38 @@ def _inproc_tp16_collectives_modes_and_races() -> None:
     assert ar_r16.slot_specs[0].mode == "hier6"
     assert ar_r16.slot_specs[1].mode == "hier_group8"
 
-    def _run_case(
-        comm_mode: str, s0_rows: int, s1_rows: int, fold1: int, cols: int = h
-    ) -> None:
-        x0_np = rng.standard_normal((tp, s0_rows, cols)).astype(np.float32) * 0.25
-        x1_np = rng.standard_normal((tp, s1_rows, cols)).astype(np.float32) * 0.25
-        ref0 = np.sum(x0_np, axis=0)
-        ref1 = np.sum(x1_np, axis=0)
-        ar_engine = ErgoAllReduce(
-            tp=tp,
-            comm_mode=comm_mode,
-            slot0_rows=s0_rows,
-            slot1_rows=s1_rows,
-            h=cols,
-        )
-        assert ar_engine.slot_specs[1].fold_factor == fold1
-        scr_specs = ar_engine.scratch_specs()
-        scr_names = [n for n, _ in scr_specs]
-        scr_shapes = [s for _, s in scr_specs]
-        interp = pltpu.InterpretParams(detect_races=True)
+    _run_collective_suite(
+        16,
+        [
+            ("hier_group8", 8, 4, 2, 2048, False),
+            ("hier6", 8, 4, 2, 2048, False),
+            ("rsag", 8, 4, 1, 2048, False),
+            ("rsag", 8, 4, 2, 4096, False),
+        ],
+    )
 
-        def _body(x0_ref, x1_ref, o0_ref, o1_ref, *scr_refs):
-            scr = dict(zip(scr_names, scr_refs))
-            me = lax.axis_index("tp")
-            barrier = pltpu.get_barrier_semaphore()
-            for off in range(1, tp):
-                pl.semaphore_signal(
-                    barrier,
-                    1,
-                    device_id=(me ^ off,),
-                    device_id_type=pl.DeviceIdType.MESH,
-                )
-            pl.semaphore_wait(barrier, tp - 1)
-            ar = ar_engine.bind(scr, me)
-            # Run two iterations per slot to verify wait_send() before buffer reuse.
-            _ = ar.allreduce(0, x0_ref[...], jnp.bool_(True))
-            _ = ar.allreduce(1, x1_ref[...], jnp.bool_(True))
-            o0_ref[...] = ar.allreduce(0, x0_ref[...], jnp.bool_(False))
-            o1_ref[...] = ar.allreduce(1, x1_ref[...], jnp.bool_(False))
-            ar.drain_sends()
 
-        def _per_rank(a0, a1):
-            call = pl.pallas_call(
-                _body,
-                out_shape=(
-                    jax.ShapeDtypeStruct((s0_rows, cols), jnp.float32),
-                    jax.ShapeDtypeStruct((s1_rows, cols), jnp.float32),
-                ),
-                in_specs=[
-                    pl.BlockSpec(memory_space=pltpu.VMEM),
-                    pl.BlockSpec(memory_space=pltpu.VMEM),
-                ],
-                out_specs=[
-                    pl.BlockSpec(memory_space=pltpu.VMEM),
-                    pl.BlockSpec(memory_space=pltpu.VMEM),
-                ],
-                scratch_shapes=scr_shapes,
-                compiler_params=pltpu.CompilerParams(collective_id=0),
-                interpret=interp,
-            )
-            r0, r1 = call(a0[0], a1[0])
-            return r0[None], r1[None]
+def _inproc_tp8_collectives_and_skip_comm() -> None:
+    """Verify TP8 `hier_group8` (2-round), `hier6` (`nh=1`), and `skip_comm`."""
+    _run_collective_suite(
+        8,
+        [
+            ("hier_group8", 8, 4, 2, 2048, False),
+            ("hier6", 8, 4, 2, 2048, False),
+            ("hier_group8", 8, 4, 2, 2048, True),
+        ],
+    )
 
-        fn = jax.jit(
-            jax.shard_map(
-                _per_rank,
-                mesh=mesh,
-                in_specs=(P("tp"), P("tp")),
-                out_specs=(P("tp"), P("tp")),
-                check_vma=False,
-            )
-        )
-        o0, o1 = fn(
-            jax.device_put(jnp.asarray(x0_np), sp_tp),
-            jax.device_put(jnp.asarray(x1_np), sp_tp),
-        )
-        assert ipc.races is not None and not ipc.races.races_found
-        for r in range(tp):
-            np.testing.assert_allclose(np.asarray(o0[r]), ref0, atol=0.05, rtol=0.02)
-            np.testing.assert_allclose(np.asarray(o1[r]), ref1, atol=0.05, rtol=0.02)
 
-    _run_case("hier_group8", 8, 4, 2)
-    _run_case("hier6", 8, 4, 2)
-    _run_case("rsag", 8, 4, 1, cols=2048)
-    _run_case("rsag", 8, 4, 2, cols=4096)
+def _inproc_tp32_collectives_z_rsag_and_races() -> None:
+    """Verify TP32 `hier6` (`z_rsag=True`) and `hier_group8` (`n_hosts=4`)."""
+    _run_collective_suite(
+        32,
+        [
+            ("hier_group8", 8, 4, 2, 4096, False),
+            ("hier6", 8, 4, 1, 4096, False),
+        ],
+    )
 
 
 def _inproc_tpu7x_mosaic_compile(max_reqs: int, *, rsag: bool = False) -> None:
@@ -911,7 +1005,9 @@ _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
     "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
+    "tp8_collectives_and_skip_comm": _inproc_tp8_collectives_and_skip_comm,
     "tp16_collectives_modes_and_races": _inproc_tp16_collectives_modes_and_races,
+    "tp32_collectives_z_rsag_and_races": _inproc_tp32_collectives_z_rsag_and_races,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
 }
@@ -963,8 +1059,16 @@ def test_tp2_safetensors_and_single_tok() -> None:
     _spawn_cpu_subtest(2, "tp2_safetensors_and_single_tok")
 
 
+def test_tp8_collectives_and_skip_comm() -> None:
+    _spawn_cpu_subtest(8, "tp8_collectives_and_skip_comm")
+
+
 def test_tp16_collectives_modes_and_races() -> None:
     _spawn_cpu_subtest(16, "tp16_collectives_modes_and_races")
+
+
+def test_tp32_collectives_z_rsag_and_races() -> None:
+    _spawn_cpu_subtest(32, "tp32_collectives_z_rsag_and_races")
 
 
 def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
@@ -986,12 +1090,13 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
             script,
             "--dry-run-cpu",
             "--random-weights",
+            "--comm-ablation",
             "--out-dir",
             out_dir,
             "--steps",
-            "4",
-            "--warmup",
             "2",
+            "--warmup",
+            "1",
             "--max-seq-pages",
             "32",
             "--page-size",
@@ -1009,11 +1114,17 @@ def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
     assert report["status"] == "OK"
     assert report["random_weights"] is True
     assert report["tp_size"] == 2
+    assert report["comm_ablation"] is True
     for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
         b = report["benchmarks"][key]
-        assert b["steps"] == 4.0
+        assert b["steps"] == 2.0
         assert b["finite_ok"] == 1.0
         assert 0.0 < b["min_ms"] <= b["p50_ms"] <= b["p99_ms"] <= b["max_ms"]
+    for v_name in ("baseline", "uniform_routing", "skip_comm_uniform"):
+        for key in ("r4_mr8_ctx64", "r16_mr16_ctx64"):
+            b = report["ablation"][v_name][key]
+            assert b["steps"] == 2.0
+            assert b["finite_ok"] == 1.0
 
 
 def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
@@ -1174,6 +1285,25 @@ def test_tpu7x_abstract_mesh_lowering(tp: int) -> None:
         exp = jax.export.export(step, platforms=["tpu"])(ctrl_s, pt_s, w_s, kv_s)
         mlir = exp.mlir_module()
         assert "tpu_custom_call" in mlir
+        if tp == 32:
+            step_diag = make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=t_tok,
+                max_reqs=max_reqs,
+                page_size=page_size,
+                hier=hier,
+                skip_comm=True,
+                uniform_routing=True,
+                interpret=False,
+                return_logits=False,
+                k_tile=1024,
+                n_tile=1024,
+            )
+            exp_d = jax.export.export(step_diag, platforms=["tpu"])(
+                ctrl_s, pt_s, w_s, kv_s
+            )
+            assert "tpu_custom_call" in exp_d.mlir_module()
 
 
 if __name__ == "__main__":

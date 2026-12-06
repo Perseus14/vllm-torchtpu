@@ -762,6 +762,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         choices=("auto", "hier_group8", "hier6", "rsag", "flat"),
     )
+    p.add_argument("--skip-comm", action="store_true")
+    p.add_argument("--uniform-routing", action="store_true")
+    p.add_argument("--comm-ablation", action="store_true")
     p.add_argument("--max-seq-pages", type=int, default=72)
     p.add_argument("--page-size", type=int, default=128)
     p.add_argument("--vmem-limit-mib", type=int, default=62)
@@ -1348,60 +1351,80 @@ def main(argv: list[str] | None = None) -> int:
     n_tile = min(args.n_tile, cfg.hidden_size, cfg.moe_intermediate_size)
 
     # Compile both buckets BEFORE loading weights so any compile failure exits fast.
-    compiled_cases: dict[str, tuple[Any, float, dict[str, Any]]] = {}
-    for label, max_reqs in (("r4_mr8", 1), ("r16_mr16", 4)):
-        mr = max(8, max_reqs * 4)
-        step_fn = make_ergo_decode_step(
-            mesh,
-            cfg,
-            T=4,
-            max_reqs=max_reqs,
-            page_size=args.page_size,
-            hier=hier,
-            rsag=rsag,
-            comm_mode=comm_mode,
-            interpret=interpret,
-            return_logits=False,
-            k_tile=k_tile,
-            n_tile=n_tile,
-            expert_k_tile=args.expert_k_tile,
-            expert_n_tile=args.expert_n_tile,
-            expert_buffer_count=args.expert_buffer_count,
-            vmem_limit_mib=args.vmem_limit_mib,
-        )
-        ctrl_s = jax.ShapeDtypeStruct(
-            (3, mr), jnp.int32, sharding=NamedSharding(mesh, P())
-        )
-        pt_s = jax.ShapeDtypeStruct(
-            (max_reqs, args.max_seq_pages), jnp.int32, sharding=NamedSharding(mesh, P())
-        )
-        t_c0 = time.perf_counter()
-        compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
-        compile_s = time.perf_counter() - t_c0
-        c_info = _extract_compile_info(compiled)
-        r_tok = max_reqs * 4
-        ar_meta = ErgoAllReduce(
-            tp=mesh.size,
-            hier=hier,
-            rsag=rsag,
-            comm_mode=comm_mode,
-            slot0_rows=2 * r_tok,
-            slot1_rows=r_tok,
-            h=cfg.hidden_size,
-        )
-        c_info["comm_slots"] = [
-            {
-                "slot": sp.slot,
-                "mode": sp.mode,
-                "rows": sp.rows,
-                "cols": sp.cols,
-                "n_rounds": sp.n_rounds,
-                "fold_factor": sp.fold_factor,
-            }
-            for sp in ar_meta.slot_specs.values()
-        ]
-        compiled_cases[label] = (compiled, compile_s, c_info)
-        _log(f"[compile] {label}: {compile_s:.2f}s | info={json.dumps(c_info)}")
+    def _compile_buckets(
+        *, use_skip_comm: bool, use_uniform_routing: bool, tag_prefix: str = ""
+    ) -> dict[str, tuple[Any, float, dict[str, Any]]]:
+        out: dict[str, tuple[Any, float, dict[str, Any]]] = {}
+        for label, max_reqs in (("r4_mr8", 1), ("r16_mr16", 4)):
+            mr = max(8, max_reqs * 4)
+            step_fn = make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=4,
+                max_reqs=max_reqs,
+                page_size=args.page_size,
+                hier=hier,
+                rsag=rsag,
+                comm_mode=comm_mode,
+                interpret=interpret,
+                return_logits=False,
+                k_tile=k_tile,
+                n_tile=n_tile,
+                expert_k_tile=args.expert_k_tile,
+                expert_n_tile=args.expert_n_tile,
+                expert_buffer_count=args.expert_buffer_count,
+                skip_comm=use_skip_comm,
+                uniform_routing=use_uniform_routing,
+                vmem_limit_mib=args.vmem_limit_mib,
+            )
+            ctrl_s = jax.ShapeDtypeStruct(
+                (3, mr), jnp.int32, sharding=NamedSharding(mesh, P())
+            )
+            pt_s = jax.ShapeDtypeStruct(
+                (max_reqs, args.max_seq_pages),
+                jnp.int32,
+                sharding=NamedSharding(mesh, P()),
+            )
+            t_c0 = time.perf_counter()
+            compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+            compile_s = time.perf_counter() - t_c0
+            c_info = _extract_compile_info(compiled)
+            r_tok = max_reqs * 4
+            ar_meta = ErgoAllReduce(
+                tp=mesh.size,
+                hier=hier,
+                rsag=rsag,
+                comm_mode=comm_mode,
+                skip_comm=use_skip_comm,
+                slot0_rows=2 * r_tok,
+                slot1_rows=r_tok,
+                h=cfg.hidden_size,
+            )
+            c_info["comm_slots"] = [
+                {
+                    "slot": sp.slot,
+                    "mode": sp.mode,
+                    "rows": sp.rows,
+                    "cols": sp.cols,
+                    "n_rounds": sp.n_rounds,
+                    "fold_factor": sp.fold_factor,
+                }
+                for sp in ar_meta.slot_specs.values()
+            ]
+            out[label] = (compiled, compile_s, c_info)
+            pfx = f"{tag_prefix} " if tag_prefix else ""
+            _log(
+                f"[compile] {pfx}{label}: {compile_s:.2f}s | info={json.dumps(c_info)}"
+            )
+        return out
+
+    base_skip_comm = False if args.comm_ablation else bool(args.skip_comm)
+    base_uniform_routing = False if args.comm_ablation else bool(args.uniform_routing)
+    compiled_cases = _compile_buckets(
+        use_skip_comm=base_skip_comm,
+        use_uniform_routing=base_uniform_routing,
+        tag_prefix="baseline" if args.comm_ablation else "",
+    )
 
     _sync_all("compiled")
     hbm_post_compile = _gather_hbm_stats(mesh)
@@ -1465,6 +1488,9 @@ def main(argv: list[str] | None = None) -> int:
         "backend": backend,
         "random_weights": bool(args.random_weights),
         "tp_size": mesh.size,
+        "skip_comm": base_skip_comm,
+        "uniform_routing": base_uniform_routing,
+        "comm_ablation": bool(args.comm_ablation),
         "load_weights_s": load_s,
         "compile": {
             label: {"compile_s": c_s, **c_info}
@@ -1537,6 +1563,63 @@ def main(argv: list[str] | None = None) -> int:
             xprof_steps=args.xprof_steps,
         )
         report["benchmarks"][tag] = stats
+
+    if args.comm_ablation:
+        ablation_out: dict[str, Any] = {"baseline": report["benchmarks"]}
+        ablation_plan = (
+            (
+                ("r4_mr8_ctx64", "r4_mr8", 8, 1, 1, 64, False),
+                ("r16_mr16_ctx64", "r16_mr16", 16, 4, 4, 64, False),
+            )
+            if args.dry_run_cpu
+            else (
+                ("r4_mr8_ctx1k", "r4_mr8", 8, 1, 1, 1024, False),
+                ("r16_mr16_ctx1k", "r16_mr16", 16, 4, 4, 1024, False),
+            )
+        )
+        for v_name, v_skip, v_uni in (
+            ("uniform_routing", False, True),
+            ("skip_comm_uniform", True, True),
+        ):
+            del compiled_cases
+            gc.collect()
+            compiled_cases = _compile_buckets(
+                use_skip_comm=v_skip,
+                use_uniform_routing=v_uni,
+                tag_prefix=v_name,
+            )
+            v_bench: dict[str, Any] = {}
+            for (
+                tag,
+                ckey,
+                mr,
+                active_reqs,
+                max_reqs,
+                ctx_base,
+                do_xprof,
+            ) in ablation_plan:
+                stats, kv_caches = _run_bench_case(
+                    mesh,
+                    cfg,
+                    weights,
+                    kv_caches,
+                    compiled_cases[ckey][0],
+                    tag=f"{v_name}_{tag}",
+                    mr=mr,
+                    t_step=4,
+                    active_reqs=active_reqs,
+                    max_reqs=max_reqs,
+                    max_seq_pages=args.max_seq_pages,
+                    page_size=args.page_size,
+                    ctx_base=ctx_base,
+                    warmup_steps=args.warmup,
+                    bench_steps=args.steps,
+                    xprof_dir=None,
+                    xprof_steps=args.xprof_steps,
+                )
+                v_bench[tag] = stats
+            ablation_out[v_name] = v_bench
+        report["ablation"] = ablation_out
 
     hbm_post_run = _gather_hbm_stats(mesh)
     report["hbm"]["post_run"] = hbm_post_run
