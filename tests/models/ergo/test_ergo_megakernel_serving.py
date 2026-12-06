@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import os
 import socket
@@ -1521,3 +1522,146 @@ print("DP4_CPU_E2E_OK")
         )
         assert res.returncode == 0, res.stdout[-1500:] + res.stderr[-2500:]
         assert "DP4_CPU_E2E_OK" in res.stdout
+
+
+def test_has_safetensors_dir_and_runai_streamer_decline(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_has_safetensors_dir` requires actual shard files and declines
+    with an `options.weights_dir` hint when shards are missing under
+    `runai_streamer`."""
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter_mod
+
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+
+    assert not ergo_adapter_mod._has_safetensors_dir(None)
+    assert not ergo_adapter_mod._has_safetensors_dir(tmp_path / "missing")
+
+    # Index-only directory (as cached by runai_streamer) -> False.
+    idx_only = tmp_path / "streamer_cache"
+    idx_only.mkdir()
+    index_payload = {
+        "metadata": {},
+        "weight_map": {
+            "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+            "lm_head.weight": "model-00002-of-00002.safetensors",
+        },
+    }
+    (idx_only / "model.safetensors.index.json").write_text(
+        json.dumps(index_payload), encoding="utf-8"
+    )
+    assert not ergo_adapter_mod._has_safetensors_dir(idx_only)
+
+    # Partial shards -> still False until all referenced shards exist.
+    (idx_only / "model-00001-of-00002.safetensors").write_bytes(b"")
+    assert not ergo_adapter_mod._has_safetensors_dir(idx_only)
+    (idx_only / "model-00002-of-00002.safetensors").write_bytes(b"")
+    assert ergo_adapter_mod._has_safetensors_dir(idx_only)
+
+    # Invalid index JSON -> False.
+    bad_idx = tmp_path / "bad_idx"
+    bad_idx.mkdir()
+    (bad_idx / "model.safetensors.index.json").write_text("{not-json", encoding="utf-8")
+    assert not ergo_adapter_mod._has_safetensors_dir(bad_idx)
+
+    # Single-file safetensors -> True (populate real checkpoint so load() works).
+    import safetensors.torch as st_torch
+
+    cfg = _tiny_serving_cfg()
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    st_torch.save_file(_build_ckpt(cfg, seed=19), str(single_dir / "model.safetensors"))
+    assert ergo_adapter_mod._has_safetensors_dir(single_dir)
+
+    # Serving startup with a loaded backbone under load_format='runai_streamer'
+    # and an index-only directory declines clearly naming `options.weights_dir`.
+    idx_only_2 = tmp_path / "idx_only_2"
+    idx_only_2.mkdir()
+    (idx_only_2 / "model.safetensors.index.json").write_text(
+        json.dumps(index_payload), encoding="utf-8"
+    )
+    hf_cfg = _to_hf_config(cfg)
+    backbone_stub = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=object(),
+            norm=object(),
+            layers=[object() for _ in range(cfg.num_hidden_layers)],
+            aux_hidden_state_layers=cfg.aux_layers,
+        )
+    )
+    monkeypatch.setattr(
+        ergo_mk_mod,
+        "SPEC",
+        dataclasses.replace(
+            ergo_mk_mod.SPEC,
+            tp_sizes=(1,),
+            requires={**ergo_mk_mod.SPEC.requires, "block_size": "8"},
+        ),
+    )
+    runner = testing.fake_runner(
+        model=backbone_stub,
+        hf_config=hf_cfg,
+        tp_size=1,
+        block_size=8,
+        kv_cache_dtype="fp8",
+        enable_expert_parallel=True,
+        enable_prefix_caching=True,
+    )
+    runner.vllm_config.model_config.model = str(idx_only_2)
+    runner.vllm_config.model_config.quantization = cfg.quantization
+    runner.vllm_config.load_config = SimpleNamespace(load_format="runai_streamer")
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", '{"plugin":"ergo"}')
+    drv_decl = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv_decl, driver_mod.DeclinedDriver)
+    assert drv_decl.decline.code == "ergo_weights_unavailable"
+    assert "options.weights_dir" in drv_decl.decline.message
+    assert "runai_streamer" in drv_decl.decline.message
+
+    # Passing a real shard dir via `options.weights_dir` succeeds via JSON config.
+    monkeypatch.setenv(
+        "VLLM_TPU_MEGAKERNEL",
+        json.dumps({"plugin": "ergo", "options": {"weights_dir": str(single_dir)}}),
+    )
+    drv_ok = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv_ok, driver_mod.ProgramDriver)
+    assert drv_ok.program._weights_dir == str(single_dir)
+    assert drv_ok.program._from_model is False
+
+    # Simulated TPU device with missing shards (even load_format='auto') declines too.
+    tpu_cfg = dataclasses.replace(
+        cfg,
+        vocab_size=1024,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        num_experts=32,
+        first_dense_intermediate_size=1024,
+        shared_intermediate_size=1024,
+    )
+    tpu_hf = _to_hf_config(tpu_cfg)
+    tpu_view = SimpleNamespace(
+        _runner=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=tpu_hf,
+                model=str(idx_only_2),
+                quantization=cfg.quantization,
+            ),
+            parallel_config=SimpleNamespace(data_parallel_size=4),
+            load_config=SimpleNamespace(load_format="auto"),
+        ),
+        model=backbone_stub,
+        device=SimpleNamespace(type="tpu"),
+        hf_config=tpu_hf,
+        tp_size=8,
+        tp_rank=0,
+    )
+    decl_tpu = ergo_adapter_mod.create_dp4(tpu_view, {"page_size": 8})
+    assert isinstance(decl_tpu, ergo_adapter_mod.Decline)
+    assert decl_tpu.code == "ergo_weights_unavailable"
+    assert "options.weights_dir" in decl_tpu.message
+    prog_tpu = ergo_adapter_mod.create_dp4(
+        tpu_view, {"page_size": 8, "weights_dir": str(idx_only)}
+    )
+    assert isinstance(prog_tpu, ergo_adapter_mod.ErgoMonoProgram)
+    assert prog_tpu._weights_dir == str(idx_only)

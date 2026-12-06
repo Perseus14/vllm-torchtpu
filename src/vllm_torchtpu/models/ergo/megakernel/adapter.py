@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from collections.abc import Mapping, Sequence
@@ -157,13 +158,29 @@ def _verify_dp4_mesh_topology(mesh: Any, dp_size: int, tp_size: int) -> None:
 
 
 def _has_safetensors_dir(path: Any) -> bool:
+    """Return True iff `path` has local single or indexed `.safetensors` shards."""
     if not isinstance(path, (str, os.PathLike)):
         return False
     p = os.fspath(path)
-    return os.path.isdir(p) and (
-        os.path.exists(os.path.join(p, "model.safetensors.index.json"))
-        or os.path.exists(os.path.join(p, "model.safetensors"))
-    )
+    if not os.path.isdir(p):
+        return False
+    idx_path = os.path.join(p, "model.safetensors.index.json")
+    if os.path.isfile(idx_path):
+        try:
+            with open(idx_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        weight_map = data.get("weight_map") if isinstance(data, Mapping) else None
+        if not isinstance(weight_map, Mapping) or not weight_map:
+            return False
+        return all(
+            isinstance(name, str)
+            and bool(name)
+            and os.path.isfile(os.path.join(p, name))
+            for name in set(weight_map.values())
+        )
+    return os.path.isfile(os.path.join(p, "model.safetensors"))
 
 
 def _has_backbone(model: Any) -> bool:
@@ -547,13 +564,27 @@ class ErgoMonoProgram:
                 ep_size=self._ep_size,
                 device=self._device,
             )
-        else:
+        elif self._from_model or (
+            self._device_type != "tpu"
+            and getattr(
+                getattr(self._view.vllm_config, "load_config", None),
+                "load_format",
+                None,
+            )
+            != "runai_streamer"
+        ):
             self._weights = extract_ergo_torch_weights_from_model(
                 self._view.model,
                 self._cfg,
                 tp_rank=self._tp_rank,
                 tp_size=self._tp_size,
                 device=self._device,
+            )
+        else:
+            raise FileNotFoundError(
+                f"Ergo megakernel found no local .safetensors shards in "
+                f"{self._weights_dir!r}; pass options.weights_dir pointing to a "
+                "local directory containing .safetensors shards"
             )
 
     def bind(self, view: Any) -> dict[str, Any]:
@@ -1224,10 +1255,23 @@ def _create_impl(
     load_cfg = getattr(view.vllm_config, "load_config", None)
     load_format = getattr(load_cfg, "load_format", None)
     from_model = bool(options.get("from_model", False)) or load_format == "dummy"
-    if not _has_safetensors_dir(weights_dir) and not _has_backbone(view.model):
+    has_shards = _has_safetensors_dir(weights_dir)
+    if (
+        not has_shards
+        and not from_model
+        and (load_format == "runai_streamer" or dev_type == "tpu")
+    ):
         return Decline(
             "ergo_weights_unavailable",
-            "Ergo megakernel needs a local safetensors directory or loaded model",
+            "Ergo megakernel requires local .safetensors shards "
+            f"(none found in {weights_dir!r}; under load_format={load_format!r}, "
+            "pass options.weights_dir pointing to a local safetensors directory)",
+        )
+    if not has_shards and not _has_backbone(view.model):
+        return Decline(
+            "ergo_weights_unavailable",
+            "Ergo megakernel needs a local safetensors directory "
+            "(pass options.weights_dir) or loaded model",
         )
 
     dp_rank, ep_rank = (
