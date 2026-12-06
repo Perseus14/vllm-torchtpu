@@ -457,6 +457,18 @@ def _inproc_tp2_multistep_parity() -> None:
             assert float(np.max(np.abs(cross_lgs[2] - ref_cross_logits[6:10]))) < 0.35
             assert float(np.max(np.abs(cross_lgs[3] - ref_cross_logits[10:14]))) < 0.35
 
+            # Empty control (`total_wr_rows == 0`) must leave KV bitwise unchanged.
+            kv_before_empty = np.asarray(kv).copy()
+            _, kv, _, lg_empty = step(
+                jax.device_put(np.full((3, 8), -1, np.int32), sp_rep),
+                pt,
+                w_jax,
+                kv,
+            )
+            jax.block_until_ready((kv, lg_empty))
+            assert ipc.races is not None and not ipc.races.races_found
+            assert np.array_equal(np.asarray(kv), kv_before_empty)
+
 
 def _inproc_tp4_r4_sparse_and_r16() -> None:
     """Test TP4 with NKV=2<TP=4 (2x KV replication), R=4 sparse, and R=16."""
@@ -1109,78 +1121,93 @@ def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
     seq_tokens = [12, 12, 78, 199, 45, 45]
     [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_tokens])
 
-    body_outputs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    for body in ("r1", "r5"):
-        step = make_ergo_decode_step(
-            mesh,
-            cfg,
-            T=4,
-            max_reqs=1,
-            page_size=8,
-            hier=0,
-            interpret=pltpu.InterpretParams(detect_races=True),
-            return_logits=True,
-            k_tile=512,
-            n_tile=512,
-            expert_k_tile=512,
-            expert_n_tile=512,
-            expert_body=body,
-        )
-        kv = jax.device_put(
-            jnp.zeros(
-                (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim),
-                jnp.float8_e4m3fn,
-            ),
-            sp_tp,
-        )
-        pt = jax.device_put(jnp.array([[0, 1, 2, 3]], jnp.int32), sp_rep)
-        # Step 1: 4 active tokens (`c_act >= 2` + `c_act == 1`).
-        ctrl0 = np.full((3, 8), -1, dtype=np.int32)
-        ctrl0[2, :] = 0
-        ctrl0[0, :4] = seq_tokens[:4]
-        ctrl0[1, :4] = [0, 1, 2, 3]
-        nxt0, kv, aux0, lg0 = step(jax.device_put(ctrl0, sp_rep), pt, w_jax, kv)
-        jax.block_until_ready((nxt0, kv, aux0, lg0))
-        assert ipc.races is not None and not ipc.races.races_found
-        # Step 2: 2 active tokens.
-        ctrl1 = np.full((3, 8), -1, dtype=np.int32)
-        ctrl1[2, :] = 0
-        ctrl1[0, :2] = seq_tokens[4:6]
-        ctrl1[1, :2] = [4, 5]
-        nxt1, kv, aux1, lg1 = step(jax.device_put(ctrl1, sp_rep), pt, w_jax, kv)
+    for ent, nbe in ((512, 3), (256, 2)):
+        body_outputs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for body in ("r1", "r5"):
+            step = make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=4,
+                max_reqs=1,
+                page_size=8,
+                hier=0,
+                interpret=pltpu.InterpretParams(detect_races=True),
+                return_logits=True,
+                k_tile=512,
+                n_tile=512,
+                expert_k_tile=512,
+                expert_n_tile=ent,
+                expert_buffer_count=nbe,
+                expert_body=body,
+            )
+            kv = jax.device_put(
+                jnp.zeros(
+                    (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim),
+                    jnp.float8_e4m3fn,
+                ),
+                sp_tp,
+            )
+            pt = jax.device_put(jnp.array([[0, 1, 2, 3]], jnp.int32), sp_rep)
+            # Step 0: 0 active tokens (`n_hits == 0` guard + zero-race).
+            ctrl_empty = np.full((3, 8), -1, dtype=np.int32)
+            nxt_e, kv, aux_e, lg_e = step(
+                jax.device_put(ctrl_empty, sp_rep), pt, w_jax, kv
+            )
+            jax.block_until_ready((nxt_e, kv, aux_e, lg_e))
+            assert ipc.races is not None and not ipc.races.races_found
+            assert np.all(np.asarray(kv) == 0)
+            # Step 1: 4 active tokens (`c_act >= 2` + `c_act == 1`).
+            ctrl0 = np.full((3, 8), -1, dtype=np.int32)
+            ctrl0[2, :] = 0
+            ctrl0[0, :4] = seq_tokens[:4]
+            ctrl0[1, :4] = [0, 1, 2, 3]
+            nxt0, kv, aux0, lg0 = step(jax.device_put(ctrl0, sp_rep), pt, w_jax, kv)
+            jax.block_until_ready((nxt0, kv, aux0, lg0))
+            assert ipc.races is not None and not ipc.races.races_found
+            # Step 2: 2 active tokens.
+            ctrl1 = np.full((3, 8), -1, dtype=np.int32)
+            ctrl1[2, :] = 0
+            ctrl1[0, :2] = seq_tokens[4:6]
+            ctrl1[1, :2] = [4, 5]
+            nxt1, kv, aux1, lg1 = step(jax.device_put(ctrl1, sp_rep), pt, w_jax, kv)
+            jax.block_until_ready((nxt1, kv, aux1, lg1))
+            assert ipc.races is not None and not ipc.races.races_found
+            mk_aux = np.concatenate(
+                [np.asarray(aux0[0, 1, :4]), np.asarray(aux1[0, 1, :2])], axis=0
+            )
+            mk_lg = np.concatenate(
+                [
+                    np.concatenate([np.asarray(lg0[r, :4]) for r in range(2)], axis=-1),
+                    np.concatenate([np.asarray(lg1[r, :2]) for r in range(2)], axis=-1),
+                ],
+                axis=0,
+            )
+            mk_nxt = np.concatenate([np.asarray(nxt0[0, :4]), np.asarray(nxt1[0, :2])])
+            rel = float(
+                np.linalg.norm(mk_aux - ref_streams[4])
+                / (np.linalg.norm(ref_streams[4]) + 1e-8)
+            )
+            assert rel < 0.03, f"ent={ent} body={body} aux rel={rel:.5f}"
+            max_lg_diff = float(np.max(np.abs(mk_lg - ref_logits)))
+            assert max_lg_diff < 0.35, (
+                f"ent={ent} body={body} logits max_diff={max_lg_diff:.5f}"
+            )
+            sorted_ref = np.sort(ref_logits, axis=-1)
+            clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+            assert np.array_equal(mk_nxt[clear], np.argmax(ref_logits, axis=-1)[clear])
+            body_outputs[body] = (mk_aux, mk_lg, mk_nxt)
 
-        jax.block_until_ready((nxt1, kv, aux1, lg1))
-        assert ipc.races is not None and not ipc.races.races_found
-        mk_aux = np.concatenate(
-            [np.asarray(aux0[0, 1, :4]), np.asarray(aux1[0, 1, :2])], axis=0
+        aux_r1, lg_r1, nxt_r1 = body_outputs["r1"]
+        aux_r5, lg_r5, nxt_r5 = body_outputs["r5"]
+        rel_r5_r1 = float(
+            np.linalg.norm(aux_r5 - aux_r1) / (np.linalg.norm(aux_r1) + 1e-8)
         )
-        mk_lg = np.concatenate(
-            [
-                np.concatenate([np.asarray(lg0[r, :4]) for r in range(2)], axis=-1),
-                np.concatenate([np.asarray(lg1[r, :2]) for r in range(2)], axis=-1),
-            ],
-            axis=0,
+        assert rel_r5_r1 < 1e-2, f"ent={ent} r5 vs r1 aux rel={rel_r5_r1:.6f}"
+        max_r5_r1_lg = float(np.max(np.abs(lg_r5 - lg_r1)))
+        assert max_r5_r1_lg < 0.05, (
+            f"ent={ent} r5 vs r1 logits max_diff={max_r5_r1_lg:.6f}"
         )
-        mk_nxt = np.concatenate([np.asarray(nxt0[0, :4]), np.asarray(nxt1[0, :2])])
-        rel = float(
-            np.linalg.norm(mk_aux - ref_streams[4])
-            / (np.linalg.norm(ref_streams[4]) + 1e-8)
-        )
-        assert rel < 0.03, f"body={body} aux rel={rel:.5f}"
-        max_lg_diff = float(np.max(np.abs(mk_lg - ref_logits)))
-        assert max_lg_diff < 0.35, f"body={body} logits max_diff={max_lg_diff:.5f}"
-        sorted_ref = np.sort(ref_logits, axis=-1)
-        clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
-        assert np.array_equal(mk_nxt[clear], np.argmax(ref_logits, axis=-1)[clear])
-        body_outputs[body] = (mk_aux, mk_lg, mk_nxt)
-
-    aux_r1, lg_r1, nxt_r1 = body_outputs["r1"]
-    aux_r5, lg_r5, nxt_r5 = body_outputs["r5"]
-    rel_r5_r1 = float(np.linalg.norm(aux_r5 - aux_r1) / (np.linalg.norm(aux_r1) + 1e-8))
-    assert rel_r5_r1 < 1e-2, f"r5 vs r1 aux rel={rel_r5_r1:.6f}"
-    max_r5_r1_lg = float(np.max(np.abs(lg_r5 - lg_r1)))
-    assert max_r5_r1_lg < 0.05, f"r5 vs r1 logits max_diff={max_r5_r1_lg:.6f}"
-    assert np.array_equal(nxt_r5, nxt_r1)
+        assert np.array_equal(nxt_r5, nxt_r1)
 
 
 def _inproc_tp2_sanity_and_margin() -> None:
@@ -1551,14 +1578,23 @@ def _inproc_dp2_tp2_layout_d_parity_and_races() -> None:
     ctrl_idle[0, 1, :4] = [0, 1, 2, 3]
     ctrl_idle[0, 0, 4:8] = seqs[1]
     ctrl_idle[0, 1, 4:8] = [0, 1, 2, 3]
-    nxt_id, _, aux_id, lg_id = step_d24(
+    nxt_id, kv_id, aux_id, lg_id = step_d24(
         jax.device_put(jnp.array(ctrl_idle), sp_dp), pt_d24, w_d, kv_d24_a
     )
-    jax.block_until_ready((nxt_id, aux_id, lg_id))
+    jax.block_until_ready((nxt_id, kv_id, aux_id, lg_id))
     assert ipc.races is not None and not ipc.races.races_found
     lg_id0 = np.concatenate([np.asarray(lg_id[tr]) for tr in range(2)], axis=-1)
     assert float(np.max(np.abs(lg_id0[:4] - refs[0][1]))) < 0.25
     assert float(np.max(np.abs(lg_id0[4:8] - refs[1][1]))) < 0.25
+
+    # Empty control (`n_hits == 0`, `total_wr_rows == 0`) on DP4 leaves KV unchanged.
+    kv_id_before = np.asarray(kv_id).copy()
+    nxt_ed, kv_id, aux_ed, lg_ed = step_d24(
+        jax.device_put(np.full((2, 3, 24), -1, np.int32), sp_dp), pt_d24, w_d, kv_id
+    )
+    jax.block_until_ready((nxt_ed, kv_id, aux_ed, lg_ed))
+    assert ipc.races is not None and not ipc.races.races_found
+    assert np.array_equal(np.asarray(kv_id), kv_id_before)
 
     kv_d24_b = jax.device_put(
         jnp.zeros(

@@ -482,7 +482,7 @@ def make_ergo_decode_step(
         ("aux_sem", pltpu.SemaphoreType.DMA((1,))),
         ("ew_sem", pltpu.SemaphoreType.DMA((nbe,))),
         ("es_sem", pltpu.SemaphoreType.DMA((nbe,))),
-        ("exps_sem", pltpu.SemaphoreType.DMA((1,))),
+        ("exps_sem", pltpu.SemaphoreType.DMA((2,))),
         ("lm_ssem", pltpu.SemaphoreType.DMA((max(1, tp - 1),))),
         ("lm_rsem", pltpu.SemaphoreType.DMA((max(1, tp - 1),))),
     ]
@@ -1424,35 +1424,9 @@ def make_ergo_decode_step(
             sm_slot = scr["smalls"][slot]
             _rmsnorm_to_ref(scr["stream"], sm_slot[_S_FFN_NORM], scr["x_work"])
 
-            # 1. Shared expert (TP-sharded).
-            sh_h = _tiled_gemm_k(
-                scr["x_work"],
-                w["sh_up"],
-                mi,
-                scr["shu_w"],
-                h,
-                is_r,
-                ck_shu,
-                scr["shu_sem"],
-                preloaded=min(2, h // ck_shu),
-            )
-            scr["mid_sh"][...] = _relu2_bf16(sh_h)
-            _tiled_gemm_kn(
-                scr["mid_sh"][...],
-                w["sh_down"],
-                mi,
-                scr["shd_w"],
-                is_r,
-                h,
-                ck_shd,
-                cn_shd,
-                scr["shd_sem"],
-                preloaded=min(2, h // cn_shd),
-                out_ref=scr["sh_part"],
-                out_dtype=BF16,
-            )
-
-            # 2. Router FP32 logits -> sigmoid + bias topk + normalized sqrt(8) weights.
+            # 1. Router FP32 logits -> sigmoid + bias topk + normalized sqrt(8) weights.
+            # Run router (+ Layout D Z-gather) before shared expert so active local
+            # expert DMAs can start and overlap behind the shared-expert GEMMs.
             rtr_logits = _tiled_gemm_k(
                 scr["x_work"],
                 w["router_w"],
@@ -1519,7 +1493,7 @@ def make_ergo_decode_step(
                 )
                 topk_w = round_bf16(topk_w)
 
-            # 2b. Layout D Z-gather: exchange [mr, h] hidden states + topk across DP.
+            # 1b. Layout D Z-gather: exchange [mr, h] hidden states + topk across DP.
             if is_dp_layout:
                 assert dp_idx is not None
 
@@ -1563,13 +1537,244 @@ def make_ergo_decode_step(
                 topk_ids_e = topk_ids
                 topk_w_e = topk_w
 
-            # 3. EP-local routed experts (`e_loc in 0..er-1`).
-            scr["routed_acc"][...] = jnp.zeros((mr_e, h), F32)
+            # Build compact active local expert hit list (`0..n_hits-1`, no cumsum)
+            # and exact R4 pass counts so the tile ring crosses passes and experts.
             e_base = ep_me * er
+            er_pad = round_up(er, 8)
+            row_iota_e = lax.broadcasted_iota(I32, (er_pad, 1), 0)
+            hits_2d = jnp.zeros((er_pad, 1), I32)
+            passes_2d = jnp.zeros((er_pad, 1), I32)
+            n_hits = jnp.int32(0)
+            for el in range(er):
+                c_el = jnp.sum(
+                    (
+                        jnp.sum(
+                            jnp.where(topk_ids_e == e_base + el, topk_w_e, 0.0), axis=1
+                        )
+                        > 0.0
+                    ).astype(I32)
+                )
+                is_h = c_el > 0
+                np_el = (c_el + c_tile - 1) // c_tile
+                hits_2d = jnp.where(
+                    is_h & (row_iota_e == n_hits), jnp.int32(el), hits_2d
+                )
+                passes_2d = jnp.where(is_h & (row_iota_e == n_hits), np_el, passes_2d)
+                n_hits = n_hits + is_h.astype(I32)
+
+            def _hit_expert_at(k_idx: Any) -> Any:
+                return jnp.sum(jnp.where(row_iota_e == k_idx, hits_2d, 0))
+
+            def _hit_passes_at(k_idx: Any) -> Any:
+                return jnp.sum(jnp.where(row_iota_e == k_idx, passes_2d, 0))
+
+            t_exp = t_up_tiles + t_dn_tiles
+            assert nbe < t_exp, (
+                f"R2 double-buffered exp_s requires nbe={nbe} < t_exp={t_exp}"
+            )
+            k_chunks_u = h // ek_u
+            k_chunks_d = i_moe // ek_d
+            wu_chunks = wu_bytes // 4096
+            wd_chunks = wd_bytes // 4096
+            su_chunks = su_bytes // 4096
+            sd_chunks = sd_bytes // 4096
+            eu_hbm = w["e_up"].bitcast(U8) if use_pool_alias else w["e_up"]
+            ed_hbm = w["e_down"].bitcast(U8) if use_pool_alias else w["e_down"]
+            eu_buf = scr.get("eu_bf") if not is_mxfp4 else scr.get("eu_w")
+            ed_buf = scr.get("ed_bf") if not is_mxfp4 else scr.get("ed_w")
+            eu_s_buf = scr.get("eu_s")
+            ed_s_buf = scr.get("ed_s")
+
+            def _slot_refs(
+                slot_idx: Any,
+                w_buf: Any,
+                s_buf: Any,
+                ek: int,
+                en: int,
+                w_chunks: int,
+                s_chunks: int,
+            ) -> tuple[Any, Any]:
+                if use_pool_alias:
+                    w_sl = pool_alias.view(
+                        scr["moe_w_pool"].at[slot_idx, :w_chunks],
+                        (ek // 2, en),
+                        U8,
+                    )
+                    s0 = slot_idx * slot_s_chunks
+                    s_sl = pool_alias.view(
+                        scr["fn_s_pool"].at[pl.ds(s0, s_chunks)],
+                        (ek // 32, 8, en),
+                        F32,
+                    )
+                    return w_sl, s_sl
+                return w_buf.at[slot_idx], (s_buf.at[slot_idx] if is_mxfp4 else None)
+
+            def _copy_expert_tile(
+                w_hbm_src: Any,
+                s_hbm_src: Any,
+                w_buf: Any,
+                s_buf: Any,
+                ek: int,
+                en: int,
+                w_chunks: int,
+                s_chunks: int,
+                mi_idx: Any,
+                e_loc_idx: Any,
+                t_nc: Any,
+                t_kc: Any,
+                slot_idx: Any,
+                *,
+                wait: bool,
+            ) -> None:
+                w_sl, s_sl = _slot_refs(
+                    slot_idx, w_buf, s_buf, ek, en, w_chunks, s_chunks
+                )
+                if is_mxfp4:
+                    k0 = t_kc * (ek // 2) if use_pool_alias else t_kc * ek
+                    k_len = ek // 2 if use_pool_alias else ek
+                    cp_w = pltpu.make_async_copy(
+                        w_hbm_src.at[
+                            mi_idx,
+                            e_loc_idx,
+                            pl.ds(k0, k_len),
+                            pl.ds(t_nc * en, en),
+                        ],
+                        w_sl,
+                        scr["ew_sem"].at[slot_idx],
+                    )
+                    s_dst = s_sl.at[:, :1, :] if use_pool_alias else s_sl
+                    cp_s = pltpu.make_async_copy(
+                        s_hbm_src.at[
+                            mi_idx,
+                            e_loc_idx,
+                            pl.ds(t_kc * (ek // 32), ek // 32),
+                            :1,
+                            pl.ds(t_nc * en, en),
+                        ],
+                        s_dst,
+                        scr["es_sem"].at[slot_idx],
+                    )
+                    if wait:
+                        cp_w.wait()
+                        cp_s.wait()
+                    else:
+                        cp_w.start()
+                        cp_s.start()
+                else:
+                    cp_w = pltpu.make_async_copy(
+                        w_hbm_src.at[
+                            mi_idx,
+                            e_loc_idx,
+                            pl.ds(t_kc * ek, ek),
+                            pl.ds(t_nc * en, en),
+                        ],
+                        w_sl,
+                        scr["ew_sem"].at[slot_idx],
+                    )
+                    if wait:
+                        cp_w.wait()
+                    else:
+                        cp_w.start()
+
+            def _ring_start_e_tile(e_tgt: Any, et_g: Any, slot_idx: Any) -> None:
+                def _start_up() -> None:
+                    t_nc_u = et_g if k_chunks_u == 1 else lax.div(et_g, k_chunks_u)
+                    t_kc_u = (
+                        jnp.int32(0) if k_chunks_u == 1 else lax.rem(et_g, k_chunks_u)
+                    )
+                    _copy_expert_tile(
+                        eu_hbm,
+                        w["e_up_s"],
+                        eu_buf,
+                        eu_s_buf,
+                        ek_u,
+                        en_u,
+                        wu_chunks,
+                        su_chunks,
+                        mi,
+                        e_tgt,
+                        t_nc_u,
+                        t_kc_u,
+                        slot_idx,
+                        wait=False,
+                    )
+
+                def _start_dn() -> None:
+                    dn_t = et_g - t_up_tiles
+                    t_nc_d = dn_t if k_chunks_d == 1 else lax.div(dn_t, k_chunks_d)
+                    t_kc_d = (
+                        jnp.int32(0) if k_chunks_d == 1 else lax.rem(dn_t, k_chunks_d)
+                    )
+                    _copy_expert_tile(
+                        ed_hbm,
+                        w["e_down_s"],
+                        ed_buf,
+                        ed_s_buf,
+                        ek_d,
+                        en_d,
+                        wd_chunks,
+                        sd_chunks,
+                        mi,
+                        e_tgt,
+                        t_nc_d,
+                        t_kc_d,
+                        slot_idx,
+                        wait=False,
+                    )
+
+                lax.cond(et_g < t_up_tiles, _start_up, _start_dn)
+
+            # 2. Prime first active expert's scale + initial ring slots before shared
+            # expert so weight DMAs overlap with sh_up / sh_down compute.
+            @pl.when(n_hits > 0)
+            def _prime_first_expert() -> None:
+                e0 = _hit_expert_at(0)
+                pltpu.make_async_copy(
+                    w["expert_scale"].at[mi, e0],
+                    scr["exp_s"].at[0],
+                    scr["exps_sem"].at[0],
+                ).start()
+
+                def _prime_step(pt: Any, _: Any) -> None:
+                    _ring_start_e_tile(e0, pt, pt)
+                    return None
+
+                lax.fori_loop(0, nbe, _prime_step, None)
+
+            # 3. Shared expert (TP-sharded).
+            sh_h = _tiled_gemm_k(
+                scr["x_work"],
+                w["sh_up"],
+                mi,
+                scr["shu_w"],
+                h,
+                is_r,
+                ck_shu,
+                scr["shu_sem"],
+                preloaded=min(2, h // ck_shu),
+            )
+            scr["mid_sh"][...] = _relu2_bf16(sh_h)
+            _tiled_gemm_kn(
+                scr["mid_sh"][...],
+                w["sh_down"],
+                mi,
+                scr["shd_w"],
+                is_r,
+                h,
+                ck_shd,
+                cn_shd,
+                scr["shd_sem"],
+                preloaded=min(2, h // cn_shd),
+                out_ref=scr["sh_part"],
+                out_dtype=BF16,
+            )
+
+            # 4. Active EP-local routed experts with continuous ring prefetch.
+            scr["routed_acc"][...] = jnp.zeros((mr_e, h), F32)
 
             def _expert_gemm_kn(
                 x_in_mat: jax.Array,
-                w_hbm: Any,
+                w_hbm_src: Any,
                 s_hbm: Any,
                 w_buf: Any,
                 s_buf: Any,
@@ -1581,90 +1786,21 @@ def make_ergo_decode_step(
                 en: int,
                 w_mat_bytes: int,
                 s_mat_bytes: int,
-                out_vmem: Any | None,
+                out_vmem: Any,
                 apply_relu2: bool,
+                g_base: Any,
+                prefetch_fn: Callable[[Any, Any], None],
                 *,
                 use_r5: bool = False,
-            ) -> jax.Array | None:
+            ) -> None:
                 out_rows = x_in_mat.shape[0]
                 n_chunks = n_tot // en
                 k_chunks = k_tot // ek
-                n_tiles = n_chunks * k_chunks
                 w_chunks = w_mat_bytes // 4096
                 s_chunks = s_mat_bytes // 4096
-                w_hbm_u8 = w_hbm.bitcast(U8) if use_pool_alias else w_hbm
-
-                def _slot_refs(slot_idx: Any) -> tuple[Any, Any]:
-                    if use_pool_alias:
-                        w_sl = pool_alias.view(
-                            scr["moe_w_pool"].at[slot_idx, :w_chunks],
-                            (ek // 2, en),
-                            U8,
-                        )
-                        s0 = slot_idx * slot_s_chunks
-                        s_sl = pool_alias.view(
-                            scr["fn_s_pool"].at[pl.ds(s0, s_chunks)],
-                            (ek // 32, 8, en),
-                            F32,
-                        )
-                        return w_sl, s_sl
-                    return w_buf.at[slot_idx], (
-                        s_buf.at[slot_idx] if is_mxfp4 else None
-                    )
-
-                def _copy_tile(
-                    t_nc: Any, t_kc: Any, slot_idx: Any, *, wait: bool
-                ) -> None:
-                    w_sl, s_sl = _slot_refs(slot_idx)
-                    if is_mxfp4:
-                        k0 = t_kc * (ek // 2) if use_pool_alias else t_kc * ek
-                        k_len = ek // 2 if use_pool_alias else ek
-                        cp_w = pltpu.make_async_copy(
-                            w_hbm_u8.at[
-                                mi_idx,
-                                e_loc_idx,
-                                pl.ds(k0, k_len),
-                                pl.ds(t_nc * en, en),
-                            ],
-                            w_sl,
-                            scr["ew_sem"].at[slot_idx],
-                        )
-                        s_dst = s_sl.at[:, :1, :] if use_pool_alias else s_sl
-                        cp_s = pltpu.make_async_copy(
-                            s_hbm.at[
-                                mi_idx,
-                                e_loc_idx,
-                                pl.ds(t_kc * (ek // 32), ek // 32),
-                                :1,
-                                pl.ds(t_nc * en, en),
-                            ],
-                            s_dst,
-                            scr["es_sem"].at[slot_idx],
-                        )
-                        if wait:
-                            cp_w.wait()
-                            cp_s.wait()
-                        else:
-                            cp_w.start()
-                            cp_s.start()
-                    else:
-                        cp_w = pltpu.make_async_copy(
-                            w_hbm.at[
-                                mi_idx,
-                                e_loc_idx,
-                                pl.ds(t_kc * ek, ek),
-                                pl.ds(t_nc * en, en),
-                            ],
-                            w_sl,
-                            scr["ew_sem"].at[slot_idx],
-                        )
-                        if wait:
-                            cp_w.wait()
-                        else:
-                            cp_w.start()
 
                 def _compute_slot_acc(s: Any, x_sl: jax.Array) -> jax.Array:
-                    w_sl, s_sl = _slot_refs(s)
+                    w_sl, s_sl = _slot_refs(s, w_buf, s_buf, ek, en, w_chunks, s_chunks)
                     if is_mxfp4:
                         if use_r5:
                             w_fp4_src = (
@@ -1691,21 +1827,27 @@ def make_ergo_decode_step(
                         return _dequant_mxfp4_chunked_dot(x_sl, w_fp4, sc_bf16, ek, en)
                     return jnp.dot(x_sl, w_buf[s], preferred_element_type=F32)
 
-                for init_t in range(min(nbe, n_tiles)):
-                    _copy_tile(
-                        init_t // k_chunks, init_t % k_chunks, init_t, wait=False
-                    )
-
-                if (
-                    k_chunks == 1
-                    and n_chunks > 1
-                    and out_vmem is not None
-                    and (interpret or en % 128 == 0)
-                ):
+                if k_chunks == 1 and n_chunks > 1 and (interpret or en % 128 == 0):
 
                     def _nc_body(nc: Any, _: Any) -> None:
-                        s = lax.rem(nc, nbe)
-                        _copy_tile(nc, 0, s, wait=True)
+                        g = g_base + nc
+                        s = lax.rem(g, nbe)
+                        _copy_expert_tile(
+                            w_hbm_src,
+                            s_hbm,
+                            w_buf,
+                            s_buf,
+                            ek,
+                            en,
+                            w_chunks,
+                            s_chunks,
+                            mi_idx,
+                            e_loc_idx,
+                            nc,
+                            0,
+                            s,
+                            wait=True,
+                        )
                         tile_acc = _compute_slot_acc(s, x_in_mat)
                         val = (
                             _relu2_bf16(tile_acc)
@@ -1717,48 +1859,47 @@ def make_ergo_decode_step(
                             out_vmem.at[:8, pl.ds(nc * en, en)][...] = padded_val
                         else:
                             out_vmem.at[:, pl.ds(nc * en, en)][...] = val
-                        nxt = nc + nbe
-
-                        @pl.when(nxt < n_tiles)
-                        def _pf_next():
-                            _copy_tile(nxt, 0, s, wait=False)
-
+                        prefetch_fn(g + nbe, s)
                         return None
 
                     lax.fori_loop(0, n_chunks, _nc_body, None)
                     return None
 
-                out_chunks: list[jax.Array] = []
                 step_i = 0
                 for nc in range(n_chunks):
                     acc: Any = None if k_chunks == 1 else jnp.zeros((out_rows, en), F32)
                     for kc in range(k_chunks):
-                        s = step_i % nbe
-                        _copy_tile(nc, kc, s, wait=True)
+                        g = g_base + step_i
+                        s = lax.rem(g, nbe)
+                        _copy_expert_tile(
+                            w_hbm_src,
+                            s_hbm,
+                            w_buf,
+                            s_buf,
+                            ek,
+                            en,
+                            w_chunks,
+                            s_chunks,
+                            mi_idx,
+                            e_loc_idx,
+                            nc,
+                            kc,
+                            s,
+                            wait=True,
+                        )
                         tile_acc = _compute_slot_acc(
                             s, x_in_mat[:, kc * ek : (kc + 1) * ek]
                         )
                         acc = tile_acc if acc is None else (acc + tile_acc)
-                        nxt = step_i + nbe
-                        if nxt < n_tiles:
-                            _copy_tile(nxt // k_chunks, nxt % k_chunks, s, wait=False)
+                        prefetch_fn(g + nbe, s)
                         step_i += 1
                     val = _relu2_bf16(acc) if apply_relu2 else round_bf16(acc)
-                    if out_vmem is not None:
-                        if out_rows < c_tile:
-                            out_vmem[:8, nc * en : (nc + 1) * en] = jnp.pad(
-                                val, ((0, 8 - out_rows), (0, 0))
-                            )
-                        else:
-                            out_vmem[:, nc * en : (nc + 1) * en] = val
+                    if out_rows < c_tile:
+                        out_vmem[:8, nc * en : (nc + 1) * en] = jnp.pad(
+                            val, ((0, 8 - out_rows), (0, 0))
+                        )
                     else:
-                        out_chunks.append(val)
-                if out_vmem is None:
-                    return (
-                        out_chunks[0]
-                        if len(out_chunks) == 1
-                        else jnp.concatenate(out_chunks, axis=1)
-                    )
+                        out_vmem[:, nc * en : (nc + 1) * en] = val
                 return None
 
             def _read_expert_x_chunk(ci: Any) -> jax.Array:
@@ -1775,19 +1916,40 @@ def make_ergo_decode_step(
                 r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
                 return scr["x_work"].at[pl.ds(r0_c, row_chunk)][...]
 
-            def _expert_step(e_loc: Any, hit_acc: Any) -> Any:
+            def _hit_expert_step(k_hit: Any, g_exp_cur: Any) -> Any:
+                e_loc = _hit_expert_at(k_hit)
+                n_passes_exp = _hit_passes_at(k_hit)
+                g_exp_next = g_exp_cur + n_passes_exp * t_exp
+                exp_s_slot = lax.rem(k_hit, 2)
+
+                @pl.when(k_hit + 1 < n_hits)
+                def _pf_next_exps() -> None:
+                    nxt_s = 1 - exp_s_slot
+                    pltpu.make_async_copy(
+                        w["expert_scale"].at[mi, _hit_expert_at(k_hit + 1)],
+                        scr["exp_s"].at[nxt_s],
+                        scr["exps_sem"].at[nxt_s],
+                    ).start()
+
+                def _pf_ring(nxt: Any, slot_idx: Any) -> None:
+                    same_exp = nxt < g_exp_next
+
+                    @pl.when(same_exp | (k_hit + 1 < n_hits))
+                    def _do_pf() -> None:
+                        e_tgt = jnp.where(same_exp, e_loc, _hit_expert_at(k_hit + 1))
+                        et = jnp.where(
+                            same_exp,
+                            lax.rem(nxt - g_exp_cur, t_exp),
+                            nxt - g_exp_next,
+                        )
+                        _ring_start_e_tile(e_tgt, et, slot_idx)
+
                 g_e = e_base + e_loc
                 tok_w_1d = jnp.sum(jnp.where(topk_ids_e == g_e, topk_w_e, 0.0), axis=1)
                 active_mask = tok_w_1d > 0.0
-                is_hit = jnp.max(tok_w_1d) > 0.0
                 c_act = jnp.sum(active_mask.astype(I32))
 
                 def _run_compact_passes() -> None:
-                    pltpu.make_async_copy(
-                        w["expert_scale"].at[mi, e_loc],
-                        scr["exp_s"].at[0],
-                        scr["exps_sem"].at[0],
-                    ).start()
                     act_bf = active_mask.astype(BF16)
                     act_pad = (
                         act_bf
@@ -1802,7 +1964,6 @@ def make_ergo_decode_step(
                         )[:mr_e, 0].astype(I32)
                         - 1
                     )
-                    n_passes = (c_act + c_tile - 1) // c_tile
                     mr_col_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 1)
                     rc_row_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 0)
                     g_slot_iota = lax.broadcasted_iota(I32, (c_tile, row_chunk), 0)
@@ -1841,12 +2002,13 @@ def make_ergo_decode_step(
                             _gather_chunk,
                             jnp.zeros((c_tile, h), F32),
                         ).astype(BF16)
+                        g_base_p = g_exp_cur + p_i * t_exp
                         _expert_gemm_kn(
                             x_c,
-                            w["e_up"],
+                            eu_hbm,
                             w["e_up_s"],
-                            scr.get("eu_bf") if not is_mxfp4 else scr.get("eu_w"),
-                            scr.get("eu_s"),
+                            eu_buf,
+                            eu_s_buf,
                             mi,
                             e_loc,
                             h,
@@ -1857,13 +2019,15 @@ def make_ergo_decode_step(
                             su_bytes,
                             scr["mid_moe"],
                             True,
+                            g_base_p,
+                            _pf_ring,
                         )
                         _expert_gemm_kn(
                             scr["mid_moe"][...],
-                            w["e_down"],
+                            ed_hbm,
                             w["e_down_s"],
-                            scr.get("ed_bf") if not is_mxfp4 else scr.get("ed_w"),
-                            scr.get("ed_s"),
+                            ed_buf,
+                            ed_s_buf,
                             mi,
                             e_loc,
                             i_moe,
@@ -1874,18 +2038,20 @@ def make_ergo_decode_step(
                             sd_bytes,
                             scr["exp_y"],
                             False,
+                            g_base_p + t_up_tiles,
+                            _pf_ring,
                         )
 
                         @pl.when(p_i == 0)
                         def _wait_exp_s():
                             pltpu.make_async_copy(
                                 w["expert_scale"].at[mi, e_loc],
-                                scr["exp_s"].at[0],
-                                scr["exps_sem"].at[0],
+                                scr["exp_s"].at[exp_s_slot],
+                                scr["exps_sem"].at[exp_s_slot],
                             ).wait()
 
                         y_norm = _rmsnorm_f32(
-                            scr["exp_y"][...], scr["exp_s"][0], eps
+                            scr["exp_y"][...], scr["exp_s"][exp_s_slot], eps
                         ).astype(BF16)
 
                         def _scatter_chunk(ci: Any, _: Any) -> None:
@@ -1918,14 +2084,9 @@ def make_ergo_decode_step(
                         lax.fori_loop(0, n_e_chunks, _scatter_chunk, None)
                         return None
 
-                    lax.fori_loop(0, n_passes, _pass_body, None)
+                    lax.fori_loop(0, n_passes_exp, _pass_body, None)
 
                 def _run_compact_r5(compact_rows: int) -> None:
-                    pltpu.make_async_copy(
-                        w["expert_scale"].at[mi, e_loc],
-                        scr["exp_s"].at[0],
-                        scr["exps_sem"].at[0],
-                    ).start()
                     idx_2d = lax.broadcasted_iota(I32, (mr_e, 1), 0)
                     am_2d = active_mask[:, None]
                     idx8 = lax.broadcasted_iota(I32, (8, 1), 0)
@@ -1975,10 +2136,10 @@ def make_ergo_decode_step(
                         x_c = jnp.concatenate([x0, x1], axis=0).astype(BF16)
                     _expert_gemm_kn(
                         x_c,
-                        w["e_up"],
+                        eu_hbm,
                         w["e_up_s"],
-                        scr.get("eu_w"),
-                        scr.get("eu_s"),
+                        eu_buf,
+                        eu_s_buf,
                         mi,
                         e_loc,
                         h,
@@ -1989,6 +2150,8 @@ def make_ergo_decode_step(
                         su_bytes,
                         scr["mid_moe"],
                         True,
+                        g_exp_cur,
+                        _pf_ring,
                         use_r5=True,
                     )
                     mid_8 = scr["mid_moe"].at[:8, :][...].astype(F32)
@@ -2004,10 +2167,10 @@ def make_ergo_decode_step(
                         mid_c = jnp.concatenate([m0, m1], axis=0).astype(BF16)
                     _expert_gemm_kn(
                         mid_c,
-                        w["e_down"],
+                        ed_hbm,
                         w["e_down_s"],
-                        scr.get("ed_w"),
-                        scr.get("ed_s"),
+                        ed_buf,
+                        ed_s_buf,
                         mi,
                         e_loc,
                         i_moe,
@@ -2018,17 +2181,21 @@ def make_ergo_decode_step(
                         sd_bytes,
                         scr["exp_y"],
                         False,
+                        g_exp_cur + t_up_tiles,
+                        _pf_ring,
                         use_r5=True,
                     )
                     pltpu.make_async_copy(
                         w["expert_scale"].at[mi, e_loc],
-                        scr["exp_s"].at[0],
-                        scr["exps_sem"].at[0],
+                        scr["exp_s"].at[exp_s_slot],
+                        scr["exps_sem"].at[exp_s_slot],
                     ).wait()
                     y_8 = scr["exp_y"].at[:8, :][...]
                     y0 = jnp.sum(jnp.where(idx8 == 0, y_8, 0.0), axis=0, keepdims=True)
                     if compact_rows == 1:
-                        y_norm_0 = _rmsnorm_f32(y0, scr["exp_s"][0], eps).astype(BF16)
+                        y_norm_0 = _rmsnorm_f32(
+                            y0, scr["exp_s"][exp_s_slot], eps
+                        ).astype(BF16)
                         w0 = jnp.sum(jnp.where(row0_2d, tok_w_2d, 0.0))
                         if mr_e == row_chunk:
                             scr["routed_acc"][...] = scr["routed_acc"][...] + jnp.where(
@@ -2049,7 +2216,9 @@ def make_ergo_decode_step(
                             jnp.where(idx8 == 1, y_8, 0.0), axis=0, keepdims=True
                         )
                         y_c = jnp.concatenate([y0, y1], axis=0)
-                        y_norm_c = _rmsnorm_f32(y_c, scr["exp_s"][0], eps).astype(BF16)
+                        y_norm_c = _rmsnorm_f32(
+                            y_c, scr["exp_s"][exp_s_slot], eps
+                        ).astype(BF16)
                         w0 = jnp.sum(jnp.where(row0_2d, tok_w_2d, 0.0))
                         w1 = jnp.sum(jnp.where(row1_2d, tok_w_2d, 0.0))
                         iota2 = lax.broadcasted_iota(I32, (2, 1), 0)
@@ -2090,42 +2259,34 @@ def make_ergo_decode_step(
                                 0.0,
                             )
 
-                @pl.when(is_hit)
-                def _run_local_expert():
-                    if is_mxfp4 and expert_body == "r5":
-                        if r_tok_e == 1:
-                            _run_compact_r5(1)
-                        elif r_tok_e == 2:
-                            lax.cond(
-                                c_act == 1,
-                                lambda: _run_compact_r5(1),
-                                lambda: _run_compact_r5(2),
-                            )
-                        else:
-                            lax.cond(
-                                c_act == 1,
-                                lambda: _run_compact_r5(1),
-                                lambda: lax.cond(
-                                    c_act == 2,
-                                    lambda: _run_compact_r5(2),
-                                    _run_compact_passes,
-                                ),
-                            )
+                if is_mxfp4 and expert_body == "r5":
+                    if r_tok_e == 1:
+                        _run_compact_r5(1)
+                    elif r_tok_e == 2:
+                        lax.cond(
+                            c_act == 1,
+                            lambda: _run_compact_r5(1),
+                            lambda: _run_compact_r5(2),
+                        )
                     else:
-                        _run_compact_passes()
+                        lax.cond(
+                            c_act == 1,
+                            lambda: _run_compact_r5(1),
+                            lambda: lax.cond(
+                                c_act == 2,
+                                lambda: _run_compact_r5(2),
+                                _run_compact_passes,
+                            ),
+                        )
+                else:
+                    _run_compact_passes()
 
-                if return_expert_hits:
-                    return hit_acc + jnp.where(is_hit, jnp.int32(1), jnp.int32(0))
-                return None
+                return g_exp_next
 
-            hit_cnt = lax.fori_loop(
-                0, er, _expert_step, jnp.int32(0) if return_expert_hits else None
-            )
+            lax.fori_loop(0, n_hits, _hit_expert_step, jnp.int32(0))
             if hits_out_ref is not None:
                 hit_rows = lax.broadcasted_iota(I32, (l_moe_pad, 128), 0)
-                hits_out_ref[...] = jnp.where(
-                    hit_rows == mi, hit_cnt, hits_out_ref[...]
-                )
+                hits_out_ref[...] = jnp.where(hit_rows == mi, n_hits, hits_out_ref[...])
 
             # Pack routed_acc + shared_part live rows into ONE collective.
             li_abs = mi + l_dense
@@ -2438,72 +2599,121 @@ def make_ergo_decode_step(
         kv_in_ref: Any,
         kv_out_ref: Any,
         kv_buf: Any,
-        kv_tail: Any,
         kv_sem: Any,
         wr_sem: Any,
     ) -> None:
+        del kv_in_ref
         max_seq_pages = pt_ref.shape[1]
-        page_rows_iota = lax.broadcasted_iota(I32, (page_size, 1), 0)
-        pltpu.make_async_copy(kv_new_ref.at[0], kv_buf.at[0], kv_sem.at[0]).start()
+
+        def _count_req(b: Any, acc: Any) -> Any:
+            r0 = b * T
+            still = ctrl_ref[1, r0] >= 0
+            nv = jnp.where(still, jnp.int32(1), jnp.int32(0))
+            for t in range(1, T):
+                ok = still & (ctrl_ref[1, r0 + t] >= 0)
+                nv = jnp.where(ok, jnp.int32(t + 1), nv)
+                still = ok
+            return acc + nv
+
+        total_wr_rows = lax.fori_loop(0, max_reqs, _count_req, jnp.int32(0))
+        if not interpret:
+            kv_out_flat = kv_out_ref.reshape(l_tot, -1, 1, 4, hd)
+            flat_out_dummy = kv_out_flat.at[0, pl.ds(0, total_wr_rows)]
+        else:
+            kv_out_flat = None
+            flat_out_dummy = None
 
         def _scatter_layer(li: Any, _: Any) -> None:
             s = li % 2
+            nxt = 1 - s
             pltpu.make_async_copy(kv_new_ref.at[li], kv_buf.at[s], kv_sem.at[s]).wait()
+            if not interpret:
+
+                @pl.when(li >= 1)
+                def _wait_prev_wr():
+                    pltpu.make_async_copy(
+                        kv_buf.at[nxt, pl.ds(0, total_wr_rows)],
+                        flat_out_dummy,
+                        wr_sem.at[nxt],
+                    ).wait()
 
             @pl.when(li + 1 < l_tot)
             def _prefetch_next_kv():
                 pltpu.make_async_copy(
-                    kv_new_ref.at[li + 1], kv_buf.at[1 - s], kv_sem.at[1 - s]
+                    kv_new_ref.at[li + 1], kv_buf.at[nxt], kv_sem.at[nxt]
                 ).start()
 
-            kv_new_4d = kv_buf[s]
-            kv_hbm_l = kv_in_ref.at[0, li]
-            kv_out_l = kv_out_ref.at[0, li]
+            flat_kv_l = (
+                kv_out_flat.at[li] if kv_out_flat is not None else kv_out_ref.at[0, li]
+            )
 
-            for b in range(max_reqs):
+            def _scatter_req(b: Any, _: Any) -> None:
                 r0 = b * T
                 p0 = ctrl_ref[1, r0]
 
                 @pl.when(p0 >= 0)
-                def _scatter_req(*, b: int = b, r0: int = r0, p0: Any = p0) -> None:
-                    pg0 = p0 // page_size
-                    p_max = p0
+                def _write_req() -> None:
+                    still = p0 >= 0
+                    n_valid = jnp.where(still, jnp.int32(1), jnp.int32(0))
                     for t in range(1, T):
-                        p_max = jnp.maximum(p_max, ctrl_ref[1, r0 + t])
-                    pg1 = p_max // page_size
+                        ok = still & (ctrl_ref[1, r0 + t] >= 0)
+                        n_valid = jnp.where(ok, jnp.int32(t + 1), n_valid)
+                        still = ok
 
-                    def _patch_page(pg_val: Any) -> None:
-                        pt_w = pt_ref[b, jnp.clip(pg_val, 0, max_seq_pages - 1)]
-                        cp_rd = pltpu.make_async_copy(
-                            kv_hbm_l.at[pt_w], kv_tail, wr_sem.at[0]
+                    off0 = p0 % page_size
+                    sz0 = jnp.minimum(page_size - off0, n_valid)
+                    sz1 = n_valid - sz0
+                    pg0 = p0 // page_size
+                    pg0_clip = jnp.clip(pg0, 0, max_seq_pages - 1)
+                    pg1_clip = jnp.clip(pg0 + 1, 0, max_seq_pages - 1)
+                    pt_w0 = pt_ref[b, pg0_clip]
+                    pt_w1 = pt_ref[b, pg1_clip]
+
+                    @pl.when(sz0 > 0)
+                    def _wr0():
+                        dst0 = (
+                            flat_kv_l.at[pt_w0, pl.ds(off0, sz0)]
+                            if interpret
+                            else flat_kv_l.at[pl.ds(pt_w0 * page_size + off0, sz0)]
                         )
-                        cp_rd.start()
-                        cp_rd.wait()
-                        cur_kv = kv_tail[...]
-                        for t in range(T):
-                            pt_tok = ctrl_ref[1, r0 + t]
-                            match = (
-                                (pt_tok >= 0)
-                                & ((pt_tok // page_size) == pg_val)
-                                & (page_rows_iota == (pt_tok % page_size))
-                            )[:, None, None, :]
-                            cur_kv = jnp.where(
-                                match, kv_new_4d[r0 + t : r0 + t + 1], cur_kv
-                            )
-                        kv_tail[...] = cur_kv
-                        cp_wr = pltpu.make_async_copy(
-                            kv_tail, kv_out_l.at[pt_w], wr_sem.at[0]
+                        op0 = pltpu.make_async_copy(
+                            kv_buf.at[s, pl.ds(r0, sz0)],
+                            dst0,
+                            wr_sem.at[s],
                         )
-                        cp_wr.start()
-                        cp_wr.wait()
+                        op0.start()
+                        if interpret:
+                            op0.wait()
 
-                    _patch_page(pg0)
+                    @pl.when(sz1 > 0)
+                    def _wr1():
+                        dst1 = (
+                            flat_kv_l.at[pt_w1, pl.ds(0, sz1)]
+                            if interpret
+                            else flat_kv_l.at[pl.ds(pt_w1 * page_size, sz1)]
+                        )
+                        op1 = pltpu.make_async_copy(
+                            kv_buf.at[s, pl.ds(r0 + sz0, sz1)],
+                            dst1,
+                            wr_sem.at[s],
+                        )
+                        op1.start()
+                        if interpret:
+                            op1.wait()
 
-                    @pl.when(pg1 > pg0)
-                    def _second_page():
-                        _patch_page(pg1)
+            lax.fori_loop(0, max_reqs, _scatter_req, None)
 
-        lax.fori_loop(0, l_tot, _scatter_layer, None)
+        @pl.when(total_wr_rows > 0)
+        def _run_scatter():
+            pltpu.make_async_copy(kv_new_ref.at[0], kv_buf.at[0], kv_sem.at[0]).start()
+            lax.fori_loop(0, l_tot, _scatter_layer, None)
+            if not interpret:
+                last_s = (l_tot - 1) % 2
+                pltpu.make_async_copy(
+                    kv_buf.at[last_s, pl.ds(0, total_wr_rows)],
+                    flat_out_dummy,
+                    wr_sem.at[last_s],
+                ).wait()
 
     in_specs_pallas = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -2533,9 +2743,8 @@ def make_ergo_decode_step(
     ]
     scatter_scr_specs = [
         pltpu.VMEM((2, mr, 1, 4, hd), FP8),
-        pltpu.VMEM((page_size, 1, 4, hd), FP8),
         pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2,)),
     ]
 
     def _run_per_rank(
