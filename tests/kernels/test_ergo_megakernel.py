@@ -2652,6 +2652,176 @@ def _inproc_tpu7x_mosaic_compile(
     assert not kv_copies, f"Unexpected KV cache copies in compiled HLO: {kv_copies}"
 
 
+def _compact_r5_padded_cfg_and_ckpt() -> tuple[
+    ErgoMegakernelConfig, dict[str, torch.Tensor]
+]:
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        moe_intermediate_size=256,
+        quantization="mxfp4",
+        aux_layers=(0, 1, 2, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=31)
+    ckpt["layers.1.feed_forward.gate_kernel"].zero_()
+    ckpt["layers.1.feed_forward.router_bias"] = torch.tensor(
+        [5.0, -5.0, 4.0, -5.0, -5.0, -5.0, -5.0, -5.0], dtype=torch.float32
+    )
+    return cfg, ckpt
+
+
+def _inproc_tp2_compact_r5_padded_parity_and_races() -> None:
+    """Verify c_act=1..8 padded r5_swapped and c_act=9 R1 on Layout A."""
+    cfg, ckpt = _compact_r5_padded_cfg_and_ckpt()
+    mesh = make_ergo_tp_mesh(jax.devices("cpu"))
+    assert mesh.size == 2
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    w_jax = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
+    )
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=3,
+        page_size=8,
+        hier=0,
+        layout="tp",
+        expert_body="r5",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt = jax.device_put(np.arange(24, dtype=np.int32).reshape(3, 8), sp_rep)
+    cases = (
+        [[11]],
+        [[11, 22]],
+        [[11, 22, 33]],
+        [[11, 22, 33, 44], [55]],
+        [[11, 22, 33, 44], [55, 66]],
+        [[11, 22, 33, 44], [55, 66, 77]],
+        [[11, 22, 33, 44], [55, 66, 77, 88], [99]],
+    )
+    for req_seqs in cases:
+        refs = _run_ergo_stack_cpu(cfg, ckpt, req_seqs)
+        kv = jax.device_put(
+            jnp.zeros(
+                (2, cfg.num_hidden_layers, 24, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_tp,
+        )
+        ctrl = np.full((3, 16), -1, dtype=np.int32)
+        ctrl[2, :] = 0
+        for ri, seq in enumerate(req_seqs):
+            ctrl[0, ri * 4 : ri * 4 + len(seq)] = seq
+            ctrl[1, ri * 4 : ri * 4 + len(seq)] = list(range(len(seq)))
+        nxt, kv, aux, lg = step(jax.device_put(ctrl, sp_rep), pt, w_jax, kv)
+        jax.block_until_ready((nxt, kv, aux, lg))
+        assert ipc.races is not None and not ipc.races.races_found
+        lg_full = np.concatenate([np.asarray(lg[r]) for r in range(2)], axis=-1)
+        for ri, (ref_streams, ref_l) in enumerate(refs):
+            sl = slice(ri * 4, ri * 4 + len(req_seqs[ri]))
+            assert float(np.max(np.abs(lg_full[sl] - ref_l))) < 0.25
+            for ai, lidx in enumerate(cfg.aux_layers):
+                mk_aux = np.asarray(aux[0, ai, sl])
+                ref_aux = ref_streams[lidx]
+                rel = float(
+                    np.linalg.norm(mk_aux - ref_aux) / (np.linalg.norm(ref_aux) + 1e-8)
+                )
+                assert rel < 0.03, (
+                    f"c_act={sum(len(s) for s in req_seqs)} l={lidx} {rel=:.5f}"
+                )
+            sorted_ref = np.sort(ref_l, axis=-1)
+            clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+            assert np.array_equal(
+                np.asarray(nxt[0, sl])[clear], np.argmax(ref_l, axis=-1)[clear]
+            )
+
+
+def _inproc_dp2_tp2_compact_r5_padded_parity_and_races() -> None:
+    """Verify c_act=2..8 padded r5_swapped and c_act=9 R1 on Layout D."""
+    cfg, ckpt = _compact_r5_padded_cfg_and_ckpt()
+    mesh = make_ergo_dp_tp_mesh(jax.devices("cpu"), dp_size=2)
+    assert mesh.shape == {"dp": 2, "tp": 2}
+    sp_dp = NamedSharding(mesh, P("dp"))
+    sp_ep = NamedSharding(mesh, P(("dp", "tp")))
+    w_d = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2, ep_size=4), mesh
+    )
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        expert_body="r5",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt = jax.device_put(
+        np.broadcast_to(
+            np.arange(16, dtype=np.int32).reshape(1, 2, 8), (2, 2, 8)
+        ).copy(),
+        sp_dp,
+    )
+    dp_cases = (
+        ([[10]], [[20]]),
+        ([[10, 20, 30]], [[40, 50]]),
+        ([[10, 20, 30, 40]], [[50, 60]]),
+        ([[10, 20, 30, 40]], [[50, 60, 70]]),
+        ([[10, 20, 30, 40], [50]], [[60, 70, 80, 90]]),
+    )
+    for dp0_reqs, dp1_reqs in dp_cases:
+        all_reqs = [*dp0_reqs, *dp1_reqs]
+        refs = _run_ergo_stack_cpu(cfg, ckpt, all_reqs)
+        kv = jax.device_put(
+            jnp.zeros(
+                (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_ep,
+        )
+        ctrl = np.full((2, 3, 8), -1, dtype=np.int32)
+        ctrl[:, 2, :] = 0
+        for dp_i, reqs_i in enumerate((dp0_reqs, dp1_reqs)):
+            for ri, seq in enumerate(reqs_i):
+                ctrl[dp_i, 0, ri * 4 : ri * 4 + len(seq)] = seq
+                ctrl[dp_i, 1, ri * 4 : ri * 4 + len(seq)] = list(range(len(seq)))
+        nxt, kv, aux, lg = step(jax.device_put(jnp.array(ctrl), sp_dp), pt, w_d, kv)
+        jax.block_until_ready((nxt, kv, aux, lg))
+        assert ipc.races is not None and not ipc.races.races_found
+        flat_idx = 0
+        for dp_i, reqs_i in enumerate((dp0_reqs, dp1_reqs)):
+            lg_dp = np.concatenate(
+                [np.asarray(lg[dp_i * 2 + tr]) for tr in range(2)], axis=-1
+            )
+            for ri, seq in enumerate(reqs_i):
+                ref_streams, ref_l = refs[flat_idx]
+                flat_idx += 1
+                sl = slice(ri * 4, ri * 4 + len(seq))
+                assert float(np.max(np.abs(lg_dp[sl] - ref_l))) < 0.25
+                for ai, lidx in enumerate(cfg.aux_layers):
+                    mk_aux = np.asarray(aux[dp_i * 2, ai, sl])
+                    ref_aux = ref_streams[lidx]
+                    rel = float(
+                        np.linalg.norm(mk_aux - ref_aux)
+                        / (np.linalg.norm(ref_aux) + 1e-8)
+                    )
+                    assert rel < 0.03, f"dp={dp_i} ri={ri} l={lidx} {rel=:.5f}"
+                sorted_ref = np.sort(ref_l, axis=-1)
+                clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+                assert np.array_equal(
+                    np.asarray(nxt[dp_i * 2, sl])[clear],
+                    np.argmax(ref_l, axis=-1)[clear],
+                )
+
+
 _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp2_per_layer_kv_and_hidden": _inproc_tp2_per_layer_kv_and_hidden,
@@ -2662,6 +2832,8 @@ _SUBTESTS = {
     "tp16_collectives_modes_and_races": _inproc_tp16_collectives_modes_and_races,
     "tp32_collectives_z_rsag_and_races": _inproc_tp32_collectives_z_rsag_and_races,
     "tp2_wide_tile_r1_r5_parity": _inproc_tp2_wide_tile_r1_r5_parity,
+    "tp2_compact_r5_padded": _inproc_tp2_compact_r5_padded_parity_and_races,
+    "dp2_tp2_compact_r5_padded": _inproc_dp2_tp2_compact_r5_padded_parity_and_races,
     "tp2_sanity_and_margin": _inproc_tp2_sanity_and_margin,
     "dp2_tp2_layout_d": _inproc_dp2_tp2_layout_d_parity_and_races,
     "dp2_tp2_uniform_hits": _inproc_dp2_tp2_uniform_skip_comm_hits_parity,
@@ -2831,8 +3003,16 @@ def test_r1_r5_wide_tile_and_single_k_parity() -> None:
     _spawn_cpu_subtest(2, "tp2_wide_tile_r1_r5_parity")
 
 
+def test_tp2_compact_r5_padded_rows_parity_and_races() -> None:
+    _spawn_cpu_subtest(2, "tp2_compact_r5_padded")
+
+
+def test_dp2_tp2_compact_r5_padded_rows_parity_and_races() -> None:
+    _spawn_cpu_subtest(4, "dp2_tp2_compact_r5_padded")
+
+
 def test_r5_chunked_dot_rows_parity() -> None:
-    """Verify R5 chunked dot matches R1 dequant dot across rows 1, 2, 4, and 8."""
+    """Verify R5 and R5-swapped match R1 dequant dot across rows 1..8."""
     from vllm_torchtpu.kernels.ergo_megakernel.kernel import (
         _dequant_mxfp4_chunked_dot,
         _r5_mxfp4_chunked_dot,
@@ -2851,15 +3031,18 @@ def test_r5_chunked_dot_rows_parity() -> None:
     )
     sc_bf = jnp.broadcast_to(sc_3d.astype(jnp.bfloat16), (k_tile // 32, 32, n_tile))
 
-    for rows in (1, 2, 4, 8):
+    for rows in (1, 2, 3, 4, 6, 8):
         x = jnp.asarray(
             rng.normal(0.0, 0.25, size=(rows, k_tile)).astype(np.float32)
         ).astype(jnp.bfloat16)
         ref = np.asarray(_dequant_mxfp4_chunked_dot(x, w_fp4, sc_bf, k_tile, n_tile))
-        got = np.asarray(_r5_mxfp4_chunked_dot(x, w_fp4, sc_3d, k_tile, n_tile))
-        rel = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-8))
-        assert rel < 1e-4, f"rows={rows} rel={rel:.6e}"
-        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+        for swapped in (False, True):
+            got = np.asarray(
+                _r5_mxfp4_chunked_dot(x, w_fp4, sc_3d, k_tile, n_tile, swapped=swapped)
+            )
+            rel = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-8))
+            assert rel < 1e-4, f"swapped={swapped} rows={rows} rel={rel:.6e}"
+            np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
 
 
 def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:

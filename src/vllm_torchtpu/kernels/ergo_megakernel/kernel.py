@@ -160,11 +160,15 @@ def _r5_mxfp4_chunked_dot(
     scale_3d_src: Any,
     k_tile: int,
     n_tile: int,
+    *,
+    swapped: bool = False,
 ) -> jax.Array:
     """R5 MXFP4 dot: exact FP4->FP8 weight cast + post-MXU block-32 F32 scaling.
 
     Slices `w_fp4_src` and `scale_3d_src` per sub-tile inside the loop so Mosaic
-    never materializes the full tile in VREGs.
+    never materializes the full tile in VREGs. When `swapped=True`, contracts
+    with `(w_b, rows, dot_tile)` so wide rows (`8`) sit on the sublane axis
+    without VREG spills.
     """
     rows = x_in_mat.shape[0]
 
@@ -175,6 +179,42 @@ def _r5_mxfp4_chunked_dot(
             if val % cand == 0:
                 return cand
         return val
+
+    if swapped:
+        dot_tile = _pick_div(256, k_tile, (128, 64, 32))
+        n_sub = _pick_div(256, n_tile, (128,))
+        n_grp = _pick_div(512, n_tile, (n_sub,))
+        w_b = dot_tile // 32
+        mask = jnp.arange(w_b, dtype=I32)[:, None] == (
+            jnp.arange(dot_tile, dtype=I32)[None, :] // 32
+        )
+        out_chunks: list[jax.Array] = []
+        for n0 in range(0, n_tile, n_grp):
+            sn_list = list(range(n0, min(n0 + n_grp, n_tile), n_sub))
+            accs_s = [jnp.zeros((rows, n_sub), F32) for _ in sn_list]
+            for off in range(0, k_tile, dot_tile):
+                b0 = off // 32
+                x_sl = x_in_mat[:, off : off + dot_tile]
+                left = jnp.where(mask[:, None, :], x_sl[None, :, :], BF16(0))
+                for idx, sn in enumerate(sn_list):
+                    w_fp8 = w_fp4_src[off : off + dot_tile, sn : sn + n_sub].astype(FP8)
+                    part = lax.dot_general(
+                        left,
+                        w_fp8,
+                        (((2,), (0,)), ((), ())),
+                        preferred_element_type=F32,
+                    )
+                    sc_sub = scale_3d_src[b0 : b0 + w_b, 0, sn : sn + n_sub]
+                    acc_s = accs_s[idx]
+                    for b in range(w_b):
+                        acc_s = acc_s + part[b] * sc_sub[b : b + 1, :]
+                    accs_s[idx] = acc_s
+            out_chunks.extend(accs_s)
+        return (
+            out_chunks[0]
+            if len(out_chunks) == 1
+            else jnp.concatenate(out_chunks, axis=1)
+        )
 
     if rows == 1:
         dot_tile = _pick_div(256, k_tile, (128, 64, 32))
@@ -2184,6 +2224,7 @@ def make_ergo_decode_step(
                 prefetch_fn: Callable[[Any, Any], None],
                 *,
                 use_r5: bool = False,
+                use_r5_swapped: bool = False,
             ) -> None:
                 out_rows = x_in_mat.shape[0]
                 n_chunks = n_tot // en
@@ -2202,7 +2243,12 @@ def make_ergo_decode_step(
                             )
                             sc_src = s_sl if use_pool_alias else s_buf.at[s]
                             return _r5_mxfp4_chunked_dot(
-                                x_sl, w_fp4_src, sc_src, ek, en
+                                x_sl,
+                                w_fp4_src,
+                                sc_src,
+                                ek,
+                                en,
+                                swapped=use_r5_swapped,
                             )
                         w_fp4 = (
                             w_sl.bitcast(jnp.float4_e2m1fn)[...]
@@ -2357,7 +2403,9 @@ def make_ergo_decode_step(
                 active_mask = tok_w_1d > 0.0
                 c_act = jnp.sum(active_mask.astype(I32))
 
-                def _run_compact_passes() -> None:
+                def _compact_prefix_state() -> tuple[
+                    jax.Array, jax.Array, jax.Array, jax.Array
+                ]:
                     act_bf = active_mask.astype(BF16)
                     act_pad = (
                         act_bf
@@ -2372,51 +2420,105 @@ def make_ergo_decode_step(
                         )[:mr_e, 0].astype(I32)
                         - 1
                     )
-                    mr_col_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 1)
-                    rc_row_iota = lax.broadcasted_iota(I32, (row_chunk, mr_e), 0)
-                    g_slot_iota = lax.broadcasted_iota(I32, (c_tile, row_chunk), 0)
-                    s_slot_iota = lax.broadcasted_iota(I32, (row_chunk, c_tile), 1)
-                    active_i32 = active_mask.astype(I32)
+                    return (
+                        pref_all,
+                        lax.broadcasted_iota(I32, (row_chunk, mr_e), 1),
+                        lax.broadcasted_iota(I32, (row_chunk, mr_e), 0),
+                        active_mask.astype(I32),
+                    )
+
+                def _gather_compact_x(
+                    n_slots: int,
+                    local_slot: jax.Array,
+                    mr_col_iota: jax.Array,
+                    rc_row_iota: jax.Array,
+                    active_i32: jax.Array,
+                ) -> jax.Array:
+                    g_slot_iota = lax.broadcasted_iota(I32, (n_slots, row_chunk), 0)
+
+                    def _gather_chunk(ci: Any, acc_x: jax.Array) -> jax.Array:
+                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                        sel_blk = mr_col_iota == (rc_row_iota + r0_c)
+                        ls_blk = jnp.sum(
+                            jnp.where(sel_blk, local_slot[None, :], 0), axis=1
+                        )
+                        act_blk = (
+                            jnp.sum(jnp.where(sel_blk, active_i32[None, :], 0), axis=1)
+                            > 0
+                        )
+                        has_row = jnp.any(act_blk & (ls_blk >= 0) & (ls_blk < n_slots))
+
+                        def _do_gather() -> jax.Array:
+                            p_blk = jnp.where(
+                                act_blk[None, :] & (g_slot_iota == ls_blk[None, :]),
+                                BF16(1.0),
+                                BF16(0.0),
+                            )
+                            x_blk = _read_expert_x_chunk(ci)
+                            return acc_x + jnp.dot(
+                                p_blk, x_blk, preferred_element_type=F32
+                            )
+
+                        return lax.cond(has_row, _do_gather, lambda: acc_x)
+
+                    return lax.fori_loop(
+                        0,
+                        n_e_chunks,
+                        _gather_chunk,
+                        jnp.zeros((n_slots, h), F32),
+                    ).astype(BF16)
+
+                def _scatter_compact_y(
+                    n_slots: int,
+                    local_slot: jax.Array,
+                    mr_col_iota: jax.Array,
+                    rc_row_iota: jax.Array,
+                    active_i32: jax.Array,
+                    y_norm: jax.Array,
+                ) -> None:
+                    s_slot_iota = lax.broadcasted_iota(I32, (row_chunk, n_slots), 1)
+
+                    def _scatter_chunk(ci: Any, _: Any) -> None:
+                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                        sel_blk = mr_col_iota == (rc_row_iota + r0_c)
+                        ls_blk = jnp.sum(
+                            jnp.where(sel_blk, local_slot[None, :], 0), axis=1
+                        )
+                        act_blk = (
+                            jnp.sum(jnp.where(sel_blk, active_i32[None, :], 0), axis=1)
+                            > 0
+                        )
+
+                        @pl.when(jnp.any(act_blk & (ls_blk >= 0) & (ls_blk < n_slots)))
+                        def _do_scatter() -> None:
+                            w_blk = jnp.sum(
+                                jnp.where(sel_blk, tok_w_1d[None, :], 0.0), axis=1
+                            )
+                            pw_blk = jnp.where(
+                                act_blk[:, None] & (s_slot_iota == ls_blk[:, None]),
+                                w_blk[:, None],
+                                0.0,
+                            ).astype(BF16)
+                            delta = jnp.dot(pw_blk, y_norm, preferred_element_type=F32)
+                            scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...] = (
+                                scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...]
+                                + delta
+                            )
+
+                        return None
+
+                    lax.fori_loop(0, n_e_chunks, _scatter_chunk, None)
+
+                def _run_compact_passes() -> None:
+                    pref_all, mr_col_iota, rc_row_iota, active_i32 = (
+                        _compact_prefix_state()
+                    )
 
                     def _pass_body(p_i: Any, _: Any) -> None:
-                        pass_off = p_i * c_tile
-                        local_slot = pref_all - pass_off
-
-                        def _gather_chunk(ci: Any, acc_x: jax.Array) -> jax.Array:
-                            r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                            sel_blk = mr_col_iota == (rc_row_iota + r0_c)
-                            ls_blk = jnp.sum(
-                                jnp.where(sel_blk, local_slot[None, :], 0), axis=1
-                            )
-                            act_blk = (
-                                jnp.sum(
-                                    jnp.where(sel_blk, active_i32[None, :], 0), axis=1
-                                )
-                                > 0
-                            )
-                            has_row = jnp.any(
-                                act_blk & (ls_blk >= 0) & (ls_blk < c_tile)
-                            )
-
-                            def _do_gather() -> jax.Array:
-                                p_blk = jnp.where(
-                                    act_blk[None, :] & (g_slot_iota == ls_blk[None, :]),
-                                    BF16(1.0),
-                                    BF16(0.0),
-                                )
-                                x_blk = _read_expert_x_chunk(ci)
-                                return acc_x + jnp.dot(
-                                    p_blk, x_blk, preferred_element_type=F32
-                                )
-
-                            return lax.cond(has_row, _do_gather, lambda: acc_x)
-
-                        x_c = lax.fori_loop(
-                            0,
-                            n_e_chunks,
-                            _gather_chunk,
-                            jnp.zeros((c_tile, h), F32),
-                        ).astype(BF16)
+                        local_slot = pref_all - p_i * c_tile
+                        x_c = _gather_compact_x(
+                            c_tile, local_slot, mr_col_iota, rc_row_iota, active_i32
+                        )
                         g_base_p = g_exp_cur + p_i * t_exp
                         _expert_gemm_kn(
                             x_c,
@@ -2468,43 +2570,14 @@ def make_ergo_decode_step(
                         y_norm = _rmsnorm_f32(
                             scr["exp_y"][...], scr["exp_s"][exp_s_slot], eps
                         ).astype(BF16)
-
-                        def _scatter_chunk(ci: Any, _: Any) -> None:
-                            r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                            sel_blk = mr_col_iota == (rc_row_iota + r0_c)
-                            ls_blk = jnp.sum(
-                                jnp.where(sel_blk, local_slot[None, :], 0), axis=1
-                            )
-                            act_blk = (
-                                jnp.sum(
-                                    jnp.where(sel_blk, active_i32[None, :], 0), axis=1
-                                )
-                                > 0
-                            )
-
-                            @pl.when(
-                                jnp.any(act_blk & (ls_blk >= 0) & (ls_blk < c_tile))
-                            )
-                            def _do_scatter() -> None:
-                                w_blk = jnp.sum(
-                                    jnp.where(sel_blk, tok_w_1d[None, :], 0.0), axis=1
-                                )
-                                pw_blk = jnp.where(
-                                    act_blk[:, None] & (s_slot_iota == ls_blk[:, None]),
-                                    w_blk[:, None],
-                                    0.0,
-                                ).astype(BF16)
-                                delta = jnp.dot(
-                                    pw_blk, y_norm, preferred_element_type=F32
-                                )
-                                scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...] = (
-                                    scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...]
-                                    + delta
-                                )
-
-                            return None
-
-                        lax.fori_loop(0, n_e_chunks, _scatter_chunk, None)
+                        _scatter_compact_y(
+                            c_tile,
+                            local_slot,
+                            mr_col_iota,
+                            rc_row_iota,
+                            active_i32,
+                            y_norm,
+                        )
                         return None
 
                     lax.fori_loop(0, n_passes_exp, _pass_body, None)
@@ -2682,6 +2755,83 @@ def make_ergo_decode_step(
                                 0.0,
                             )
 
+                def _run_compact_r5_wide() -> None:
+                    wide_rows = 8
+                    pref_all, mr_col_iota, rc_row_iota, active_i32 = (
+                        _compact_prefix_state()
+                    )
+                    x_c = _gather_compact_x(
+                        wide_rows, pref_all, mr_col_iota, rc_row_iota, active_i32
+                    )
+                    _expert_gemm_kn(
+                        x_c,
+                        eu_hbm,
+                        w["e_up_s"],
+                        eu_buf,
+                        eu_s_buf,
+                        mi,
+                        e_loc,
+                        h,
+                        i_moe,
+                        ek_u,
+                        en_u,
+                        wu_bytes,
+                        su_bytes,
+                        scr["mid_moe"],
+                        True,
+                        g_exp_cur,
+                        _pf_ring,
+                        use_r5=True,
+                        use_r5_swapped=True,
+                    )
+                    mid_v = (
+                        scr["mid_moe"][...]
+                        if c_tile == wide_rows
+                        else scr["mid_moe"].at[:wide_rows][...]
+                    )
+                    _expert_gemm_kn(
+                        mid_v,
+                        ed_hbm,
+                        w["e_down_s"],
+                        ed_buf,
+                        ed_s_buf,
+                        mi,
+                        e_loc,
+                        i_moe,
+                        h,
+                        ek_d,
+                        en_d,
+                        wd_bytes,
+                        sd_bytes,
+                        scr["exp_y"],
+                        False,
+                        g_exp_cur + t_up_tiles,
+                        _pf_ring,
+                        use_r5=True,
+                        use_r5_swapped=True,
+                    )
+                    pltpu.make_async_copy(
+                        w["expert_scale"].at[mi, e_loc],
+                        scr["exp_s"].at[exp_s_slot],
+                        scr["exps_sem"].at[exp_s_slot],
+                    ).wait()
+                    exp_v = (
+                        scr["exp_y"][...]
+                        if c_tile == wide_rows
+                        else scr["exp_y"].at[:wide_rows][...]
+                    )
+                    y_norm = _rmsnorm_f32(exp_v, scr["exp_s"][exp_s_slot], eps).astype(
+                        BF16
+                    )
+                    _scatter_compact_y(
+                        wide_rows,
+                        pref_all,
+                        mr_col_iota,
+                        rc_row_iota,
+                        active_i32,
+                        y_norm,
+                    )
+
                 if is_mxfp4 and expert_body == "r5":
                     if r_tok_e == 1:
                         _run_compact_r5(1)
@@ -2691,13 +2841,27 @@ def make_ergo_decode_step(
                             lambda: _run_compact_r5(1),
                             lambda: _run_compact_r5(2),
                         )
+                    elif r_tok_e <= 8:
+                        lax.cond(
+                            c_act <= 2,
+                            lambda: lax.cond(
+                                c_act == 1,
+                                lambda: _run_compact_r5(1),
+                                lambda: _run_compact_r5(2),
+                            ),
+                            _run_compact_r5_wide,
+                        )
                     else:
                         lax.cond(
-                            c_act == 1,
-                            lambda: _run_compact_r5(1),
+                            c_act <= 2,
                             lambda: lax.cond(
-                                c_act == 2,
+                                c_act == 1,
+                                lambda: _run_compact_r5(1),
                                 lambda: _run_compact_r5(2),
+                            ),
+                            lambda: lax.cond(
+                                c_act <= 8,
+                                _run_compact_r5_wide,
                                 _run_compact_passes,
                             ),
                         )
