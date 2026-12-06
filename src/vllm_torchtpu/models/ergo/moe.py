@@ -51,6 +51,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
     tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -62,7 +63,11 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 )
 
 from vllm_torchtpu import envs, utils
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter import (
+    dense_sequence_parallel,
+    moe_routing,
+    token_padding,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.fp32_matmul_op import (
     fp32_matmul,
     prebuild_fp32_matmul_op,
@@ -95,6 +100,7 @@ class ErgoMLP(nn.Module):
 
     def __init__(self, config: ErgoConfig, prefix: str):
         super().__init__()
+        self.tp_size = get_tensor_model_parallel_world_size()
         dense = VllmUnquantizedConfig()
         self.up = ColumnParallelLinear(
             config.hidden_size,
@@ -107,12 +113,16 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
+            reduce_results=False,
             quant_config=dense,
             prefix=f"{prefix}.down",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down(relu2(self.up(x)[0]))[0]
+    def forward(self, x: torch.Tensor, *, reduce_results: bool = True) -> torch.Tensor:
+        partial = self.down(relu2(self.up(x)[0]))[0]
+        if reduce_results and self.tp_size > 1:
+            return tensor_model_parallel_all_reduce(partial)
+        return partial
 
 
 def reference_expert_rows(
@@ -642,6 +652,15 @@ class ErgoMoE(nn.Module):
             shared_sum = tensor_model_parallel_all_reduce(shared_sum.contiguous())
         return self.shared_expert_output_norm(shared_sum)
 
+    def _shared_expert_sp(
+        self, x_shard: torch.Tensor, num_tokens: int | torch.SymInt
+    ) -> torch.Tensor:
+        x_full = dense_sequence_parallel.all_gather_tokens(x_shard, num_tokens)
+        shared_sum = tensor_model_parallel_reduce_scatter(
+            self._shared_expert_partial(x_full).contiguous(), 0
+        )
+        return self.shared_expert_output_norm(shared_sum)
+
     def _dp_all_gather(self, x: torch.Tensor) -> torch.Tensor:
         assert self.dp_group is not None
         if self.dp_ring_pg is not None:
@@ -800,8 +819,16 @@ class ErgoMoE(nn.Module):
         w = w.masked_fill(~valid_2d, 0)
         return (unpermuted * w.unsqueeze(-1)).sum(dim=1).to(x_shard.dtype)
 
-    def _ep_all_to_all_forward(self, x: torch.Tensor) -> torch.Tensor:
-        tokens = x.shape[0]
+    def _ep_all_to_all_forward(
+        self,
+        x: torch.Tensor,
+        *,
+        sequence_parallel: bool = False,
+        num_tokens: int | torch.SymInt | None = None,
+    ) -> torch.Tensor:
+        tokens: int | torch.SymInt = (
+            num_tokens if sequence_parallel and num_tokens is not None else x.shape[0]
+        )
         padding_state = token_padding._padding_state
         is_padding = (
             padding_state.get_local_padding_mask(tokens)
@@ -810,11 +837,29 @@ class ErgoMoE(nn.Module):
             else None
         )
         valid_2d: torch.Tensor | None = None
-        if self.tp_size > 1:
+        tp_rank_buf = cast(torch.Tensor, self.tp_rank_buf)
+        if sequence_parallel:
+            assert self.tp_size > 1 and num_tokens is not None
+            t_shard = x.shape[0]
+            if is_padding is not None:
+                valid_tok = (
+                    (~is_padding)
+                    .reshape(self.tp_size, t_shard)
+                    .index_select(0, tp_rank_buf)
+                    .squeeze(0)
+                )
+                valid_2d = valid_tok[:, None]
+                x_shard = x
+            else:
+                # Keep the same tp_rank_buf graph placeholder across trace variants.
+                x_shard = dense_sequence_parallel.replicated_tokens(
+                    x, t_shard, tp_rank_buf
+                )
+            weights, ids = self.route(x_shard)
+        elif self.tp_size > 1:
             t_shard = (tokens + self.tp_size - 1) // self.tp_size
             pad_rows = t_shard * self.tp_size - tokens
             x_padded = F.pad(x, (0, 0, 0, pad_rows)) if pad_rows else x
-            tp_rank_buf = cast(torch.Tensor, self.tp_rank_buf)
             x_shard = (
                 x_padded.reshape(self.tp_size, t_shard, -1)
                 .index_select(0, tp_rank_buf)
@@ -856,27 +901,41 @@ class ErgoMoE(nn.Module):
 
         # Run the independent local/TP shared expert before entering the EP
         # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.
-        shared_out = self.shared_expert(x)
+        shared_out = (
+            self._shared_expert_sp(x_shard, tokens)
+            if sequence_parallel
+            else self.shared_expert(x)
+        )
 
-        if x.device.type == "tpu":
+        if x_shard.device.type == "tpu":
             routed_shard = self._call_ep_a2a_op(x_shard, weights, ids)
         else:
             routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
 
-        if self.tp_size > 1:
-            routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[
-                :tokens
-            ]
-        else:
-            routed = routed_shard
+        if sequence_parallel or self.tp_size <= 1:
+            return routed_shard.to(x_shard.dtype) + shared_out
+        routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[:tokens]
         return routed.to(x.dtype) + shared_out
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        sequence_parallel: bool = False,
+        num_tokens: int | torch.SymInt | None = None,
+    ) -> torch.Tensor:
         if self.use_ep_all_to_all:
-            return self._ep_all_to_all_forward(x)
+            return self._ep_all_to_all_forward(
+                x, sequence_parallel=sequence_parallel, num_tokens=num_tokens
+            )
+        full_x = (
+            dense_sequence_parallel.all_gather_tokens(x, num_tokens)
+            if sequence_parallel and num_tokens is not None
+            else x
+        )
         # Gather hidden states once across DP and run replicated routing on the
         # gathered batch, avoiding two extra DP collectives for weights/ids.
-        routed_x = self._dp_all_gather(x) if self.dp_group is not None else x
+        routed_x = self._dp_all_gather(full_x) if self.dp_group is not None else full_x
         weights, ids = self.route(routed_x)
         routed = self.experts(
             routed_x,
@@ -889,12 +948,31 @@ class ErgoMoE(nn.Module):
             # Scatter in activation dtype (BF16) to halve DP ICI bytes, then
             # upcast to FP32 for the packed TP all-reduce with shared_partial.
             routed = self._dp_reduce_scatter(routed)
+        shared_partial = self._shared_expert_partial(full_x)
+        if sequence_parallel:
+            assert self.tp_size > 1 and num_tokens is not None
+            if self.use_ep:
+                routed = tensor_model_parallel_reduce_scatter(
+                    routed.float().contiguous(), 0
+                )
+            else:
+                routed = dense_sequence_parallel.slice_token_shard(
+                    routed,
+                    num_tokens,
+                    cast(torch.Tensor, self.tp_rank_buf),
+                    self.tp_size,
+                )
+            shared_sum = tensor_model_parallel_reduce_scatter(
+                shared_partial.contiguous(), 0
+            )
+            return routed.to(x.dtype) + self.shared_expert_output_norm(
+                shared_sum.to(x.dtype)
+            )
         # Pack FP32 routed and shared TP partials into one all-reduce before
         # rounding shared_sum to x.dtype for the nonlinear shared_expert_output_norm.
-        shared_partial = self._shared_expert_partial(x)
         if self.tp_size > 1:
             if self.use_ep:
-                tokens = x.shape[0]
+                tokens = full_x.shape[0]
                 combined = tensor_model_parallel_all_reduce(
                     torch.cat(
                         [routed.float(), shared_partial.float()], dim=0
@@ -907,6 +985,6 @@ class ErgoMoE(nn.Module):
                 )
         else:
             shared_sum = shared_partial
-        return routed.to(x.dtype) + self.shared_expert_output_norm(
-            shared_sum.to(x.dtype)
+        return routed.to(full_x.dtype) + self.shared_expert_output_norm(
+            shared_sum.to(full_x.dtype)
         )

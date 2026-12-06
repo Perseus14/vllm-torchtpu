@@ -41,7 +41,12 @@ import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -53,6 +58,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
@@ -80,6 +86,7 @@ class ErgoAttention(nn.Module):
     ):
         super().__init__()
         tp = get_tensor_model_parallel_world_size()
+        self.tp_size = tp
         self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads // tp
         self.num_kv_heads = max(1, config.num_key_value_heads // tp)
@@ -99,6 +106,7 @@ class ErgoAttention(nn.Module):
             config.num_attention_heads * config.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=False,
             quant_config=dense,
             prefix=f"{prefix}.wo",
         )
@@ -135,7 +143,13 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        *,
+        reduce_results: bool = True,
+    ) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = self.q_norm(q.reshape(-1, self.num_heads, self.head_dim))
@@ -145,7 +159,10 @@ class ErgoAttention(nn.Module):
             q, k = self.rotary_emb(positions, q.float(), k.float())
             q, k = q.to(x.dtype), cast(torch.Tensor, k).to(x.dtype)
         out = self.attn(q.flatten(1), k.flatten(1), v)
-        return self.wo(out)[0]
+        partial = self.wo(out)[0]
+        if reduce_results and self.tp_size > 1:
+            return tensor_model_parallel_all_reduce(partial)
+        return partial
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -176,18 +193,62 @@ class ErgoDecoderLayer(nn.Module):
         self.post_ffn_norm = ErgoRMSNorm(hidden_size, eps)
         self.post_ffn_residual = ErgoResidualGate(hidden_size)
 
-    def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        *,
+        sequence_parallel: bool = False,
+        num_tokens: int | torch.SymInt | None = None,
+    ) -> torch.Tensor:
         """Maps the FP32 residual stream to the next layer's."""
-        branch = self.attention(
-            positions, self.attention_norm(stream, out_dtype=self.dtype)
-        )
+        attn_in = self.attention_norm(stream, out_dtype=self.dtype)
+        if sequence_parallel:
+            assert num_tokens is not None
+            attn_in = dense_sequence_parallel.all_gather_tokens(attn_in, num_tokens)
+            attn_partial = self.attention(positions, attn_in, reduce_results=False)
+            branch = tensor_model_parallel_reduce_scatter(attn_partial.contiguous(), 0)
+        else:
+            branch = self.attention(positions, attn_in)
         stream = self.post_attention_residual(
             self.post_attention_norm(branch, out_dtype=stream.dtype), stream
         )
-        branch = self.feed_forward(self.ffn_norm(stream, out_dtype=self.dtype))
+        ffn_in = self.ffn_norm(stream, out_dtype=self.dtype)
+        if sequence_parallel:
+            assert num_tokens is not None
+            if isinstance(self.feed_forward, ErgoMoE):
+                branch = self.feed_forward(
+                    ffn_in, sequence_parallel=True, num_tokens=num_tokens
+                )
+            else:
+                mlp_partial = self.feed_forward(
+                    dense_sequence_parallel.all_gather_tokens(ffn_in, num_tokens),
+                    reduce_results=False,
+                )
+                branch = tensor_model_parallel_reduce_scatter(
+                    mlp_partial.contiguous(), 0
+                )
+        else:
+            branch = self.feed_forward(ffn_in)
         return self.post_ffn_residual(
             self.post_ffn_norm(branch, out_dtype=stream.dtype), stream
         )
+
+
+def _all_gather_aux_states(
+    aux_hidden_states: list[torch.Tensor],
+    num_tokens: int | torch.SymInt,
+) -> list[torch.Tensor]:
+    if not aux_hidden_states:
+        return []
+    if len(aux_hidden_states) == 1:
+        return [
+            dense_sequence_parallel.all_gather_tokens(aux_hidden_states[0], num_tokens)
+        ]
+    hidden_size = aux_hidden_states[0].shape[-1]
+    packed = torch.cat(aux_hidden_states, dim=-1)
+    gathered = dense_sequence_parallel.all_gather_tokens(packed, num_tokens)
+    return list(gathered.split(hidden_size, dim=-1))
 
 
 @support_torch_compile
@@ -199,6 +260,12 @@ class ErgoModel(nn.Module):
         config = cast(ErgoConfig, vllm_config.model_config.hf_config)
         self.residual_dtype = torch.float32
         self.dtype = cast(torch.dtype, vllm_config.model_config.dtype)
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.register_buffer(
+            "_tp_rank_buf",
+            torch.tensor([get_tensor_model_parallel_rank()], dtype=torch.int32),
+            persistent=False,
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -230,14 +297,31 @@ class ErgoModel(nn.Module):
         else:
             x = inputs_embeds
         x = x.to(self.residual_dtype)
+        num_tokens = x.shape[0]
+        sp = False
+        if self.tp_size > 1:
+            sp = dense_sequence_parallel.use_sequence_parallel(num_tokens, self.tp_size)
+            tp_rank_buf = cast(torch.Tensor, self._tp_rank_buf)
+            x = (
+                dense_sequence_parallel.slice_token_shard(
+                    x, num_tokens, tp_rank_buf, self.tp_size
+                )
+                if sp
+                else dense_sequence_parallel.replicated_tokens(
+                    x, num_tokens, tp_rank_buf
+                )
+            )
         aux_hidden_states: list[torch.Tensor] = []
         if 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(x)
         for layer_idx, layer in enumerate(self.layers):
-            x = layer(positions, x)
+            x = layer(positions, x, sequence_parallel=sp, num_tokens=num_tokens)
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_states.append(x)
         out = self.norm(x, out_dtype=self.dtype)
+        if sp:
+            out = dense_sequence_parallel.all_gather_tokens(out, num_tokens)
+            aux_hidden_states = _all_gather_aux_states(aux_hidden_states, num_tokens)
         if self.aux_hidden_state_layers:
             return out, aux_hidden_states
         return out
