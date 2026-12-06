@@ -267,7 +267,9 @@ class StepRouting:
             local_decline = EligibilityResult(False, "stock_early", "")
         else:
             bctx = getattr(runner, "_attn_metadata_builder_ctx", None)
-            if getattr(bctx, "position_ids_override", None) is not None:
+            if getattr(bctx, "position_ids_override", None) is not None and not getattr(
+                runner, "_dp_dummy_active", False
+            ):
                 local_decline = EligibilityResult(False, "stock_override", "")
             else:
                 fwd = self._forward_view(runner)
@@ -291,9 +293,9 @@ class StepRouting:
                 if agreed.code.startswith("stock_")
                 else f"stock_{agreed.code}"
             )
-            return self._note_step(key, False)
+            return self._note_step(key, False, use_ab=False)
         assert decision is not None and fwd is not None
-        run = self._note_step(decision.reason, True)
+        run = self._note_step(decision.reason, True, use_ab=False)
         self._pending = (decision, fwd, ctx) if run else None
         return run
 
@@ -327,10 +329,9 @@ class StepRouting:
         self._pending = (decision, fwd, ctx) if run else None
         return run
 
-    def _note_step(self, key: str, run: bool) -> bool:
-        actual_run, summary = self.step_mix_tracker.note_step(
-            key, run, self.ab_calibrator
-        )
+    def _note_step(self, key: str, run: bool, *, use_ab: bool = True) -> bool:
+        ab = self.ab_calibrator if use_ab else None
+        actual_run, summary = self.step_mix_tracker.note_step(key, run, ab)
         if summary is not None and self.tp_rank == 0:
             _log_step_mix(self._display_name, summary)
         return actual_run

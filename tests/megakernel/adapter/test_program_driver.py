@@ -868,12 +868,52 @@ def test_kernel_mesh_uses_build_mesh_and_folds_num_kv_blocks_into_bind_token(
         [(1, 4), (1, 8)], salt=f"{drv.fingerprint}:kv=64"
     )
 
+    # Multi-pool `kv_pool_blocks` and `max_pages_per_seq` also fold into bind salt.
+    monkeypatch.setattr(
+        toy_mod.ToyProgram,
+        "bind",
+        lambda self, kv: {
+            "num_kv_blocks": 64,
+            "kv_pool_blocks": (64, 32),
+            "max_pages_per_seq": 16,
+        },
+    )
+    drv.bind_and_warmup(runner)
+    tok_multi = seen_tokens[-1]
+    assert tok_multi == driver_mod.buckets_token(
+        [(1, 4), (1, 8)], salt=f"{drv.fingerprint}:kv_pools=(64, 32):pages=16"
+    )
+    monkeypatch.setattr(
+        toy_mod.ToyProgram,
+        "bind",
+        lambda self, kv: {
+            "num_kv_blocks": 64,
+            "kv_pool_blocks": (64, 48),
+            "max_pages_per_seq": 16,
+        },
+    )
+    drv.bind_and_warmup(runner)
+    assert seen_tokens[-1] != tok_multi
+
+    monkeypatch.setattr(
+        toy_mod.ToyProgram,
+        "bind",
+        lambda self, kv: {
+            "num_kv_blocks": 64,
+            "kv_pool_blocks": (64, 32),
+            "max_pages_per_seq": 32,
+        },
+    )
+    drv.bind_and_warmup(runner)
+    assert seen_tokens[-1] != tok_multi
+
 
 def test_kernel_mesh_step_routing_agrees_across_peers(
     toy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Under `DOMAIN_KERNEL_MESH`, every step participates in `agree_on_decline`
-    so a local `suppressed`/ineligible rank or peer decline forces fallback."""
+    so a local `suppressed`/ineligible rank or peer decline forces fallback, and
+    rank-local `ab_calibrator` is disabled so it cannot split ranks."""
     import numpy as np
 
     _fwd_ctx(monkeypatch)
@@ -899,9 +939,10 @@ def test_kernel_mesh_step_routing_agrees_across_peers(
     monkeypatch.setattr(agreement_mod, "_all_reduce_max", g.all_reduce_max)
     monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
 
-    runner = testing.fake_runner(megakernel={"plugin": "toy_mk_plugin"})
+    runner = testing.fake_runner(megakernel={"plugin": "toy_mk_plugin", "ab": True})
     drv = driver_mod.ProgramDriver.maybe_create(runner)
     assert isinstance(drv, driver_mod.ProgramDriver)
+    assert not drv.ab_calibrator.enabled
     runner._megakernel = drv
     drv.bind_and_warmup(runner)
     ids = torch.arange(3, dtype=torch.int32)
@@ -909,6 +950,16 @@ def test_kernel_mesh_step_routing_agrees_across_peers(
     # All peers eligible and matching bucket token -> hits megakernel.
     hit, out = drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
     assert hit and torch.equal(out, ids.float() * 2.0 + 4)
+
+    # Even if ab_calibrator is flipped on externally, _route_kernel_mesh never
+    # alternates rank-locally post-agreement.
+    drv.ab_calibrator.enabled = True
+    for _ in range(3):
+        hit_ab, _ = drv.try_forward(runner, StepContext(ids, torch.zeros(3)))
+        assert hit_ab
+    assert drv.step_mix_tracker.counts["mk_t1_b4"] == 4
+    assert "mk_t1_b4_ab_stock" not in drv.step_mix_tracker.counts
+    drv.ab_calibrator.enabled = False
 
     # Peer declines locally (`stock_prefill`) -> fallback and record peer vote.
     g.peer_votes = [stepping._STEP_VOTE_CODES.index("stock_prefill") + 1]

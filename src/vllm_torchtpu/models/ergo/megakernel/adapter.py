@@ -425,6 +425,9 @@ class ErgoMonoProgram:
         self._max_pages: int = 1
         self._warmed_buckets: set[tuple[int, int]] = set()
         self._last_q_lens: tuple[int, ...] = ()
+        self._idle_step_cache: dict[
+            tuple[int, int, int, str, int], tuple[torch.Tensor, ...]
+        ] = {}
 
     def build_mesh(self, view: Any, fallback_mesh: Any = None) -> Mesh:
         """Build the 2D `("dp", "tp")` mesh for `DOMAIN_KERNEL_MESH`."""
@@ -728,9 +731,11 @@ class ErgoMonoProgram:
         self._gl_layer_name = gl_name
         self._max_pages = max(1, int(view.max_pages_per_seq))
         self._warmed_buckets.clear()
+        self._idle_step_cache.clear()
         return {
             "num_layers": len(layer_pool),
             "num_kv_pools": len(unique_pools),
+            "kv_pool_blocks": tuple(int(p.shape[0]) for p in unique_pools),
             "num_kv_blocks": int(unique_pools[0].shape[0]),
             "page_size": self._page_size,
             "max_pages_per_seq": self._max_pages,
@@ -1019,6 +1024,26 @@ class ErgoMonoProgram:
             bucket_rows,
         )
 
+    def _mask_outputs(
+        self,
+        hidden_mr: torch.Tensor,
+        aux_mr: torch.Tensor,
+        rev_idx: torch.Tensor,
+        rev_mask: torch.Tensor,
+    ) -> Any:
+        hidden_out = torch.where(
+            rev_mask[:, None], torch.index_select(hidden_mr, 0, rev_idx), 0
+        )
+        if not self._cfg.aux_layers:
+            return hidden_out
+        n_aux = len(self._cfg.aux_layers)
+        a_out = torch.where(
+            rev_mask[None, :, None],
+            torch.index_select(aux_mr[:n_aux], 1, rev_idx),
+            0,
+        )
+        return hidden_out, [a_out[i] for i in range(n_aux)]
+
     def forward(self, decision: StepDecision | None, ctx: Any, fwd: Any) -> Any:
         if decision is None or not decision.eligible:
             raise RuntimeError(
@@ -1030,74 +1055,85 @@ class ErgoMonoProgram:
         mr = round_up(decision.bucket_t, 8)
         dev = ctx.input_ids.device
         if decision.num_reqs == 0:
-            tok_in = torch.zeros((mr,), dtype=torch.int32, device=dev)
-            pos_in = torch.full((mr,), -1, dtype=torch.int32, device=dev)
-            gather_idx = torch.zeros((mr,), dtype=torch.int32, device=dev)
-            valid_mask = torch.zeros((mr,), dtype=torch.bool, device=dev)
-            pt_swa = torch.zeros(
-                (max_reqs, self._max_pages), dtype=torch.int32, device=dev
+            out_rows = (
+                fwd.num_tokens
+                if fwd.num_tokens is not None
+                else int(ctx.input_ids.shape[0])
             )
-            pt_gl = torch.zeros(
-                (max_reqs, self._max_pages), dtype=torch.int32, device=dev
-            )
-            active_slots: list[int] = []
-            flat_off = 0
-        else:
-            q_lens = self._last_q_lens
-            if len(q_lens) != decision.num_reqs:
-                _n, _s, q_vals, _p = self._host_batch_info(fwd)
-                assert q_vals is not None
-                q_lens = tuple(
-                    q_vals[i + 1] - q_vals[i] for i in range(decision.num_reqs)
+            cache_key = (max_reqs, mr, out_rows, str(dev), self._max_pages)
+            cached = self._idle_step_cache.get(cache_key)
+            if cached is None:
+                cached = (
+                    torch.zeros((mr,), dtype=torch.int32).to(dev),
+                    torch.full((mr,), -1, dtype=torch.int32).to(dev),
+                    torch.zeros((mr,), dtype=torch.int32).to(dev),
+                    torch.zeros((mr,), dtype=torch.bool).to(dev),
+                    torch.zeros((max_reqs, self._max_pages), dtype=torch.int32).to(dev),
+                    torch.zeros((max_reqs, self._max_pages), dtype=torch.int32).to(dev),
+                    torch.zeros((out_rows,), dtype=torch.int64).to(dev),
+                    torch.zeros((out_rows,), dtype=torch.bool).to(dev),
                 )
-
-            gather_list = [0] * mr
-            valid_list = [False] * mr
-            active_slots = []
-            flat_off = 0
-            for b_idx, q_len in enumerate(q_lens):
-                r0 = b_idx * self._t_tok
-                for t in range(q_len):
-                    slot = r0 + t
-                    gather_list[slot] = flat_off + t
-                    valid_list[slot] = True
-                    active_slots.append(slot)
-                flat_off += q_len
-
-            tok_in = _pad_or_slice_1d(ctx.input_ids, mr)
-            pos_in = _pad_or_slice_1d(ctx.positions, mr)
-            gather_idx = torch.tensor(gather_list, dtype=torch.int32, device=dev)
-            valid_mask = torch.tensor(valid_list, dtype=torch.bool, device=dev)
-
-            assert fwd.attn_metadata is not None
-            pt_swa = _format_block_table(
-                fwd.attn_metadata[self._swa_layer_name],
-                max_reqs,
-                self._max_pages,
-                dev,
-                num_reqs=decision.num_reqs,
+                self._idle_step_cache[cache_key] = cached
+            (
+                tok_in,
+                pos_in,
+                gather_idx,
+                valid_mask,
+                pt_swa,
+                pt_gl,
+                rev_idx,
+                rev_mask,
+            ) = cached
+            hidden_mr, aux_mr = step(
+                tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl
             )
-            pt_gl = _format_block_table(
-                fwd.attn_metadata[self._gl_layer_name],
-                max_reqs,
-                self._max_pages,
-                dev,
-                num_reqs=decision.num_reqs,
-            )
+            return self._mask_outputs(hidden_mr, aux_mr, rev_idx, rev_mask)
+
+        q_lens = self._last_q_lens
+        if len(q_lens) != decision.num_reqs:
+            _n, _s, q_vals, _p = self._host_batch_info(fwd)
+            assert q_vals is not None
+            q_lens = tuple(q_vals[i + 1] - q_vals[i] for i in range(decision.num_reqs))
+
+        gather_list = [0] * mr
+        valid_list = [False] * mr
+        active_slots: list[int] = []
+        flat_off = 0
+        for b_idx, q_len in enumerate(q_lens):
+            r0 = b_idx * self._t_tok
+            for t in range(q_len):
+                slot = r0 + t
+                gather_list[slot] = flat_off + t
+                valid_list[slot] = True
+                active_slots.append(slot)
+            flat_off += q_len
+
+        tok_in = _pad_or_slice_1d(ctx.input_ids, mr)
+        pos_in = _pad_or_slice_1d(ctx.positions, mr)
+        gather_idx = torch.tensor(gather_list, dtype=torch.int32, device=dev)
+        valid_mask = torch.tensor(valid_list, dtype=torch.bool, device=dev)
+
+        assert fwd.attn_metadata is not None
+        pt_swa = _format_block_table(
+            fwd.attn_metadata[self._swa_layer_name],
+            max_reqs,
+            self._max_pages,
+            dev,
+            num_reqs=decision.num_reqs,
+        )
+        pt_gl = _format_block_table(
+            fwd.attn_metadata[self._gl_layer_name],
+            max_reqs,
+            self._max_pages,
+            dev,
+            num_reqs=decision.num_reqs,
+        )
 
         hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl)
 
         total_tokens = flat_off
-        out_rows = (
-            fwd.num_tokens
-            if fwd.num_tokens is not None
-            else (
-                int(ctx.input_ids.shape[0]) if decision.num_reqs == 0 else total_tokens
-            )
-        )
-        is_identity = decision.num_reqs > 0 and active_slots == list(
-            range(total_tokens)
-        )
+        out_rows = fwd.num_tokens if fwd.num_tokens is not None else total_tokens
+        is_identity = active_slots == list(range(total_tokens))
         if is_identity and total_tokens == out_rows and out_rows <= mr:
             hidden_out = hidden_mr[:out_rows]
             if self._cfg.aux_layers:
@@ -1112,20 +1148,7 @@ class ErgoMonoProgram:
         rev_valid_list = [k < total_tokens for k in range(out_rows)]
         rev_idx = torch.tensor(rev_list, dtype=torch.int64, device=dev)
         rev_mask = torch.tensor(rev_valid_list, dtype=torch.bool, device=dev)
-        hidden_out = torch.where(
-            rev_mask[:, None], torch.index_select(hidden_mr, 0, rev_idx), 0
-        )
-
-        if not self._cfg.aux_layers:
-            return hidden_out
-
-        n_aux = len(self._cfg.aux_layers)
-        a_out = torch.where(
-            rev_mask[None, :, None],
-            torch.index_select(aux_mr[:n_aux], 1, rev_idx),
-            0,
-        )
-        return hidden_out, [a_out[i] for i in range(n_aux)]
+        return self._mask_outputs(hidden_mr, aux_mr, rev_idx, rev_mask)
 
 
 def _dp_and_ep_ranks(tp_rank: int, tp_size: int) -> tuple[int, int]:
