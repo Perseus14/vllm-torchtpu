@@ -1374,7 +1374,12 @@ def test_dp4_coordinated_step_folds_agree_on_decline(
         runner.input_batch.req_ids = ["r0"]
         runner.input_batch.num_reqs = 1
         runner.input_batch.req_id_to_index = {"r0": 0}
-        runner.input_batch.block_table = [SimpleNamespace(max_num_blocks_per_req=4)]
+        runner.input_batch.block_table = SimpleNamespace(
+            block_tables=[
+                SimpleNamespace(max_num_blocks_per_req=4),
+                SimpleNamespace(max_num_blocks_per_req=4),
+            ]
+        )
 
         monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
         monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
@@ -1504,6 +1509,9 @@ def test_dp4_coordinated_step_folds_agree_on_decline(
         )
         assert hit_i and torch.equal(out_i[0], torch.zeros_like(out_i[0]))
         runner._dp_dummy_active = False
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
 
         # Case B: rank 0 prefill -> BOTH pre-agree on False / stock_prefill.
         sched_pf = SimpleNamespace(num_scheduled_tokens={"r0": 8})
@@ -1538,6 +1546,127 @@ def test_dp4_coordinated_step_folds_agree_on_decline(
         )
         assert runner._dp_step_mk_pre_decision is None
         assert idle._dp_step_mk_pre_decision is None
+        idle._megakernel = drv
+
+        # Case E: MultiGroupBlockTable with narrower SWA width (2 pages vs GL 4).
+        runner.input_batch.block_table = SimpleNamespace(
+            block_tables=[
+                SimpleNamespace(max_num_blocks_per_req=2),
+                SimpleNamespace(max_num_blocks_per_req=4),
+            ]
+        )
+        bt_swa = torch.zeros((4, 2), dtype=torch.int32)
+        bt_gl = torch.zeros((4, 4), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [1], bt_swa, bt_gl
+        )
+        runner.input_batch.num_computed_tokens_cpu[:4] = 15
+        runner.positions_np[:1] = 15
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision == (True, 4)
+        hit_e, _ = drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.full((16,), 15, dtype=torch.int32),
+            ),
+        )
+        assert hit_e
+
+        # At comp=16, SWA width=2 declines with stock_over_ctx in both paths.
+        runner.input_batch.num_computed_tokens_cpu[:4] = 16
+        runner.positions_np[:1] = 16
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision == (False, "stock_over_ctx")
+        assert idle._dp_step_mk_pre_decision == (False, "stock_over_ctx")
+        assert drv.try_forward(
+            runner,
+            StepContext(
+                torch.zeros((16,), dtype=torch.int32),
+                torch.full((16,), 16, dtype=torch.int32),
+            ),
+        ) == (False, None)
+
+        # Case F: uncertain pre-vote cases (most_model_len non-multiple,
+        # mrope_positions, num_reqs != local_max_chunk_reqs, and idle=False
+        # dummy step) return None so agree_on_decline runs cleanly.
+        runner.input_batch.num_computed_tokens_cpu[:4] = 15
+        runner.positions_np[:1] = 15
+        runner.most_model_len = 13
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision is None
+        runner.most_model_len = None
+
+        runner.mrope_positions = object()
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision is None
+        runner.mrope_positions = None
+
+        runner.input_batch.num_reqs = 2
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision is None
+        runner.input_batch.num_reqs = 1
+
+        idle._dp_dummy_active = False
+        _sync_dp(
+            (1, 1),
+            {"local_num_reqs": 1, "local_mk_scheduler_output": sched_dec},
+        )
+        assert runner._dp_step_mk_pre_decision is None
+
+        # Case G: execute_model clears _dp_step_mk_pre_decision in try/finally on error.
+        boom_runner = object.__new__(TPUModelRunner)
+        boom_runner.execute_model_state = None
+        boom_runner._adaptive_verification = None
+        boom_runner._update_states = lambda _s: None
+        boom_runner._routed_experts = None
+        boom_runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+        boom_runner._mtp_prefill_only = False
+        boom_runner.vllm_config = SimpleNamespace(
+            speculative_config=None, model_config=SimpleNamespace(hf_config=None)
+        )
+        boom_runner.speculative_config = None
+        boom_runner._kv_transfer_lifecycle = None
+        boom_runner._dp_step_mk_pre_decision = None
+        boom_runner._reorder_batch_for_rpa = lambda _s: (0, 0)
+        boom_runner._count_input_chunks = lambda _s: (1, 1)
+        boom_runner._any_decode = lambda _s: True
+        boom_runner._dp_local_prompt_logprob_rows = lambda _s: 0
+        boom_runner.requests = {}
+
+        def _set_pre(*_a: Any, **_kw: Any) -> tuple[int, int]:
+            boom_runner._dp_step_mk_pre_decision = (True, 4)
+            return 16, 1
+
+        boom_runner._dp_coordinated_step = _set_pre
+
+        def _boom(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("injected chunk error")
+
+        boom_runner._readmit_trimmed_drafts = _boom
+        fake_sched = SimpleNamespace(
+            num_scheduled_tokens={"r0": 1},
+            total_num_scheduled_tokens=1,
+            scheduled_encoder_inputs={},
+        )
+        with pytest.raises(RuntimeError, match="injected chunk error"):
+            TPUModelRunner.execute_model(boom_runner, fake_sched)
+        assert boom_runner._dp_step_mk_pre_decision is None
 
 
 def test_dp4_multidevice_program_cpu_parity_subprocess() -> None:

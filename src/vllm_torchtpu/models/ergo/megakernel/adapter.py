@@ -972,9 +972,14 @@ class ErgoMonoProgram:
         scheduler_output: Any,
         local_num_chunks: int,
         local_max_chunk_reqs: int,
-    ) -> EligibilityResult | None:
+    ) -> EligibilityResult | bool | None:
         """Check DP single-chunk megakernel eligibility prior to
-        `_dp_coordinated_step` (`None` means locally eligible)."""
+        `_dp_coordinated_step`.
+
+        Returns ``None`` when provably locally eligible, an ``EligibilityResult``
+        when definitely declining, or ``False`` when pre-`_prepare_inputs` state is
+        uncertain and callers should fall back to ``agree_on_decline``.
+        """
         if (
             getattr(runner, "supports_mm_inputs", False)
             or not getattr(runner, "_pp_is_first", True)
@@ -982,8 +987,10 @@ class ErgoMonoProgram:
             or getattr(runner, "_adaptive_verification", None) is not None
         ):
             return EligibilityResult(False, "stock_early", "")
+        if getattr(runner, "mrope_positions", None) is not None:
+            return False
         if scheduler_output is None:
-            return None
+            return None if getattr(runner, "_dp_dummy_active", False) else False
         if local_num_chunks != 1:
             code = "stock_over_batch" if local_num_chunks > 1 else "stock_n0"
             return EligibilityResult(False, code, "")
@@ -1006,16 +1013,26 @@ class ErgoMonoProgram:
             or num_reqs <= 0
         ):
             return EligibilityResult(False, "stock_no_qsl", "")
+        if num_reqs != local_max_chunk_reqs:
+            return False
+        if getattr(runner, "most_model_len", None) is not None:
+            return False
 
-        bt_list = getattr(batch, "block_table", None)
-        if isinstance(bt_list, Sequence):
-            for bt_obj in bt_list:
-                mnb = getattr(bt_obj, "max_num_blocks_per_req", None)
-                if mnb is not None and int(mnb) > self._max_pages:
-                    return EligibilityResult(False, "stock_over_ctx", "")
+        bt_raw = getattr(batch, "block_table", None)
+        bt_list = getattr(bt_raw, "block_tables", bt_raw)
+        if not isinstance(bt_list, Sequence) or not bt_list:
+            return False
+        eff_pages = self._max_pages
+        for bt_obj in bt_list:
+            mnb = getattr(bt_obj, "max_num_blocks_per_req", None)
+            if mnb is None:
+                return False
+            mnb_i = int(mnb)
+            if mnb_i > self._max_pages:
+                return EligibilityResult(False, "stock_over_ctx", "")
+            eff_pages = min(eff_pages, mnb_i)
+        max_ctx = eff_pages * self._page_size
 
-        max_q = 0
-        q_lens: list[int] = []
         for i in range(num_reqs):
             rid = req_ids[i]
             if rid is None or rid not in sched_map:
@@ -1025,21 +1042,10 @@ class ErgoMonoProgram:
                 return EligibilityResult(False, "stock_bad_qsl", "")
             if q_len > self._t_tok:
                 return EligibilityResult(False, "stock_prefill", "")
-            q_lens.append(q_len)
-            if q_len > max_q:
-                max_q = q_len
-
-        eff_pages = self._max_pages
-        most_len = getattr(runner, "most_model_len", None)
-        if most_len is not None and max_q <= int(most_len):
-            eff_pages = min(eff_pages, max(1, int(most_len) // self._page_size))
-        max_ctx = eff_pages * self._page_size
-
-        for i in range(num_reqs):
             comp = int(num_comp[i])
             if comp < int(num_prompt[i]):
                 return EligibilityResult(False, "stock_prefill", "")
-            if comp + q_lens[i] - 1 >= max_ctx:
+            if comp + q_len - 1 >= max_ctx:
                 return EligibilityResult(False, "stock_over_ctx", "")
         return None
 

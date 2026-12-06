@@ -264,6 +264,8 @@ class StepRouting:
             getattr(self, "_domain", DOMAIN_TP) != DOMAIN_KERNEL_MESH
         ):
             return False, 0
+        if getattr(runner, "mrope_positions", None) is not None:
+            return False, 0
         pre_fn = getattr(self.program, "pre_decide_dp", None)
         if not callable(pre_fn):
             return False, 0
@@ -274,9 +276,12 @@ class StepRouting:
         ):
             decline = EligibilityResult(False, "stock_early", "")
         else:
-            decline = pre_fn(
+            res = pre_fn(
                 runner, scheduler_output, local_num_chunks, local_max_chunk_reqs
             )
+            if res is False:
+                return False, 0
+            decline = res
         return True, vote_code_for_decline(decline, _STEP_VOTE_CODES)
 
     def dp_step_pre_resolve(

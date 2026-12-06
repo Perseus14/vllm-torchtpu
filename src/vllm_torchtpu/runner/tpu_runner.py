@@ -4593,451 +4593,467 @@ class TPUModelRunner(GPUModelRunner):
             local_running_reqs=len(self.requests),
             local_mk_scheduler_output=scheduler_output,
         )
-        self._dp_step_num_chunks = target_num_chunks
-        readmitted = self._readmit_trimmed_drafts(
-            scheduler_output, local_num_chunks, target_num_chunks
-        )
-        if readmitted is not None:
-            scheduler_output, num_decode_reqs, num_windowed_reqs = readmitted
-        if self._pp_handoff is not None and not self._pp_is_first:
-            # Post this step's receives first, so the previous stage can send
-            # while this one prepares its inputs.
-            self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
-
-        # Run the multimodal (vision) encoder. vLLM's base
-        # GPUModelRunner.execute_model does this; our override must do it
-        # explicitly, otherwise the encoder never runs, image placeholder
-        # tokens get plain text embeddings, and the model produces garbage.
-        if self.supports_mm_inputs and self._pp_is_first:
-            if self._dp_lockstep_enabled():
-                self._execute_dp_mm_encoder(scheduler_output)
-            else:
-                has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
-                if has_encoder_inputs:
-                    synchronize_tensors()
-                self._execute_mm_encoder(scheduler_output)
-                if has_encoder_inputs:
-                    synchronize_tensors()
-
-        # Profile the current batch composition (prefill vs decode) if phased profiling
-        # is enabled.
-        batch_composition_stats = None
-        if self.phase_based_profiler:
-            self.batch_counter += 1
-            if self.pcp_manager is not None:
-                padded_total_tokens = self.pcp_manager.padded_num_tokens(
-                    runner=self,
-                    scheduler_output=scheduler_output,
-                )
-            else:
-                padded_total_tokens = _get_padded_token_len(
-                    self.num_tokens_paddings,
-                    scheduler_output.total_num_scheduled_tokens,
-                )
-            batch_composition_stats = runner_utils.get_batch_composition_stats(
-                batch_id=self.batch_counter,
-                input_batch=self.input_batch,
-                total_num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens,
-                num_reqs=self.input_batch.num_reqs,
-                padded_total_num_scheduled_tokens=padded_total_tokens,
-                scheduler_output=scheduler_output,
+        try:
+            self._dp_step_num_chunks = target_num_chunks
+            readmitted = self._readmit_trimmed_drafts(
+                scheduler_output, local_num_chunks, target_num_chunks
             )
-            self.phase_based_profiler.step(batch_composition_stats)
+            if readmitted is not None:
+                scheduler_output, num_decode_reqs, num_windowed_reqs = readmitted
+            if self._pp_handoff is not None and not self._pp_is_first:
+                # Post this step's receives first, so the previous stage can send
+                # while this one prepares its inputs.
+                self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
 
-        # Gather mm embeddings AFTER reordering so the mask order matches the
-        # request order used by the chunk loop below. is_mm_embed_full spans
-        # all scheduled tokens (req order); mm_embeds_flat is the concatenated
-        # image embeddings. We slice both per request-chunk inside the loop.
-        mm_embeds_flat = None
-        is_mm_embed_full = None
-        mm_tok_cumsum = None
-        mm_cumsum_np = None
-        if self.supports_mm_inputs and self._pp_is_first:
-            mm_embeds_list, is_mm_embed_full = self._gather_mm_embeddings(
-                scheduler_output
-            )
-            if mm_embeds_list:
-                mm_embeds_flat = torch.cat(mm_embeds_list)
-            req_tok = np.array(
-                [
-                    scheduler_output.num_scheduled_tokens[r]
-                    for r in self.input_batch.req_ids
-                ],
-                dtype=np.int64,
-            )
-            mm_tok_cumsum = np.concatenate([[0], np.cumsum(req_tok)])
-            # Per-token MM offsets on the host so the chunk loop can slice
-            # mm_embeds without any device syncs -- mirrors the GPU runner,
-            # which passes the full mask to embed_input_ids and lets
-            # masked_scatter place the embeds (no manual counting).
-            if mm_embeds_flat is not None:
-                mm_cumsum_np = np.concatenate(
-                    [[0], np.cumsum(is_mm_embed_full.cpu().numpy())]
-                )
+            # Run the multimodal (vision) encoder. vLLM's base
+            # GPUModelRunner.execute_model does this; our override must do it
+            # explicitly, otherwise the encoder never runs, image placeholder
+            # tokens get plain text embeddings, and the model produces garbage.
+            if self.supports_mm_inputs and self._pp_is_first:
+                if self._dp_lockstep_enabled():
+                    self._execute_dp_mm_encoder(scheduler_output)
+                else:
+                    has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
+                    if has_encoder_inputs:
+                        synchronize_tensors()
+                    self._execute_mm_encoder(scheduler_output)
+                    if has_encoder_inputs:
+                        synchronize_tensors()
 
-        start_index = 0
-        chunk_index = 0
-        logits_list = []
-        pooler_output_list = []
-        num_reqs_list = []
-        spec_decode_metadata_list = []
-        mamba_state_indices_list: list[list[torch.Tensor] | None] = []
-        mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = []
-        draft_chunks: list[DraftChunkInputs] = []
-        prompt_logprobs_chunks: list[
-            tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
-        ] = []
-        is_draft_model = self._is_async_drafter
-        top_tokens = self._greedy_top_tokens_this_step()
-        can_use_distributed = (
-            not top_tokens and self._distributed_sampling_step_eligible()
-        )
-        distributed_sampling_modes: list[
-            distributed_sampling_ops.DistributedSamplingMode | None
-        ] = []
-
-        # NOTE: setup current batch's metadata for kv connector.
-        # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
-        with set_forward_context(None, self.vllm_config):
-            # Raiden overlap: block the worker main thread on the KV load only
-            # in inline mode. In the default async mode the load (network pull
-            # + DMA H2D into the cache) runs entirely on the Raiden C++
-            # threads while this step's forward computes; the request stays in
-            # WAITING_FOR_REMOTE_KVS until every rank reports done_recving.
-            raiden_inline = dist_utils.get_raiden_inline_load()
-            self.maybe_setup_kv_connector(
-                scheduler_output,
-                wait_for_completion=raiden_inline,
-                report_completion=not raiden_inline,
-            )
-
-        nan_check = (
-            begin_kv_save_nan_check(get_kv_transfer_group())
-            if has_kv_transfer_group()
-            else None
-        )
-        while chunk_index < target_num_chunks:
-            if start_index >= self.input_batch.num_reqs:
-                assert self._dp_target_bucket is not None
-                self._run_dp_dummy_chunk(self._dp_target_bucket)
-                chunk_index += 1
-                continue
-
-            (
-                attn_metadata,
-                logits_indices,
-                padded_num_reqs,
-                num_reqs,
-                end_index,
-                cur_input_indices,
-                pre_next_tokens_indices,
-                spec_decode_metadata,
-                request_major_input_ids,
-                draft_sequence_layout_plan,
-            ) = self._prepare_inputs(
-                scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
-            )
-
-            # Seed newly-advanced mamba state blocks before the forward reads
-            # them (chunk boundaries, decode crossings, prefix-cache resumes).
-            self._flush_mamba_state_seed_copies()
-
-            # A recycled slot/block still carries the previous request's read
-            # offset; clear it before this chunk's forward gathers it.
-            self._reset_read_offsets_for_new_requests(start_index, num_reqs)
-
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
-            )
-            # Async spec: the drafts the target verifies live in the substituted
-            # input_ids (host input_ids_cpu holds placeholders), so re-source the
-            # rejection sampler's draft_token_ids from the device.
-            if (
-                self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    extract_draft_token_ids,
-                )
-
-                spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
-            elif (
-                spec_decode_metadata is not None
-                and spec_decode_metadata.draft_token_ids is None
-            ):
-                # Nothing substituted this chunk, so the host drafts are real.
-                spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
-                )
-            draft_input_ids_src = input_ids
-
-            # Slice the per-chunk multimodal mask/embeddings (the chunk
-            # covers requests [start_index, end_index) in req order). Offsets
-            # come from the host-side cumsum, so no per-chunk device sync.
-            chunk_mm_inputs = None
-            if is_mm_embed_full is not None:
-                assert mm_tok_cumsum is not None
-                tok_start = int(mm_tok_cumsum[start_index])
-                tok_end = int(mm_tok_cumsum[end_index])
-                is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
-                if mm_cumsum_np is not None:
-                    assert mm_embeds_flat is not None
-                    mm_start = int(mm_cumsum_np[tok_start])
-                    mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
-                    chunk_embeds = (
-                        [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
-                        if mm_cnt > 0
-                        else []
+            # Profile the current batch composition (prefill vs decode) if phased
+            # profiling is enabled.
+            batch_composition_stats = None
+            if self.phase_based_profiler:
+                self.batch_counter += 1
+                if self.pcp_manager is not None:
+                    padded_total_tokens = self.pcp_manager.padded_num_tokens(
+                        runner=self,
+                        scheduler_output=scheduler_output,
                     )
                 else:
-                    chunk_embeds = []
-                chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
-
-            self._record_input_staging_fence()
-            if self._pp_is_first:
-                input_ids, inputs_embeds = self._get_model_inputs(
-                    input_ids, chunk_mm_inputs
-                )
-            else:
-                # Later stages start from the previous stage's hidden
-                # states; the token ids only size the forward.
-                inputs_embeds = None
-            # Run the decoder
-            # set_forward_context: vLLM's native context for attention metadata
-            # set_vllm_model_wrapper_context: TPU-specific context for mesh info
-            # For multimodal models _get_model_inputs returns input_ids=None
-            # and packs the tokens into inputs_embeds; use whichever exists.
-            sizing_input = input_ids if input_ids is not None else inputs_embeds
-            assert sizing_input is not None
-            num_tokens_padded = sizing_input.shape[0]
-            self._token_padding_update(num_tokens_padded)
-            intermediate_tensors = None
-            if self._pp_handoff is not None:
-                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
-                self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
-
-            trace_kwargs: dict[str, Any] = {}
-            if TraceAnnotation.is_enabled():
-                trace_kwargs.update(
-                    extract_request_ids_for_tracing(
-                        self.input_batch.req_ids, start_index, num_reqs
+                    padded_total_tokens = _get_padded_token_len(
+                        self.num_tokens_paddings,
+                        scheduler_output.total_num_scheduled_tokens,
                     )
+                batch_composition_stats = runner_utils.get_batch_composition_stats(
+                    batch_id=self.batch_counter,
+                    input_batch=self.input_batch,
+                    total_num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens,
+                    num_reqs=self.input_batch.num_reqs,
+                    padded_total_num_scheduled_tokens=padded_total_tokens,
+                    scheduler_output=scheduler_output,
                 )
-                trace_kwargs.update(
-                    extract_kv_lens_for_tracing(
-                        self.input_batch.num_computed_tokens_cpu, start_index, num_reqs
-                    )
-                )
+                self.phase_based_profiler.step(batch_composition_stats)
 
-            if self.phase_based_profiler and batch_composition_stats is not None:
-                stats_map = {
-                    "num_prefill_tokens": "num_prefill_tokens",
-                    "num_decode_tokens": "num_decode_tokens",
-                    "phase": "phase",
-                    "batch_id": "batch_id",
-                    "total_num_scheduled_tokens": "total_num_scheduled_tokens",
-                    "padded_total_num_scheduled_tokens": "padded_total_num_scheduled_tokens",  # noqa: E501
-                    "min_kv_len": "min_kv_length",
-                }
-                for src_key, target_key in stats_map.items():
-                    trace_kwargs[target_key] = batch_composition_stats.get(
-                        src_key, "UNKNOWN" if src_key == "phase" else 0
+            # Gather mm embeddings AFTER reordering so the mask order matches the
+            # request order used by the chunk loop below. is_mm_embed_full spans
+            # all scheduled tokens (req order); mm_embeds_flat is the concatenated
+            # image embeddings. We slice both per request-chunk inside the loop.
+            mm_embeds_flat = None
+            is_mm_embed_full = None
+            mm_tok_cumsum = None
+            mm_cumsum_np = None
+            if self.supports_mm_inputs and self._pp_is_first:
+                mm_embeds_list, is_mm_embed_full = self._gather_mm_embeddings(
+                    scheduler_output
+                )
+                if mm_embeds_list:
+                    mm_embeds_flat = torch.cat(mm_embeds_list)
+                req_tok = np.array(
+                    [
+                        scheduler_output.num_scheduled_tokens[r]
+                        for r in self.input_batch.req_ids
+                    ],
+                    dtype=np.int64,
+                )
+                mm_tok_cumsum = np.concatenate([[0], np.cumsum(req_tok)])
+                # Per-token MM offsets on the host so the chunk loop can slice
+                # mm_embeds without any device syncs -- mirrors the GPU runner,
+                # which passes the full mask to embed_input_ids and lets
+                # masked_scatter place the embeds (no manual counting).
+                if mm_embeds_flat is not None:
+                    mm_cumsum_np = np.concatenate(
+                        [[0], np.cumsum(is_mm_embed_full.cpu().numpy())]
                     )
 
-            trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
-            if "min_kv_len" in trace_kwargs:
-                trace_name += (
-                    f", kv_len min={trace_kwargs['min_kv_len']} "
-                    f"avg={trace_kwargs['avg_kv_len']} "
-                    f"max={trace_kwargs['max_kv_len']}"
-                )
-
-            with (
-                TraceAnnotation(
-                    name=trace_name,
-                    num_reqs=num_reqs,
-                    **trace_kwargs,
-                ),
-                set_forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens_padded,
-                    num_tokens_across_dp=self._dp_num_tokens_across_dp(
-                        num_tokens_padded
-                    ),
-                ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.mesh,
-                    vllm_config=self.vllm_config,
-                    kv_cache_bundle=self._kv_cache_bundle,
-                ),
-                self._stage_timing.stage("main_forward"),
-            ):
-                hidden_states, aux_hidden_states = self.forward_model(
-                    input_ids=input_ids,
-                    positions=self.position_ids,
-                    inputs_embeds=inputs_embeds,
-                    intermediate_tensors=intermediate_tensors,
-                )
-            if self._routed_experts is not None:
-                self._routed_experts.take_forward(
-                    num_tokens_padded, int(self.query_start_loc_np[num_reqs])
-                )
-
-            if nan_check is not None:
-                assert isinstance(hidden_states, (torch.Tensor, IntermediateTensors)), (
-                    "KV store NaN checking requires forward hidden states or "
-                    "intermediate tensors"
-                )
-                plan = self._last_sequence_layout_plan
-                assert plan is not None, (
-                    "A real forward chunk must have a sequence layout plan"
-                )
-                nan_check.record(
-                    hidden_states,
-                    tuple(self.input_batch.req_ids[start_index:end_index]),
-                    self.query_start_loc_np[: num_reqs + 1],
-                    plan,
-                )
-
-            if not self._pp_is_last:
-                # The next stage continues this chunk; logits and sampling
-                # happen on the last stage.
-                assert self._pp_handoff is not None
-                self._pp_handoff.end_forward(
-                    self._pp_outgoing_tensors(hidden_states.tensors, num_tokens_padded),
-                    num_tokens_padded,
-                )
-                start_index = end_index
-                chunk_index += 1
-                continue
-            if self._pp_handoff is not None:
-                self._pp_handoff.end_forward(None, num_tokens_padded)
-            # The last stage returns the final hidden states, not
-            # IntermediateTensors.
-            hidden_states = cast(torch.Tensor, hidden_states)
-
-            layout_plan = self._last_sequence_layout_plan
-            chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
-                None
+            start_index = 0
+            chunk_index = 0
+            logits_list = []
+            pooler_output_list = []
+            num_reqs_list = []
+            spec_decode_metadata_list = []
+            mamba_state_indices_list: list[list[torch.Tensor] | None] = []
+            mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = []
+            draft_chunks: list[DraftChunkInputs] = []
+            prompt_logprobs_chunks: list[
+                tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
+            ] = []
+            is_draft_model = self._is_async_drafter
+            top_tokens = self._greedy_top_tokens_this_step()
+            can_use_distributed = (
+                not top_tokens and self._distributed_sampling_step_eligible()
             )
-            if self.is_pooling_model:
-                hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
-                logits = torch.empty((0,), device=self.device)
-                pooler_output_list.append(
-                    self._pool_chunk(
-                        scheduler_output,
+            distributed_sampling_modes: list[
+                distributed_sampling_ops.DistributedSamplingMode | None
+            ] = []
+
+            # NOTE: setup current batch's metadata for kv connector.
+            # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
+            with set_forward_context(None, self.vllm_config):
+                # Raiden overlap: block the worker main thread on the KV load only
+                # in inline mode. In the default async mode the load (network pull
+                # + DMA H2D into the cache) runs entirely on the Raiden C++
+                # threads while this step's forward computes; the request stays in
+                # WAITING_FOR_REMOTE_KVS until every rank reports done_recving.
+                raiden_inline = dist_utils.get_raiden_inline_load()
+                self.maybe_setup_kv_connector(
+                    scheduler_output,
+                    wait_for_completion=raiden_inline,
+                    report_completion=not raiden_inline,
+                )
+
+            nan_check = (
+                begin_kv_save_nan_check(get_kv_transfer_group())
+                if has_kv_transfer_group()
+                else None
+            )
+            while chunk_index < target_num_chunks:
+                if start_index >= self.input_batch.num_reqs:
+                    assert self._dp_target_bucket is not None
+                    self._run_dp_dummy_chunk(self._dp_target_bucket)
+                    chunk_index += 1
+                    continue
+
+                (
+                    attn_metadata,
+                    logits_indices,
+                    padded_num_reqs,
+                    num_reqs,
+                    end_index,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
+                    spec_decode_metadata,
+                    request_major_input_ids,
+                    draft_sequence_layout_plan,
+                ) = self._prepare_inputs(
+                    scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
+                )
+
+                # Seed newly-advanced mamba state blocks before the forward reads
+                # them (chunk boundaries, decode crossings, prefix-cache resumes).
+                self._flush_mamba_state_seed_copies()
+
+                # A recycled slot/block still carries the previous request's read
+                # offset; clear it before this chunk's forward gathers it.
+                self._reset_read_offsets_for_new_requests(start_index, num_reqs)
+
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids, cur_input_indices, pre_next_tokens_indices
+                )
+                # Async spec: the drafts the target verifies live in the substituted
+                # input_ids (host input_ids_cpu holds placeholders), so re-source the
+                # rejection sampler's draft_token_ids from the device.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and spec_decode_metadata is not None
+                    and len(cur_input_indices) > 0
+                ):
+                    from vllm_torchtpu.runner.tpu_runner_async_output import (
+                        extract_draft_token_ids,
+                    )
+
+                    spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
+                        input_ids,
+                        spec_decode_metadata.final_logits_indices,
+                        spec_decode_metadata.target_logits_indices,
+                    )
+                elif (
+                    spec_decode_metadata is not None
+                    and spec_decode_metadata.draft_token_ids is None
+                ):
+                    # Nothing substituted this chunk, so the host drafts are real.
+                    spec_decode_metadata.draft_token_ids = (
+                        spec_decode_metadata.upload_deferred_draft_token_ids(
+                            self.device
+                        )
+                    )
+                draft_input_ids_src = input_ids
+
+                # Slice the per-chunk multimodal mask/embeddings (the chunk
+                # covers requests [start_index, end_index) in req order). Offsets
+                # come from the host-side cumsum, so no per-chunk device sync.
+                chunk_mm_inputs = None
+                if is_mm_embed_full is not None:
+                    assert mm_tok_cumsum is not None
+                    tok_start = int(mm_tok_cumsum[start_index])
+                    tok_end = int(mm_tok_cumsum[end_index])
+                    is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
+                    if mm_cumsum_np is not None:
+                        assert mm_embeds_flat is not None
+                        mm_start = int(mm_cumsum_np[tok_start])
+                        mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
+                        chunk_embeds = (
+                            [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
+                            if mm_cnt > 0
+                            else []
+                        )
+                    else:
+                        chunk_embeds = []
+                    chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
+
+                self._record_input_staging_fence()
+                if self._pp_is_first:
+                    input_ids, inputs_embeds = self._get_model_inputs(
+                        input_ids, chunk_mm_inputs
+                    )
+                else:
+                    # Later stages start from the previous stage's hidden
+                    # states; the token ids only size the forward.
+                    inputs_embeds = None
+                # Run the decoder
+                # set_forward_context: vLLM's native context for attention metadata
+                # set_vllm_model_wrapper_context: TPU-specific context for mesh info
+                # For multimodal models _get_model_inputs returns input_ids=None
+                # and packs the tokens into inputs_embeds; use whichever exists.
+                sizing_input = input_ids if input_ids is not None else inputs_embeds
+                assert sizing_input is not None
+                num_tokens_padded = sizing_input.shape[0]
+                self._token_padding_update(num_tokens_padded)
+                intermediate_tensors = None
+                if self._pp_handoff is not None:
+                    intermediate_tensors = self._pp_handoff.start_forward(
+                        num_tokens_padded
+                    )
+                    self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
+
+                trace_kwargs: dict[str, Any] = {}
+                if TraceAnnotation.is_enabled():
+                    trace_kwargs.update(
+                        extract_request_ids_for_tracing(
+                            self.input_batch.req_ids, start_index, num_reqs
+                        )
+                    )
+                    trace_kwargs.update(
+                        extract_kv_lens_for_tracing(
+                            self.input_batch.num_computed_tokens_cpu,
+                            start_index,
+                            num_reqs,
+                        )
+                    )
+
+                if self.phase_based_profiler and batch_composition_stats is not None:
+                    stats_map = {
+                        "num_prefill_tokens": "num_prefill_tokens",
+                        "num_decode_tokens": "num_decode_tokens",
+                        "phase": "phase",
+                        "batch_id": "batch_id",
+                        "total_num_scheduled_tokens": "total_num_scheduled_tokens",
+                        "padded_total_num_scheduled_tokens": "padded_total_num_scheduled_tokens",  # noqa: E501
+                        "min_kv_len": "min_kv_length",
+                    }
+                    for src_key, target_key in stats_map.items():
+                        trace_kwargs[target_key] = batch_composition_stats.get(
+                            src_key, "UNKNOWN" if src_key == "phase" else 0
+                        )
+
+                trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
+                if "min_kv_len" in trace_kwargs:
+                    trace_name += (
+                        f", kv_len min={trace_kwargs['min_kv_len']} "
+                        f"avg={trace_kwargs['avg_kv_len']} "
+                        f"max={trace_kwargs['max_kv_len']}"
+                    )
+
+                with (
+                    TraceAnnotation(
+                        name=trace_name,
+                        num_reqs=num_reqs,
+                        **trace_kwargs,
+                    ),
+                    set_forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=num_tokens_padded,
+                        num_tokens_across_dp=self._dp_num_tokens_across_dp(
+                            num_tokens_padded
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=self.mesh,
+                        vllm_config=self.vllm_config,
+                        kv_cache_bundle=self._kv_cache_bundle,
+                    ),
+                    self._stage_timing.stage("main_forward"),
+                ):
+                    hidden_states, aux_hidden_states = self.forward_model(
+                        input_ids=input_ids,
+                        positions=self.position_ids,
+                        inputs_embeds=inputs_embeds,
+                        intermediate_tensors=intermediate_tensors,
+                    )
+                if self._routed_experts is not None:
+                    self._routed_experts.take_forward(
+                        num_tokens_padded, int(self.query_start_loc_np[num_reqs])
+                    )
+
+                if nan_check is not None:
+                    assert isinstance(
+                        hidden_states, (torch.Tensor, IntermediateTensors)
+                    ), (
+                        "KV store NaN checking requires forward hidden states or "
+                        "intermediate tensors"
+                    )
+                    plan = self._last_sequence_layout_plan
+                    assert plan is not None, (
+                        "A real forward chunk must have a sequence layout plan"
+                    )
+                    nan_check.record(
                         hidden_states,
-                        start_index,
-                        num_reqs,
+                        tuple(self.input_batch.req_ids[start_index:end_index]),
+                        self.query_start_loc_np[: num_reqs + 1],
+                        plan,
+                    )
+
+                if not self._pp_is_last:
+                    # The next stage continues this chunk; logits and sampling
+                    # happen on the last stage.
+                    assert self._pp_handoff is not None
+                    self._pp_handoff.end_forward(
+                        self._pp_outgoing_tensors(
+                            hidden_states.tensors, num_tokens_padded
+                        ),
                         num_tokens_padded,
-                        padded_num_reqs,
-                        logits_indices,
-                        layout_plan,
                     )
-                )
-            else:
-                if can_use_distributed:
-                    chunk_dist_mode = distributed_sampling.select_chunk_mode(
-                        self.input_batch, start_index, end_index, self.vocab_size
-                    )
-                sample_hidden_states = self._maybe_select_logits_hidden_states(
-                    hidden_states, layout_plan, logits_indices
-                )
-                if sample_hidden_states is None:
+                    start_index = end_index
+                    chunk_index += 1
+                    continue
+                if self._pp_handoff is not None:
+                    self._pp_handoff.end_forward(None, num_tokens_padded)
+                # The last stage returns the final hidden states, not
+                # IntermediateTensors.
+                hidden_states = cast(torch.Tensor, hidden_states)
+
+                layout_plan = self._last_sequence_layout_plan
+                chunk_dist_mode: (
+                    distributed_sampling_ops.DistributedSamplingMode | None
+                ) = None
+                if self.is_pooling_model:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if top_tokens:
-                        logits = self.compute_selected_top_tokens(
-                            hidden_states, logits_indices
+                    logits = torch.empty((0,), device=self.device)
+                    pooler_output_list.append(
+                        self._pool_chunk(
+                            scheduler_output,
+                            hidden_states,
+                            start_index,
+                            num_reqs,
+                            num_tokens_padded,
+                            padded_num_reqs,
+                            logits_indices,
+                            layout_plan,
+                        )
+                    )
+                else:
+                    if can_use_distributed:
+                        chunk_dist_mode = distributed_sampling.select_chunk_mode(
+                            self.input_batch, start_index, end_index, self.vocab_size
+                        )
+                    sample_hidden_states = self._maybe_select_logits_hidden_states(
+                        hidden_states, layout_plan, logits_indices
+                    )
+                    if sample_hidden_states is None:
+                        hidden_states = self._finalize_hidden_states(
+                            hidden_states, layout_plan
+                        )
+                        if top_tokens:
+                            logits = self.compute_selected_top_tokens(
+                                hidden_states, logits_indices
+                            )
+                        elif chunk_dist_mode is not None:
+                            logits = self.select_sample_hidden_states(
+                                hidden_states, logits_indices
+                            )
+                        else:
+                            logits = self._logits_at_dp_vocab_rows(
+                                hidden_states, logits_indices
+                            )
+                    elif top_tokens:
+                        logits = self.compute_top_tokens_from_hidden_states(
+                            sample_hidden_states
                         )
                     elif chunk_dist_mode is not None:
-                        logits = self.select_sample_hidden_states(
-                            hidden_states, logits_indices
-                        )
+                        logits = sample_hidden_states
                     else:
-                        logits = self._logits_at_dp_vocab_rows(
-                            hidden_states, logits_indices
+                        logits = self.compute_logits_from_hidden_states(
+                            sample_hidden_states
                         )
-                elif top_tokens:
-                    logits = self.compute_top_tokens_from_hidden_states(
-                        sample_hidden_states
-                    )
-                elif chunk_dist_mode is not None:
-                    logits = sample_hidden_states
+                    if self.num_prompt_logprobs:
+                        assert isinstance(hidden_states, torch.Tensor)
+                        prompt_chunk = self._prompt_logprobs_chunk(
+                            scheduler_output, start_index, num_reqs
+                        )
+                        if prompt_chunk is not None:
+                            prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
+
+                logits_list.append(logits)
+                distributed_sampling_modes.append(chunk_dist_mode)
+                num_reqs_list.append(num_reqs)
+                spec_decode_metadata_list.append(spec_decode_metadata)
+                ctx = self._attn_metadata_builder_ctx
+                if self.mamba_slot_read_offsets is None:
+                    # No mamba layers, or no spec decoding: nothing to roll back.
+                    mamba_state_indices_list.append(None)
+                elif ctx.mamba_state_indices is not None:
+                    # Compact pool: one shared slot id per request across groups.
+                    mamba_state_indices_list.append([ctx.mamba_state_indices])
                 else:
-                    logits = self.compute_logits_from_hidden_states(
-                        sample_hidden_states
+                    # Unified pool: one state block per request per mamba group,
+                    # captured by the group builders during metadata build.
+                    mamba_state_indices_list.append(ctx.unified_mamba_state_indices)
+                mamba_boundary_plans.append(
+                    spec_boundary_state.plan_copies(
+                        self, scheduler_output, start_index, num_reqs, ctx.seq_lens
                     )
-                if self.num_prompt_logprobs:
+                )
+                if is_draft_model:
                     assert isinstance(hidden_states, torch.Tensor)
-                    prompt_chunk = self._prompt_logprobs_chunk(
-                        scheduler_output, start_index, num_reqs
+                    # Capture this chunk's draft inputs while they are valid.
+                    assert draft_sequence_layout_plan is not None, (
+                        "the PCP manager does not support speculative decoding"
                     )
-                    if prompt_chunk is not None:
-                        prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
+                    draft_chunk = DraftChunkInputs(
+                        input_ids=(
+                            request_major_input_ids
+                            if request_major_input_ids is not None
+                            else draft_input_ids_src
+                        ),
+                        position_ids=self.position_ids,
+                        query_start_loc_np=self.query_start_loc_np[
+                            : num_reqs + 1
+                        ].copy(),
+                        attn_ctx=self._attn_metadata_builder_ctx,
+                        start_index=start_index,
+                        num_reqs=num_reqs,
+                        aux_hidden_states=(
+                            aux_hidden_states if aux_hidden_states is not None else []
+                        ),
+                        hidden_states=hidden_states,
+                        draft_lengths=(
+                            spec_decode_metadata.draft_lengths
+                            if spec_decode_metadata is not None
+                            else None
+                        ),
+                        attn_metadata=attn_metadata,
+                        sequence_layout_plan=draft_sequence_layout_plan,
+                    )
+                    draft_chunks.append(draft_chunk)
 
-            logits_list.append(logits)
-            distributed_sampling_modes.append(chunk_dist_mode)
-            num_reqs_list.append(num_reqs)
-            spec_decode_metadata_list.append(spec_decode_metadata)
-            ctx = self._attn_metadata_builder_ctx
-            if self.mamba_slot_read_offsets is None:
-                # No mamba layers, or no spec decoding: nothing to roll back.
-                mamba_state_indices_list.append(None)
-            elif ctx.mamba_state_indices is not None:
-                # Compact pool: one shared slot id per request across groups.
-                mamba_state_indices_list.append([ctx.mamba_state_indices])
-            else:
-                # Unified pool: one state block per request per mamba group,
-                # captured by the group builders during metadata build.
-                mamba_state_indices_list.append(ctx.unified_mamba_state_indices)
-            mamba_boundary_plans.append(
-                spec_boundary_state.plan_copies(
-                    self, scheduler_output, start_index, num_reqs, ctx.seq_lens
-                )
-            )
-            if is_draft_model:
-                assert isinstance(hidden_states, torch.Tensor)
-                # Capture this chunk's draft inputs while they are valid.
-                assert draft_sequence_layout_plan is not None, (
-                    "the PCP manager does not support speculative decoding"
-                )
-                draft_chunk = DraftChunkInputs(
-                    input_ids=(
-                        request_major_input_ids
-                        if request_major_input_ids is not None
-                        else draft_input_ids_src
-                    ),
-                    position_ids=self.position_ids,
-                    query_start_loc_np=self.query_start_loc_np[: num_reqs + 1].copy(),
-                    attn_ctx=self._attn_metadata_builder_ctx,
-                    start_index=start_index,
-                    num_reqs=num_reqs,
-                    aux_hidden_states=(
-                        aux_hidden_states if aux_hidden_states is not None else []
-                    ),
-                    hidden_states=hidden_states,
-                    draft_lengths=(
-                        spec_decode_metadata.draft_lengths
-                        if spec_decode_metadata is not None
-                        else None
-                    ),
-                    attn_metadata=attn_metadata,
-                    sequence_layout_plan=draft_sequence_layout_plan,
-                )
-                draft_chunks.append(draft_chunk)
+                start_index = end_index
+                chunk_index += 1
 
-            start_index = end_index
-            chunk_index += 1
-
-        self._dp_step_mk_pre_decision = None
+        finally:
+            self._dp_step_mk_pre_decision = None
         if not self._pp_is_last:
             self._pp_pending_scheduler_output = scheduler_output
             self._pp_pending_kv_save_nan_check = nan_check
