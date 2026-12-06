@@ -315,6 +315,14 @@ def make_ergo_decode_step(
     v_r = cfg.vocab_size // tp
     is_mxfp4 = cfg.quantization == "mxfp4"
 
+    use_half_zg = (
+        is_dp_layout and dp_size > 1 and tp >= 2 and tp % 2 == 0 and h % 256 == 0
+    )
+    h2 = (h // 2) if use_half_zg else h
+    slot0_rs_rows = (
+        ((dp_size + 1) * mr) if (is_dp_layout and not skip_comm and tp > 1) else None
+    )
+
     ar_chunk_rows = ErgoAllReduce.default_chunk_rows(
         tp=tp,
         h=h,
@@ -334,7 +342,10 @@ def make_ergo_decode_step(
         slot1_rows=r_tok,
         h=h,
         chunk_rows=ar_chunk_rows,
+        slot0_rs_rows=slot0_rs_rows,
     )
+    s0_spec = ar_engine.slot_specs[0]
+    zw = h if (skip_comm or s0_spec.mode == "flat") else s0_spec.zw
 
     # Tile dimensions dividing their respective matrices.
     # At TP_a=8 (layout='dp4'), cap non-routed wqkv/wo/sh_* tiles at 512 for VMEM.
@@ -359,12 +370,16 @@ def make_ergo_decode_step(
         and h >= 4096
         and i_moe >= 4096
     ):
-        # Match gmm_v2 single-K contraction: up [8192, 1024] & down [4096, 2048]
-        # share exact 4 MiB packed / 8 MiB FP32-scale slot sizes.
+        # Match gmm_v2 single-K contraction (k_chunks=1); at Layout D R_h>=32
+        # use en=512 to stay comfortably within 62 MiB VMEM without split-K IMEM.
         ek_u = h
-        en_u = 1024 if i_moe % 1024 == 0 else min(i_moe, n_tile)
         ek_d = i_moe
-        en_d = 2048 if h % 2048 == 0 else min(h, n_tile)
+        if is_dp_layout and mr >= 32:
+            en_u = 512 if i_moe % 512 == 0 else min(i_moe, n_tile)
+            en_d = 512 if h % 512 == 0 else min(h, n_tile)
+        else:
+            en_u = 1024 if i_moe % 1024 == 0 else min(i_moe, n_tile)
+            en_d = 2048 if h % 2048 == 0 else min(h, n_tile)
     else:
         eff_ek_u = (
             h
@@ -490,16 +505,26 @@ def make_ergo_decode_step(
         scr_desc.extend(
             [
                 ("z_tk_send", pltpu.VMEM((mr, 128), F32)),
-                ("z_g_x_recv", pltpu.VMEM((dp_size, mr, h), BF16)),
                 ("z_g_tk_recv", pltpu.VMEM((dp_size, mr, 128), F32)),
-                ("z_rs_send", pltpu.VMEM((dp_size, mr, h), BF16)),
-                ("z_rs_recv", pltpu.VMEM((dp_size, mr, h), BF16)),
+                ("z_rs_send", pltpu.VMEM((dp_size, mr, zw), BF16)),
+                ("z_rs_recv", pltpu.VMEM((dp_size, mr, zw), BF16)),
                 ("zg_ssem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1), 2))),
                 ("zg_rsem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1), 2))),
                 ("zrs_ssem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1),))),
                 ("zrs_rsem", pltpu.SemaphoreType.DMA((max(1, dp_size - 1),))),
             ]
         )
+        if use_half_zg:
+            scr_desc.extend(
+                [
+                    ("z_x_send", pltpu.VMEM((mr, h2), BF16)),
+                    ("z_g_x_recv", pltpu.VMEM((2, dp_size, mr, h2), BF16)),
+                    ("zg_d2d_ssem", pltpu.SemaphoreType.DMA((1,))),
+                    ("zg_d2d_rsem", pltpu.SemaphoreType.DMA((1,))),
+                ]
+            )
+        else:
+            scr_desc.append(("z_g_x_recv", pltpu.VMEM((dp_size, mr, h), BF16)))
     if return_logits:
         scr_desc.append(("lg_chunk", pltpu.VMEM((mr, cn_lm), F32)))
     if use_pool_alias:
@@ -1379,32 +1404,54 @@ def make_ergo_decode_step(
         tril_bf = jnp.tril(jnp.ones((tril_dot_rows, tril_dot_rows), BF16))
         n_e_chunks = mr_e // row_chunk
 
-        def _zg_descs() -> list[Any]:
+        def _zg_x_descs() -> list[Any]:
             assert dp_idx is not None
-            descs: list[Any] = []
-            for dx in range(1, dp_size):
-                peer = (dp_idx ^ dx, me)
-                descs.append(
-                    pltpu.make_async_remote_copy(
-                        src_ref=scr["x_work"],
-                        dst_ref=scr["z_g_x_recv"].at[dp_idx],
-                        send_sem=scr["zg_ssem"].at[dx - 1, 0],
-                        recv_sem=scr["zg_rsem"].at[dx - 1, 0],
-                        device_id=peer,
-                        device_id_type=pl.DeviceIdType.MESH,
-                    )
+            if use_half_zg:
+                c_idx_z = lax.rem(me, 2)
+                src_ref = scr["z_x_send"]
+                dst_ref = scr["z_g_x_recv"].at[c_idx_z, dp_idx]
+            else:
+                src_ref = scr["x_work"]
+                dst_ref = scr["z_g_x_recv"].at[dp_idx]
+            return [
+                pltpu.make_async_remote_copy(
+                    src_ref=src_ref,
+                    dst_ref=dst_ref,
+                    send_sem=scr["zg_ssem"].at[dx - 1, 0],
+                    recv_sem=scr["zg_rsem"].at[dx - 1, 0],
+                    device_id=(dp_idx ^ dx, me),
+                    device_id_type=pl.DeviceIdType.MESH,
                 )
-                descs.append(
-                    pltpu.make_async_remote_copy(
-                        src_ref=scr["z_tk_send"],
-                        dst_ref=scr["z_g_tk_recv"].at[dp_idx],
-                        send_sem=scr["zg_ssem"].at[dx - 1, 1],
-                        recv_sem=scr["zg_rsem"].at[dx - 1, 1],
-                        device_id=peer,
-                        device_id_type=pl.DeviceIdType.MESH,
-                    )
+                for dx in range(1, dp_size)
+            ]
+
+        def _zg_tk_descs() -> list[Any]:
+            assert dp_idx is not None
+            return [
+                pltpu.make_async_remote_copy(
+                    src_ref=scr["z_tk_send"],
+                    dst_ref=scr["z_g_tk_recv"].at[dp_idx],
+                    send_sem=scr["zg_ssem"].at[dx - 1, 1],
+                    recv_sem=scr["zg_rsem"].at[dx - 1, 1],
+                    device_id=(dp_idx ^ dx, me),
+                    device_id_type=pl.DeviceIdType.MESH,
                 )
-            return descs
+                for dx in range(1, dp_size)
+            ]
+
+        def _zg_d2d_descs() -> list[Any]:
+            assert dp_idx is not None
+            c_idx_z = lax.rem(me, 2)
+            return [
+                pltpu.make_async_remote_copy(
+                    src_ref=scr["z_g_x_recv"].at[c_idx_z],
+                    dst_ref=scr["z_g_x_recv"].at[c_idx_z],
+                    send_sem=scr["zg_d2d_ssem"].at[0],
+                    recv_sem=scr["zg_d2d_rsem"].at[0],
+                    device_id=(dp_idx, me ^ 1),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            ]
 
         def _zrs_descs() -> list[Any]:
             assert dp_idx is not None
@@ -1421,11 +1468,56 @@ def make_ergo_decode_step(
             ]
 
         def _run_moe_ffn(mi: Any, slot: int) -> None:
+            if is_dp_layout and dp_size > 1 and not skip_comm:
+
+                @pl.when(mi > 0)
+                def _wait_prev_zg():
+                    for d in _zg_x_descs():
+                        d.wait_send()
+                    if use_half_zg:
+                        for d in _zg_d2d_descs():
+                            d.wait_send()
+                    for d in _zg_tk_descs():
+                        d.wait_send()
+
             sm_slot = scr["smalls"][slot]
             _rmsnorm_to_ref(scr["stream"], sm_slot[_S_FFN_NORM], scr["x_work"])
 
+            # Start half-hidden Z-gather immediately so x_work transfer overlaps
+            # router GEMM + topk Z-gather + expert priming + shared expert.
+            if is_dp_layout:
+                assert dp_idx is not None
+                if skip_comm or dp_size == 1:
+                    for d_i in range(dp_size):
+                        if use_half_zg:
+                            scr["z_g_x_recv"][0, d_i] = scr["x_work"][:, :h2]
+                            scr["z_g_x_recv"][1, d_i] = scr["x_work"][:, h2:]
+                        else:
+                            scr["z_g_x_recv"][d_i] = scr["x_work"][...]
+                else:
+                    if use_half_zg:
+                        c_idx_z = lax.rem(me, 2)
+                        h_lo = pl.multiple_of(c_idx_z * h2, h2)
+
+                        def _fill_half_x(ci: Any, _: Any) -> None:
+                            r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                            half_blk = scr["x_work"].at[
+                                pl.ds(r0_c, row_chunk), pl.ds(h_lo, h2)
+                            ][...]
+                            scr["z_x_send"].at[pl.ds(r0_c, row_chunk)][...] = half_blk
+                            scr["z_g_x_recv"].at[
+                                c_idx_z, dp_idx, pl.ds(r0_c, row_chunk)
+                            ][...] = half_blk
+                            return None
+
+                        lax.fori_loop(0, n_row_chunks, _fill_half_x, None)
+                    else:
+                        scr["z_g_x_recv"][dp_idx] = scr["x_work"][...]
+                    for d in _zg_x_descs():
+                        d.start()
+
             # 1. Router FP32 logits -> sigmoid + bias topk + normalized sqrt(8) weights.
-            # Run router (+ Layout D Z-gather) before shared expert so active local
+            # Run router (+ Layout D topk Z-gather) before shared expert so active local
             # expert DMAs can start and overlap behind the shared-expert GEMMs.
             rtr_logits = _tiled_gemm_k(
                 scr["x_work"],
@@ -1493,7 +1585,7 @@ def make_ergo_decode_step(
                 )
                 topk_w = round_bf16(topk_w)
 
-            # 1b. Layout D Z-gather: exchange [mr, h] hidden states + topk across DP.
+            # 1b. Layout D topk Z-gather (Wait only 8 KiB topk before hits_2d/priming).
             if is_dp_layout:
                 assert dp_idx is not None
 
@@ -1512,7 +1604,6 @@ def make_ergo_decode_step(
                 scr["z_tk_send"][...] = tk_pad
                 if skip_comm or dp_size == 1:
                     for d_i in range(dp_size):
-                        scr["z_g_x_recv"][d_i] = scr["x_work"][...]
                         if uniform_routing:
                             uni_d = jnp.where(
                                 rtr_live, _make_uniform_ids(d_i * mr), jnp.int32(0)
@@ -1521,12 +1612,11 @@ def make_ergo_decode_step(
                         else:
                             scr["z_g_tk_recv"][d_i] = tk_pad
                 else:
-                    scr["z_g_x_recv"][dp_idx] = scr["x_work"][...]
                     scr["z_g_tk_recv"][dp_idx] = tk_pad
-                    zg_descs = _zg_descs()
-                    for d in zg_descs:
+                    zg_tk = _zg_tk_descs()
+                    for d in zg_tk:
                         d.start()
-                    for d in zg_descs:
+                    for d in zg_tk:
                         d.wait_recv()
                 tk_all = jnp.concatenate(
                     [scr["z_g_tk_recv"][d_i] for d_i in range(dp_size)], axis=0
@@ -1769,6 +1859,17 @@ def make_ergo_decode_step(
                 out_dtype=BF16,
             )
 
+            # Finish Z-gather of x_work and D2D half-swap right before routed experts.
+            if is_dp_layout and dp_size > 1 and not skip_comm:
+                for d in _zg_x_descs():
+                    d.wait_recv()
+                if use_half_zg:
+                    d2d_descs = _zg_d2d_descs()
+                    for d in d2d_descs:
+                        d.start()
+                    for d in d2d_descs:
+                        d.wait_recv()
+
             # 4. Active EP-local routed experts with continuous ring prefetch.
             scr["routed_acc"][...] = jnp.zeros((mr_e, h), F32)
 
@@ -1904,6 +2005,22 @@ def make_ergo_decode_step(
 
             def _read_expert_x_chunk(ci: Any) -> jax.Array:
                 if is_dp_layout:
+                    if use_half_zg:
+                        if chunks_per_dp == 1:
+                            h0 = scr["z_g_x_recv"][0, ci]
+                            h1 = scr["z_g_x_recv"][1, ci]
+                            return jnp.concatenate([h0, h1], axis=1)
+                        d_i = ci // chunks_per_dp
+                        sub_off = pl.multiple_of(
+                            (ci % chunks_per_dp) * row_chunk, row_chunk
+                        )
+                        h0 = scr["z_g_x_recv"].at[0, d_i, pl.ds(sub_off, row_chunk)][
+                            ...
+                        ]
+                        h1 = scr["z_g_x_recv"].at[1, d_i, pl.ds(sub_off, row_chunk)][
+                            ...
+                        ]
+                        return jnp.concatenate([h0, h1], axis=1)
                     if chunks_per_dp == 1:
                         return scr["z_g_x_recv"][ci]
                     d_i = ci // chunks_per_dp
@@ -2300,50 +2417,28 @@ def make_ergo_decode_step(
                 def _next_lm():
                     _prefetch_lmw()
 
-            if is_dp_layout:
+            if is_dp_layout and not skip_comm:
                 assert dp_idx is not None
-                if dp_size > 1 and not skip_comm:
-                    for d in _zg_descs():
-                        d.wait_send()
+                if dp_size > 1:
 
                     @pl.when(mi > 0)
                     def _wait_prev_z_rs():
                         for d in _zrs_descs():
                             d.wait_send()
 
-                for d_i in range(dp_size):
-
-                    def _pack_rs_chunk(ci: Any, _: Any, d_i: int = d_i) -> None:
-                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                        r0_acc = pl.multiple_of(d_i * mr + ci * row_chunk, row_chunk)
-                        blk_bf = (
-                            scr["routed_acc"]
-                            .at[pl.ds(r0_acc, row_chunk)][...]
-                            .astype(BF16)
-                        )
-                        if mr == row_chunk:
-                            scr["z_rs_send"][d_i] = blk_bf
-                        else:
-                            scr["z_rs_send"].at[d_i, pl.ds(r0_c, row_chunk)][...] = (
-                                blk_bf
-                            )
-                        return None
-
-                    lax.fori_loop(0, n_row_chunks, _pack_rs_chunk, None)
-
-                if skip_comm or dp_size == 1:
-                    if mr == row_chunk:
-                        scr["x_work"][...] = scr["z_rs_send"][dp_idx]
-                    else:
-
-                        def _copy_local_rs(ci: Any, _: Any) -> None:
-                            r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                            scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = scr[
-                                "z_rs_send"
-                            ].at[dp_idx, pl.ds(r0_c, row_chunk)][...]
-                            return None
-
-                        lax.fori_loop(0, n_row_chunks, _copy_local_rs, None)
+                sh_loc = ar.reduce_scatter_to_zrs(
+                    0,
+                    scr["routed_acc"],
+                    scr["sh_part"],
+                    scr["z_rs_send"],
+                    dp_size=dp_size,
+                    mr=mr,
+                    row_chunk=row_chunk,
+                    prev_rs_full=(mi > 0),
+                    on_r0_start=_on_moe_ar,
+                )
+                if dp_size == 1:
+                    routed_loc = scr["z_rs_send"][dp_idx]
                 else:
                     scr["z_rs_recv"][dp_idx] = scr["z_rs_send"][dp_idx]
                     zrs_descs = _zrs_descs()
@@ -2351,44 +2446,52 @@ def make_ergo_decode_step(
                         d.start()
                     for d in zrs_descs:
                         d.wait_recv()
+                    acc_rt = scr["z_rs_recv"][0].astype(F32)
+                    for d_i in range(1, dp_size):
+                        acc_rt = acc_rt + scr["z_rs_recv"][d_i].astype(F32)
+                    routed_loc = acc_rt.astype(BF16)
+                comb_sum = ar.all_gather(
+                    0,
+                    jnp.concatenate([routed_loc[:r_tok], sh_loc[:r_tok]], axis=0),
+                    out_dtype=BF16,
+                )
+            else:
+                if is_dp_layout:
+                    assert dp_idx is not None
 
-                    def _sum_rs_chunk(ci: Any, _: Any) -> None:
+                    def _copy_dp_routed(ci: Any, _: Any) -> None:
                         r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                        acc_rs = jnp.zeros((row_chunk, h), F32)
-                        for d_i in range(dp_size):
-                            if mr == row_chunk:
-                                blk = scr["z_rs_recv"][d_i]
-                            else:
-                                blk = scr["z_rs_recv"].at[d_i, pl.ds(r0_c, row_chunk)][
-                                    ...
-                                ]
-                            acc_rs = acc_rs + blk.astype(F32)
-                        scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = acc_rs.astype(
-                            BF16
+                        r0_acc = pl.multiple_of(dp_idx * mr + ci * row_chunk, row_chunk)
+                        scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = (
+                            scr["routed_acc"]
+                            .at[pl.ds(r0_acc, row_chunk)][...]
+                            .astype(BF16)
                         )
                         return None
 
-                    lax.fori_loop(0, n_row_chunks, _sum_rs_chunk, None)
-            else:
+                    lax.fori_loop(0, n_row_chunks, _copy_dp_routed, None)
+                else:
 
-                def _round_routed_to_xwork(ci: Any, _: Any) -> None:
-                    r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                    scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = (
-                        scr["routed_acc"].at[pl.ds(r0_c, row_chunk)][...].astype(BF16)
-                    )
-                    return None
+                    def _round_routed_to_xwork(ci: Any, _: Any) -> None:
+                        r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                        scr["x_work"].at[pl.ds(r0_c, row_chunk)][...] = (
+                            scr["routed_acc"]
+                            .at[pl.ds(r0_c, row_chunk)][...]
+                            .astype(BF16)
+                        )
+                        return None
 
-                lax.fori_loop(0, n_row_chunks, _round_routed_to_xwork, None)
+                    lax.fori_loop(0, n_row_chunks, _round_routed_to_xwork, None)
 
-            comb_sum = ar.allreduce(
-                0,
-                jnp.concatenate(
-                    [scr["x_work"][:r_tok], scr["sh_part"][:r_tok]], axis=0
-                ),
-                jnp.bool_(False),
-                on_r0_start=_on_moe_ar,
-                out_dtype=BF16,
-            )
+                comb_sum = ar.allreduce(
+                    0,
+                    jnp.concatenate(
+                        [scr["x_work"][:r_tok], scr["sh_part"][:r_tok]], axis=0
+                    ),
+                    jnp.bool_(False),
+                    on_r0_start=_on_moe_ar,
+                    out_dtype=BF16,
+                )
             scr["x_work"][...] = _pad_live_rows(comb_sum[:r_tok])
             scr["sh_part"][...] = _pad_live_rows(comb_sum[r_tok : 2 * r_tok])
             _apply_moe_post_ar_residual(
@@ -2493,9 +2596,20 @@ def make_ergo_decode_step(
             ).wait()
 
         if is_dp_layout and l_moe > 0 and dp_size > 1 and not skip_comm:
+            for d in _zg_x_descs():
+                d.wait_send()
+            if use_half_zg:
+                for d in _zg_d2d_descs():
+                    d.wait_send()
+            for d in _zg_tk_descs():
+                d.wait_send()
             for d in _zrs_descs():
                 d.wait_send()
-        ar.drain_sends()
+        ar.drain_sends(
+            rs_full_slots={0}
+            if (is_dp_layout and l_moe > 0 and not skip_comm and tp > 1)
+            else None
+        )
 
         # Final RMSNorm + LM Head + greedy argmax across vocab shards.
         pltpu.make_async_copy(w["fnorm"], scr["fnorm_b"], scr["fn_sem"].at[3]).wait()

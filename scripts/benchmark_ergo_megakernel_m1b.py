@@ -1948,7 +1948,11 @@ def _parse_row_buckets(
 
 
 def _tiles_for_mr(
-    cfg: ErgoMegakernelConfig, mr: int, args: argparse.Namespace
+    cfg: ErgoMegakernelConfig,
+    mr: int,
+    args: argparse.Namespace,
+    *,
+    dp_size: int = 1,
 ) -> dict[str, int | None]:
     """Select minimal VMEM tile parameters that fit `mr` within 62 MiB."""
     base_k = min(args.k_tile, cfg.hidden_size, cfg.moe_intermediate_size)
@@ -1967,7 +1971,15 @@ def _tiles_for_mr(
         and args.expert_k_tile is None
         and args.expert_n_tile is None
     ):
-        if mr >= 64:
+        if dp_size > 1:
+            # Layout D scales non-expert buffers by host mr (not dp_size * mr),
+            # keeping full-K k_chunks=1 to avoid split-K IMEM DMA thrash.
+            if mr >= 32:
+                tiles["expert_n_tile"] = 512
+                tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
+            elif mr * dp_size >= 32:
+                tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
+        elif mr >= 64:
             tiles["expert_k_tile"] = 4096
             tiles["expert_n_tile"] = 512
             tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
@@ -2094,7 +2106,7 @@ def main(argv: list[str] | None = None) -> int:
         pfx = f"{tag_prefix} " if tag_prefix else ""
         for label, max_reqs, rows in buckets:
             mr = max(8, max_reqs * 4)
-            tiles = _tiles_for_mr(cfg, mr * dp_size, args)
+            tiles = _tiles_for_mr(cfg, mr, args, dp_size=dp_size)
             step_fn = make_ergo_decode_step(
                 mesh,
                 cfg,
@@ -2202,7 +2214,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     compiled_r4_sanity: Any = None
     if need_sanity:
-        tiles_r4 = _tiles_for_mr(cfg, 8 * dp_size, args)
+        tiles_r4 = _tiles_for_mr(cfg, 8, args, dp_size=dp_size)
         sanity_step_fn = make_ergo_decode_step(
             mesh,
             cfg,

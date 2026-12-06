@@ -1078,7 +1078,7 @@ def _inproc_tp16_collectives_modes_and_races() -> None:
 
 
 def _inproc_tp8_collectives_and_skip_comm() -> None:
-    """Verify TP8 `hier_group8` (2-round), `hier6` (`nh=1`), and `skip_comm`."""
+    """Verify TP8 `hier_group8`, `hier6` (`nh=1` + split RS/AG), and `skip_comm`."""
     _run_collective_suite(
         8,
         [
@@ -1087,6 +1087,136 @@ def _inproc_tp8_collectives_and_skip_comm() -> None:
             ("hier_group8", 8, 4, 2, 2048, True),
         ],
     )
+
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
+
+    tp, dp_size, mr, row_chunk, h = 8, 4, 16, 8, 1024
+    rs_rows = (dp_size + 1) * mr
+    ar_engine = ErgoAllReduce(
+        tp=tp,
+        comm_mode="auto",
+        slot0_rows=2 * mr,
+        slot1_rows=mr,
+        h=h,
+        slot0_rs_rows=rs_rows,
+    )
+    sp0 = ar_engine.slot_specs[0]
+    assert sp0.mode == "hier6"
+    assert sp0.rs_rows == rs_rows
+    assert sp0.zw == h // tp
+    mesh = make_ergo_tp_mesh(jax.devices("cpu"))
+    sp_tp = jax.sharding.NamedSharding(mesh, P("tp"))
+    rng = np.random.default_rng(71)
+    emb_np = rng.normal(0.0, 0.25, (tp, 2 * mr, h)).astype(np.float32)
+    attn_np = rng.normal(0.0, 0.25, (tp, mr, h)).astype(np.float32)
+    rt_np = rng.normal(0.0, 0.25, (tp, dp_size * mr, h)).astype(np.float32)
+    sh_np = rng.normal(0.0, 0.25, (tp, mr, h)).astype(np.float32)
+
+    scr_specs = [
+        ("z_out", pltpu.VMEM((dp_size, mr, sp0.zw), jnp.bfloat16)),
+        *ar_engine.scratch_specs(),
+    ]
+    scr_names = [n for n, _ in scr_specs]
+    scr_shapes = [s for _, s in scr_specs]
+    interp = pltpu.InterpretParams(detect_races=True)
+
+    def _body(emb_ref, att_ref, rt_ref, sh_ref, o_emb, o_ag0, o_ag1, *scr_refs):
+        scr = dict(zip(scr_names, scr_refs))
+        me = lax.axis_index("tp")
+        barrier = pltpu.get_barrier_semaphore()
+        for off in range(1, tp):
+            pl.semaphore_signal(
+                barrier,
+                1,
+                device_id=(me ^ off,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, tp - 1)
+        ar = ar_engine.bind(scr, me)
+        o_emb[...] = ar.allreduce(0, emb_ref[...], jnp.bool_(True))
+
+        def _step(si: Any, carry: tuple[Any, Any]) -> tuple[Any, Any]:
+            _ = ar.allreduce(1, att_ref[...], si == 0)
+            sh_loc = ar.reduce_scatter_to_zrs(
+                0,
+                rt_ref,
+                sh_ref,
+                scr["z_out"],
+                dp_size=dp_size,
+                mr=mr,
+                row_chunk=row_chunk,
+                prev_rs_full=(si > 0),
+            )
+            rt_d1 = scr["z_out"][1]
+            ag = ar.all_gather(
+                0, jnp.concatenate([rt_d1, sh_loc], axis=0), out_dtype=jnp.bfloat16
+            ).astype(jnp.float32)
+            return jnp.where(si == 0, ag, carry[0]), jnp.where(si == 1, ag, carry[1])
+
+        ag0, ag1 = lax.fori_loop(
+            0,
+            2,
+            _step,
+            (
+                jnp.zeros((2 * mr, h), jnp.float32),
+                jnp.zeros((2 * mr, h), jnp.float32),
+            ),
+        )
+        o_ag0[...] = ag0
+        o_ag1[...] = ag1
+        ar.drain_sends(rs_full_slots={0})
+
+    def _per_rank(a_e, a_a, a_r, a_s):
+        call = pl.pallas_call(
+            _body,
+            out_shape=(
+                jax.ShapeDtypeStruct((2 * mr, h), jnp.float32),
+                jax.ShapeDtypeStruct((2 * mr, h), jnp.float32),
+                jax.ShapeDtypeStruct((2 * mr, h), jnp.float32),
+            ),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(4)],
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(3)],
+            scratch_shapes=scr_shapes,
+            compiler_params=pltpu.CompilerParams(collective_id=0),
+            interpret=interp,
+        )
+        r0, r1, r2 = call(a_e[0], a_a[0], a_r[0], a_s[0])
+        return r0[None], r1[None], r2[None]
+
+    fn = jax.jit(
+        jax.shard_map(
+            _per_rank,
+            mesh=mesh,
+            in_specs=(P("tp"), P("tp"), P("tp"), P("tp")),
+            out_specs=(P("tp"), P("tp"), P("tp")),
+            check_vma=False,
+        )
+    )
+    o_e, o_0, o_1 = fn(
+        jax.device_put(jnp.asarray(emb_np), sp_tp),
+        jax.device_put(jnp.asarray(attn_np), sp_tp),
+        jax.device_put(jnp.asarray(rt_np), sp_tp),
+        jax.device_put(jnp.asarray(sh_np), sp_tp),
+    )
+    jax.block_until_ready((o_e, o_0, o_1))
+    assert ipc.races is not None and not ipc.races.races_found
+    ref_emb = np.sum(emb_np.astype(np.float32), axis=0)
+    ref_ag = np.concatenate(
+        [
+            np.sum(rt_np[:, mr : 2 * mr, :], axis=0),
+            np.sum(sh_np, axis=0),
+        ],
+        axis=0,
+    )
+    for r in range(tp):
+        np.testing.assert_allclose(np.asarray(o_e[r]), ref_emb, atol=0.05, rtol=0.02)
+        np.testing.assert_allclose(np.asarray(o_0[r]), ref_ag, atol=0.05, rtol=0.02)
+        np.testing.assert_allclose(np.asarray(o_1[r]), ref_ag, atol=0.05, rtol=0.02)
 
 
 def _inproc_tp32_collectives_z_rsag_and_races() -> None:
@@ -1805,7 +1935,13 @@ def _inproc_tpu7x_mosaic_compile(
     nbe = 3
     k_tile = 1024
     n_tile = 1024
-    if mr_e >= 64:
+    if is_dp:
+        if mr >= 32:
+            en_tile = 512
+            nbe = 2
+        elif mr_e >= 32:
+            nbe = 2
+    elif mr_e >= 64:
         ek_tile = 4096
         en_tile = 512
         nbe = 2
@@ -1910,6 +2046,11 @@ def _inproc_tpu7x_mosaic_compile(
     compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
     mem = compiled.memory_analysis()
     assert mem is not None and mem.generated_code_size_in_bytes > 0
+    print(
+        f"mosaic_compile layout={layout} rh={max_reqs * 4} "
+        f"code_bytes={mem.generated_code_size_in_bytes} "
+        f"temp_bytes={mem.temp_size_in_bytes}"
+    )
     kv_bytes = int(np.prod(kv_s.shape) // ep)
     assert mem.alias_size_in_bytes >= kv_bytes
     assert mem.temp_size_in_bytes < kv_bytes

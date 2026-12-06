@@ -51,20 +51,22 @@ class SlotCommSpec:
     n_peers: int
     fold_factor: int = 1
     pad_orig_rows: bool = False
+    rs_rows: int = 0
 
     def scratch_specs(self, prefix: str) -> list[tuple[str, Any]]:
         """Return VMEM and DMA semaphore specs for this slot."""
         if self.tp <= 1:
             return []
+        rs_r = self.rs_rows if self.rs_rows > 0 else self.rows
         if self.mode == "hier_group8":
             specs: list[tuple[str, Any]] = [
                 (
                     f"{prefix}send",
-                    pltpu.VMEM((self.group_size, self.rows, self.cw), BF16),
+                    pltpu.VMEM((self.group_size, rs_r, self.cw), BF16),
                 ),
                 (
                     f"{prefix}recv",
-                    pltpu.VMEM((self.group_size, self.rows, self.cw), BF16),
+                    pltpu.VMEM((self.group_size, rs_r, self.cw), BF16),
                 ),
                 (f"{prefix}ag_send", pltpu.VMEM((self.rows, self.cw), BF16)),
                 (
@@ -84,10 +86,10 @@ class SlotCommSpec:
                 )
         elif self.mode == "hier6":
             specs = [
-                (f"{prefix}send", pltpu.VMEM((2, self.rows, self.hc2), BF16)),
-                (f"{prefix}recv", pltpu.VMEM((2, self.rows, self.hc2), BF16)),
-                (f"{prefix}ag_send", pltpu.VMEM((self.rows, self.hc2), BF16)),
-                (f"{prefix}ag_recv", pltpu.VMEM((4, self.rows, self.qw), BF16)),
+                (f"{prefix}send", pltpu.VMEM((2, rs_r, self.hc2), BF16)),
+                (f"{prefix}recv", pltpu.VMEM((2, rs_r, self.hc2), BF16)),
+                (f"{prefix}ag_send", pltpu.VMEM((rs_r, self.hc2), BF16)),
+                (f"{prefix}ag_recv", pltpu.VMEM((4, rs_r, self.qw), BF16)),
                 (f"{prefix}s2_send", pltpu.VMEM((self.rows, self.hc2), BF16)),
                 (f"{prefix}s2_recv", pltpu.VMEM((2, self.rows, self.hc2), BF16)),
             ]
@@ -114,15 +116,15 @@ class SlotCommSpec:
                 )
         elif self.mode == "rsag":
             specs = [
-                (f"{prefix}send", pltpu.VMEM((self.tp, self.rows, self.cw), BF16)),
-                (f"{prefix}recv", pltpu.VMEM((self.tp, self.rows, self.cw), BF16)),
+                (f"{prefix}send", pltpu.VMEM((self.tp, rs_r, self.cw), BF16)),
+                (f"{prefix}recv", pltpu.VMEM((self.tp, rs_r, self.cw), BF16)),
                 (f"{prefix}ag_send", pltpu.VMEM((self.rows, self.cw), BF16)),
                 (f"{prefix}ag_recv", pltpu.VMEM((self.tp, self.rows, self.cw), BF16)),
             ]
         else:
             specs = [
-                (f"{prefix}send", pltpu.VMEM((self.rows, self.cols), BF16)),
-                (f"{prefix}recv", pltpu.VMEM((self.tp, self.rows, self.cols), BF16)),
+                (f"{prefix}send", pltpu.VMEM((rs_r, self.cols), BF16)),
+                (f"{prefix}recv", pltpu.VMEM((self.tp, rs_r, self.cols), BF16)),
             ]
         specs.extend(
             [
@@ -179,10 +181,16 @@ def make_slot_spec(
     rows: int,
     h: int,
     mode: str,
+    rs_rows: int = 0,
 ) -> SlotCommSpec:
     """Build `SlotCommSpec` with per-slot mode selection and live-row packing."""
+    if rs_rows < 0:
+        raise ValueError(f"rs_rows={rs_rows} must be non-negative")
+    if rs_rows > 0 and rs_rows % 8 != 0:
+        raise ValueError(f"rs_rows={rs_rows} must be a multiple of 8")
     if tp <= 1:
         eff_rows = round_up(rows, 8)
+        eff_rs = max(rs_rows, eff_rows) if rs_rows > 0 else 0
         return SlotCommSpec(
             slot=slot,
             tp=tp,
@@ -201,6 +209,7 @@ def make_slot_spec(
             n_peers=1,
             fold_factor=1,
             pad_orig_rows=eff_rows != rows,
+            rs_rows=eff_rs,
         )
 
     payload_bytes = rows * h * 2
@@ -209,7 +218,9 @@ def make_slot_spec(
     g8_align = group_size * 128
 
     if mode == "auto":
-        if tp in (8, 16, 32):
+        if rs_rows > 0 and tp == 8 and h % hier6_align == 0:
+            eff_mode = "hier6"
+        elif tp in (8, 16, 32):
             if payload_bytes <= _HIER_GROUP8_MAX_BYTES and h % g8_align == 0:
                 eff_mode = "hier_group8"
             elif payload_bytes > 2 * 1024 * 1024 and h % (tp * 128) == 0:
@@ -227,15 +238,22 @@ def make_slot_spec(
     else:
         eff_mode = mode
 
+    def _shape_for_mode(align: int) -> tuple[int, int, int, bool]:
+        if rs_rows > 0:
+            er_val = round_up(rows, 8)
+            return er_val, h, 1, er_val != rows
+        return _choose_fold_shape(rows, h, align)
+
     if eff_mode == "hier_group8":
         if h % g8_align != 0:
             raise ValueError(
                 f"hier_group8 requires h={h} divisible by {g8_align} (tp={tp})"
             )
-        eff_rows, eff_cols, fold_factor, pad_orig = _choose_fold_shape(
-            rows, h, g8_align
-        )
+        eff_rows, eff_cols, fold_factor, pad_orig = _shape_for_mode(g8_align)
         n_hosts = tp // group_size
+        if rs_rows > 0 and n_hosts > 1:
+            raise ValueError(f"split rs_rows requires single-host tp<=8, got tp={tp}")
+        eff_rs = max(rs_rows, eff_rows) if rs_rows > 0 else 0
         n_rounds = 3 if n_hosts > 1 else 2
         n_peers = max(group_size - 1, n_hosts - 1)
         cw = eff_cols // group_size
@@ -257,6 +275,7 @@ def make_slot_spec(
             n_peers=n_peers,
             fold_factor=fold_factor,
             pad_orig_rows=pad_orig,
+            rs_rows=eff_rs,
         )
 
     if eff_mode == "hier6":
@@ -264,10 +283,11 @@ def make_slot_spec(
             raise ValueError(
                 f"hier6 requires tp in (8, 16, 32) and h={h} divisible by {hier6_align}"
             )
-        eff_rows, eff_cols, fold_factor, pad_orig = _choose_fold_shape(
-            rows, h, hier6_align
-        )
+        eff_rows, eff_cols, fold_factor, pad_orig = _shape_for_mode(hier6_align)
         n_hosts = tp // 8
+        if rs_rows > 0 and n_hosts > 1:
+            raise ValueError(f"split rs_rows requires single-host tp<=8, got tp={tp}")
+        eff_rs = max(rs_rows, eff_rows) if rs_rows > 0 else 0
         n_rounds = 4 if n_hosts == 1 else (5 if n_hosts == 2 else 6)
         hc2 = eff_cols // 2
         qw = eff_cols // 8
@@ -290,15 +310,15 @@ def make_slot_spec(
             n_peers=3 if n_hosts <= 4 else max(3, n_hosts - 1),
             fold_factor=fold_factor,
             pad_orig_rows=pad_orig,
+            rs_rows=eff_rs,
         )
 
     if eff_mode == "rsag":
         rs_align = tp * 128
         if h % rs_align != 0:
             raise ValueError(f"rsag requires h={h} divisible by {rs_align}")
-        eff_rows, eff_cols, fold_factor, pad_orig = _choose_fold_shape(
-            rows, h, rs_align
-        )
+        eff_rows, eff_cols, fold_factor, pad_orig = _shape_for_mode(rs_align)
+        eff_rs = max(rs_rows, eff_rows) if rs_rows > 0 else 0
         return SlotCommSpec(
             slot=slot,
             tp=tp,
@@ -317,9 +337,11 @@ def make_slot_spec(
             n_peers=max(tp - 1, 1),
             fold_factor=fold_factor,
             pad_orig_rows=pad_orig,
+            rs_rows=eff_rs,
         )
 
     eff_rows = round_up(rows, 8)
+    eff_rs = max(rs_rows, eff_rows) if rs_rows > 0 else 0
     return SlotCommSpec(
         slot=slot,
         tp=tp,
@@ -338,6 +360,7 @@ def make_slot_spec(
         n_peers=max(tp - 1, 1),
         fold_factor=1,
         pad_orig_rows=eff_rows != rows,
+        rs_rows=eff_rs,
     )
 
 
@@ -385,6 +408,7 @@ class ErgoAllReduce:
         slot1_rows: int,
         h: int,
         chunk_rows: int | None = None,
+        slot0_rs_rows: int | None = None,
     ):
         self.tp = tp
         self.skip_comm = bool(skip_comm)
@@ -393,6 +417,13 @@ class ErgoAllReduce:
         self.chunk_rows = chunk_rows
         if chunk_rows is not None and chunk_rows <= 0:
             raise ValueError(f"chunk_rows={chunk_rows} must be positive")
+        if slot0_rs_rows is not None and slot0_rs_rows > 0:
+            if tp > 8:
+                raise ValueError(
+                    f"slot0_rs_rows={slot0_rs_rows} requires tp <= 8, got tp={tp}"
+                )
+            if chunk_rows is not None:
+                raise ValueError("slot0_rs_rows cannot be combined with chunk_rows")
         s0_rows = min(slot0_rows, chunk_rows) if chunk_rows is not None else slot0_rows
         s1_rows = min(slot1_rows, chunk_rows) if chunk_rows is not None else slot1_rows
         # Keep both slots in rsag when payloads exceed hier6's VMEM budget.
@@ -403,6 +434,7 @@ class ErgoAllReduce:
                 and tp >= 8
                 and h % (tp * 128) == 0
                 and slot0_rows * h * 2 > 2 * 1024 * 1024
+                and not (slot0_rs_rows is not None and slot0_rs_rows > 0)
             )
             else self.mode
         )
@@ -411,7 +443,14 @@ class ErgoAllReduce:
             if s0_mode == "rsag" and slot1_rows * h * 2 >= 2 * 1024 * 1024
             else self.mode
         )
-        s0 = make_slot_spec(slot=0, tp=tp, rows=s0_rows, h=h, mode=s0_mode)
+        s0 = make_slot_spec(
+            slot=0,
+            tp=tp,
+            rows=s0_rows,
+            h=h,
+            mode=s0_mode,
+            rs_rows=slot0_rs_rows or 0,
+        )
         s1 = make_slot_spec(slot=1, tp=tp, rows=s1_rows, h=h, mode=s1_mode)
         for sp_chk, max_r in ((s0, slot0_rows), (s1, slot1_rows)):
             if sp_chk.orig_rows < max_r and sp_chk.tp > 1 and not self.skip_comm:
@@ -465,10 +504,13 @@ class _BoundErgoAllReduce:
             return (peer_tp,)
         return (self.dp_idx, peer_tp)
 
-    def _slot_descs(self, sp: SlotCommSpec, rnd_i: int) -> list[Any]:
+    def _slot_descs(
+        self, sp: SlotCommSpec, rnd_i: int, *, rs_full: bool = False
+    ) -> list[Any]:
         p = f"ar{sp.slot}_"
         scr, me = self.scr, self.me
         ssem, rsem = scr[f"{p}ssem"], scr[f"{p}rsem"]
+        slice_rs = sp.rs_rows > sp.rows and not rs_full
 
         if sp.mode == "hier_group8":
             group_size, n_hosts = sp.group_size, sp.n_hosts
@@ -477,8 +519,16 @@ class _BoundErgoAllReduce:
             if rnd_i == 0:
                 return [
                     pltpu.make_async_remote_copy(
-                        src_ref=scr[f"{p}send"].at[local_rank ^ off],
-                        dst_ref=scr[f"{p}recv"].at[local_rank],
+                        src_ref=(
+                            scr[f"{p}send"].at[local_rank ^ off, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}send"].at[local_rank ^ off]
+                        ),
+                        dst_ref=(
+                            scr[f"{p}recv"].at[local_rank, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}recv"].at[local_rank]
+                        ),
                         send_sem=ssem.at[0, off - 1],
                         recv_sem=rsem.at[0, off - 1],
                         device_id=self._dev_id(me ^ off),
@@ -521,8 +571,16 @@ class _BoundErgoAllReduce:
             if rnd_i == 0:
                 return [
                     pltpu.make_async_remote_copy(
-                        src_ref=scr[f"{p}send"].at[1 - c_idx],
-                        dst_ref=scr[f"{p}recv"].at[c_idx],
+                        src_ref=(
+                            scr[f"{p}send"].at[1 - c_idx, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}send"].at[1 - c_idx]
+                        ),
+                        dst_ref=(
+                            scr[f"{p}recv"].at[c_idx, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}recv"].at[c_idx]
+                        ),
                         send_sem=ssem.at[0, 0],
                         recv_sem=rsem.at[0, 0],
                         device_id=self._dev_id(me ^ 1),
@@ -537,8 +595,16 @@ class _BoundErgoAllReduce:
                     lo = pl.multiple_of(p_chip * qw, qw)
                     out.append(
                         pltpu.make_async_remote_copy(
-                            src_ref=scr[f"{p}ag_send"].at[:, pl.ds(lo, qw)],
-                            dst_ref=scr[f"{p}ag_recv"].at[chip],
+                            src_ref=(
+                                scr[f"{p}ag_send"].at[pl.ds(0, sp.rows), pl.ds(lo, qw)]
+                                if slice_rs
+                                else scr[f"{p}ag_send"].at[:, pl.ds(lo, qw)]
+                            ),
+                            dst_ref=(
+                                scr[f"{p}ag_recv"].at[chip, pl.ds(0, sp.rows)]
+                                if slice_rs
+                                else scr[f"{p}ag_recv"].at[chip]
+                            ),
                             send_sem=ssem.at[1, i],
                             recv_sem=rsem.at[1, i],
                             device_id=self._dev_id(peer),
@@ -615,8 +681,16 @@ class _BoundErgoAllReduce:
             if rnd_i == 0:
                 return [
                     pltpu.make_async_remote_copy(
-                        src_ref=scr[f"{p}send"].at[me ^ off],
-                        dst_ref=scr[f"{p}recv"].at[me],
+                        src_ref=(
+                            scr[f"{p}send"].at[me ^ off, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}send"].at[me ^ off]
+                        ),
+                        dst_ref=(
+                            scr[f"{p}recv"].at[me, pl.ds(0, sp.rows)]
+                            if slice_rs
+                            else scr[f"{p}recv"].at[me]
+                        ),
                         send_sem=ssem.at[0, off - 1],
                         recv_sem=rsem.at[0, off - 1],
                         device_id=self._dev_id(me ^ off),
@@ -638,8 +712,16 @@ class _BoundErgoAllReduce:
 
         return [
             pltpu.make_async_remote_copy(
-                src_ref=scr[f"{p}send"],
-                dst_ref=scr[f"{p}recv"].at[me],
+                src_ref=(
+                    scr[f"{p}send"].at[pl.ds(0, sp.rows)]
+                    if slice_rs
+                    else scr[f"{p}send"]
+                ),
+                dst_ref=(
+                    scr[f"{p}recv"].at[me, pl.ds(0, sp.rows)]
+                    if slice_rs
+                    else scr[f"{p}recv"].at[me]
+                ),
                 send_sem=ssem.at[0, off - 1],
                 recv_sem=rsem.at[0, off - 1],
                 device_id=self._dev_id(me ^ off),
@@ -648,11 +730,11 @@ class _BoundErgoAllReduce:
             for off in range(1, sp.tp)
         ]
 
-    def _wait_sends_slot(self, sp: SlotCommSpec) -> None:
+    def _wait_sends_slot(self, sp: SlotCommSpec, *, rs_full: bool = False) -> None:
         if sp.tp <= 1 or self.parent.skip_comm:
             return
         for rnd_i in range(sp.n_rounds):
-            for d in self._slot_descs(sp, rnd_i):
+            for d in self._slot_descs(sp, rnd_i, rs_full=rs_full):
                 d.wait_send()
 
     def _pack_val(self, sp: SlotCommSpec, x: jax.Array) -> jax.Array:
@@ -695,6 +777,8 @@ class _BoundErgoAllReduce:
 
         p = f"ar{sp.slot}_"
         scr, me = self.scr, self.me
+        slice_rs = sp.rs_rows > sp.rows
+        row_ds = pl.ds(0, sp.rows)
 
         if sp.mode == "hier_group8":
             group_size, n_hosts, cw = sp.group_size, sp.n_hosts, sp.cw
@@ -703,8 +787,15 @@ class _BoundErgoAllReduce:
             send, recv = scr[f"{p}send"], scr[f"{p}recv"]
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
             for j in range(group_size):
-                send[j] = val[:, j * cw : (j + 1) * cw].astype(BF16)
-            recv[local_rank] = send[local_rank]
+                blk_j = val[:, j * cw : (j + 1) * cw].astype(BF16)
+                if slice_rs:
+                    send.at[j, row_ds][...] = blk_j
+                else:
+                    send[j] = blk_j
+            if slice_rs:
+                recv.at[local_rank, row_ds][...] = send.at[local_rank, row_ds][...]
+            else:
+                recv[local_rank] = send[local_rank]
             r0 = self._slot_descs(sp, 0)
             for d in r0:
                 d.start()
@@ -713,7 +804,8 @@ class _BoundErgoAllReduce:
             for d in r0:
                 d.wait_recv()
 
-            ag_send[...] = jnp.sum(recv[...].astype(F32), axis=0).astype(BF16)
+            r_acc = recv.at[:, row_ds][...] if slice_rs else recv[...]
+            ag_send[...] = jnp.sum(r_acc.astype(F32), axis=0).astype(BF16)
             if n_hosts > 1:
                 ih_recv, s2_send = scr[f"{p}ih_recv"], scr[f"{p}s2_send"]
                 ih_recv[host_idx] = ag_send[...]
@@ -748,9 +840,14 @@ class _BoundErgoAllReduce:
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
             s2_send, s2_recv = scr[f"{p}s2_send"], scr[f"{p}s2_recv"]
 
-            send[0] = val[:, :hc2].astype(BF16)
-            send[1] = val[:, hc2:].astype(BF16)
-            recv[c_idx] = send[c_idx]
+            if slice_rs:
+                send.at[0, row_ds][...] = val[:, :hc2].astype(BF16)
+                send.at[1, row_ds][...] = val[:, hc2:].astype(BF16)
+                recv.at[c_idx, row_ds][...] = send.at[c_idx, row_ds][...]
+            else:
+                send[0] = val[:, :hc2].astype(BF16)
+                send[1] = val[:, hc2:].astype(BF16)
+                recv[c_idx] = send[c_idx]
             r0 = self._slot_descs(sp, 0)
             for d in r0:
                 d.start()
@@ -759,22 +856,30 @@ class _BoundErgoAllReduce:
             for d in r0:
                 d.wait_recv()
 
-            ag_send[...] = (recv[0].astype(F32) + recv[1].astype(F32)).astype(BF16)
-            ag_recv[chip] = ag_send[:, pl.ds(c_lo, qw)]
+            if slice_rs:
+                ag_send.at[row_ds][...] = (
+                    recv.at[0, row_ds][...].astype(F32)
+                    + recv.at[1, row_ds][...].astype(F32)
+                ).astype(BF16)
+                ag_recv.at[chip, row_ds][...] = ag_send.at[row_ds, pl.ds(c_lo, qw)][...]
+            else:
+                ag_send[...] = (recv[0].astype(F32) + recv[1].astype(F32)).astype(BF16)
+                ag_recv[chip] = ag_send[:, pl.ds(c_lo, qw)]
             r1 = self._slot_descs(sp, 1)
             for d in r1:
                 d.start()
             for d in r1:
                 d.wait_recv()
 
+            ag_r_sl = ag_recv.at[:, row_ds][...] if slice_rs else ag_recv[...]
             if nh == 1:
                 s2_send[:, pl.ds(c_lo, qw)] = jnp.sum(
-                    ag_recv[...].astype(F32), axis=0
+                    ag_r_sl.astype(F32), axis=0
                 ).astype(BF16)
             elif nh == 2:
                 hi = me // 8
                 z_send, z_recv = scr[f"{p}z_send"], scr[f"{p}z_recv"]
-                z_send[...] = jnp.sum(ag_recv[...].astype(F32), axis=0).astype(BF16)
+                z_send[...] = jnp.sum(ag_r_sl.astype(F32), axis=0).astype(BF16)
                 z_recv[hi] = z_send[...]
                 r2 = self._slot_descs(sp, 2)
                 for d in r2:
@@ -792,7 +897,7 @@ class _BoundErgoAllReduce:
                     scr[f"{p}z_recv"],
                     scr[f"{p}z_out"],
                 )
-                z_send[...] = jnp.sum(ag_recv[...].astype(F32), axis=0).astype(BF16)
+                z_send[...] = jnp.sum(ag_r_sl.astype(F32), axis=0).astype(BF16)
                 z_recv[hi] = z_send[:, pl.ds(z_lo, zw)]
                 r2 = self._slot_descs(sp, 2)
                 for d in r2:
@@ -827,8 +932,15 @@ class _BoundErgoAllReduce:
             send, recv = scr[f"{p}send"], scr[f"{p}recv"]
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
             for j in range(sp.tp):
-                send[j] = val[:, j * cw : (j + 1) * cw].astype(BF16)
-            recv[me] = send[me]
+                blk_j = val[:, j * cw : (j + 1) * cw].astype(BF16)
+                if slice_rs:
+                    send.at[j, row_ds][...] = blk_j
+                else:
+                    send[j] = blk_j
+            if slice_rs:
+                recv.at[me, row_ds][...] = send.at[me, row_ds][...]
+            else:
+                recv[me] = send[me]
             r0 = self._slot_descs(sp, 0)
             for d in r0:
                 d.start()
@@ -837,7 +949,8 @@ class _BoundErgoAllReduce:
             for d in r0:
                 d.wait_recv()
 
-            ag_send[...] = jnp.sum(recv[...].astype(F32), axis=0).astype(BF16)
+            r_acc = recv.at[:, row_ds][...] if slice_rs else recv[...]
+            ag_send[...] = jnp.sum(r_acc.astype(F32), axis=0).astype(BF16)
             ag_recv[me] = ag_send[...]
             r1 = self._slot_descs(sp, 1)
             for d in r1:
@@ -850,8 +963,12 @@ class _BoundErgoAllReduce:
 
         else:
             send, recv = scr[f"{p}send"], scr[f"{p}recv"]
-            send[...] = val.astype(BF16)
-            recv[me] = send[...]
+            if slice_rs:
+                send.at[row_ds][...] = val.astype(BF16)
+                recv.at[me, row_ds][...] = send.at[row_ds][...]
+            else:
+                send[...] = val.astype(BF16)
+                recv[me] = send[...]
             r0 = self._slot_descs(sp, 0)
             for d in r0:
                 d.start()
@@ -859,12 +976,265 @@ class _BoundErgoAllReduce:
                 on_r0_start()
             for d in r0:
                 d.wait_recv()
-            tot = recv[0].astype(F32)
+            tot = (recv.at[0, row_ds][...] if slice_rs else recv[0]).astype(F32)
             for r in range(1, sp.tp):
-                tot = tot + recv[r].astype(F32)
+                r_blk = recv.at[r, row_ds][...] if slice_rs else recv[r]
+                tot = tot + r_blk.astype(F32)
 
         tot_out = self._unpack_tot(sp, tot)
         return tot_out.astype(BF16) if out_dtype == BF16 else tot_out
+
+    def reduce_scatter_to_zrs(
+        self,
+        slot: int,
+        routed_ref: Any,
+        sh_ref: Any,
+        z_out_ref: Any,
+        *,
+        dp_size: int,
+        mr: int,
+        row_chunk: int,
+        prev_rs_full: Any,
+        on_r0_start: Callable[[], None] | None = None,
+    ) -> jax.Array:
+        """In-host reduce-scatter `[routed_ref, sh_ref]` into `z_out_ref` + `sh_loc`."""
+        self._used_slots.add(slot)
+        sp = self.parent.slot_specs[slot]
+        rt_rows = dp_size * mr
+        n_rt_chunks = rt_rows // row_chunk
+        n_sh_chunks = mr // row_chunk
+        chunks_per_dp = mr // row_chunk
+        n_tot_chunks = n_rt_chunks + n_sh_chunks
+
+        def _write_z_blk(ci: Any, blk_z: jax.Array) -> None:
+            if chunks_per_dp == 1:
+                z_out_ref.at[ci][...] = blk_z
+            else:
+                d_i = ci // chunks_per_dp
+                sub_off = pl.multiple_of((ci % chunks_per_dp) * row_chunk, row_chunk)
+                z_out_ref.at[d_i, pl.ds(sub_off, row_chunk)][...] = blk_z
+
+        if sp.tp <= 1 or self.parent.skip_comm:
+
+            def _copy_rt(ci: Any, _: Any) -> None:
+                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                _write_z_blk(
+                    ci, routed_ref.at[pl.ds(r0_c, row_chunk)][...].astype(BF16)
+                )
+                return None
+
+            lax.fori_loop(0, n_rt_chunks, _copy_rt, None)
+            if on_r0_start is not None:
+                on_r0_start()
+            return sh_ref[...].astype(BF16)
+
+        if sp.rs_rows > sp.rows:
+            lax.cond(
+                prev_rs_full,
+                lambda: self._wait_sends_slot(sp, rs_full=True),
+                lambda: self._wait_sends_slot(sp, rs_full=False),
+            )
+        else:
+            self._wait_sends_slot(sp, rs_full=False)
+
+        p = f"ar{sp.slot}_"
+        scr, me = self.scr, self.me
+        send, recv = scr[f"{p}send"], scr[f"{p}recv"]
+
+        def _emit_z_and_sh(red_ref: Any, n_axis0: int) -> jax.Array:
+            def _write_rt_z(ci: Any, _: Any) -> None:
+                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                acc = red_ref.at[0, pl.ds(r0_c, row_chunk)][...].astype(F32)
+                for k in range(1, n_axis0):
+                    acc = acc + red_ref.at[k, pl.ds(r0_c, row_chunk)][...].astype(F32)
+                _write_z_blk(ci, acc.astype(BF16))
+                return None
+
+            lax.fori_loop(0, n_rt_chunks, _write_rt_z, None)
+            sh_ds = pl.ds(rt_rows, mr)
+            sh_acc = red_ref.at[0, sh_ds][...].astype(F32)
+            for k in range(1, n_axis0):
+                sh_acc = sh_acc + red_ref.at[k, sh_ds][...].astype(F32)
+            return sh_acc.astype(BF16)
+
+        if sp.mode == "hier6":
+            if sp.n_hosts != 1:
+                raise ValueError(
+                    "reduce_scatter_to_zrs requires single-host hier6, "
+                    f"got n_hosts={sp.n_hosts}"
+                )
+            hc2, qw = sp.hc2, sp.qw
+            c_idx = lax.rem(me, 2)
+            chip = lax.rem(me // 2, 4)
+            c_lo = pl.multiple_of(chip * qw, qw)
+            ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
+
+            def _pack_h6(src_ref: Any, n_ch: int, dst_base: int) -> None:
+                def _body(ci: Any, _: Any) -> None:
+                    r_src = pl.multiple_of(ci * row_chunk, row_chunk)
+                    r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
+                    blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                    blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
+                    send.at[0, pl.ds(r_dst, row_chunk)][...] = blk_bf[:, :hc2]
+                    send.at[1, pl.ds(r_dst, row_chunk)][...] = blk_bf[:, hc2:]
+                    recv.at[c_idx, pl.ds(r_dst, row_chunk)][...] = send.at[
+                        c_idx, pl.ds(r_dst, row_chunk)
+                    ][...]
+                    return None
+
+                lax.fori_loop(0, n_ch, _body, None)
+
+            _pack_h6(routed_ref, n_rt_chunks, 0)
+            _pack_h6(sh_ref, n_sh_chunks, rt_rows)
+
+            r0 = self._slot_descs(sp, 0, rs_full=True)
+            for d in r0:
+                d.start()
+            if on_r0_start is not None:
+                on_r0_start()
+            for d in r0:
+                d.wait_recv()
+
+            def _sum_h6_r0(ci: Any, _: Any) -> None:
+                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
+                ds_r = pl.ds(r0_c, row_chunk)
+                sum_blk = (
+                    recv.at[0, ds_r][...].astype(F32)
+                    + recv.at[1, ds_r][...].astype(F32)
+                ).astype(BF16)
+                ag_send.at[ds_r][...] = sum_blk
+                ag_recv.at[chip, ds_r][...] = ag_send.at[ds_r, pl.ds(c_lo, qw)][...]
+                return None
+
+            lax.fori_loop(0, n_tot_chunks, _sum_h6_r0, None)
+            r1 = self._slot_descs(sp, 1, rs_full=True)
+            for d in r1:
+                d.start()
+            for d in r1:
+                d.wait_recv()
+            return _emit_z_and_sh(ag_recv, 4)
+
+        if sp.mode in ("hier_group8", "rsag"):
+            group_size, cw = sp.group_size, sp.cw
+            local_rank = lax.rem(me, group_size)
+
+            def _pack_cols(src_ref: Any, n_ch: int, dst_base: int) -> None:
+                def _body(ci: Any, _: Any) -> None:
+                    r_src = pl.multiple_of(ci * row_chunk, row_chunk)
+                    r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
+                    blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                    blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
+                    for j in range(group_size):
+                        send.at[j, pl.ds(r_dst, row_chunk)][...] = blk_bf[
+                            :, j * cw : (j + 1) * cw
+                        ]
+                    recv.at[local_rank, pl.ds(r_dst, row_chunk)][...] = send.at[
+                        local_rank, pl.ds(r_dst, row_chunk)
+                    ][...]
+                    return None
+
+                lax.fori_loop(0, n_ch, _body, None)
+
+            _pack_cols(routed_ref, n_rt_chunks, 0)
+            _pack_cols(sh_ref, n_sh_chunks, rt_rows)
+
+            r0 = self._slot_descs(sp, 0, rs_full=True)
+            for d in r0:
+                d.start()
+            if on_r0_start is not None:
+                on_r0_start()
+            for d in r0:
+                d.wait_recv()
+            return _emit_z_and_sh(recv, group_size)
+
+        # flat (tp > 1)
+        def _pack_flat(src_ref: Any, n_ch: int, dst_base: int) -> None:
+            def _body(ci: Any, _: Any) -> None:
+                r_src = pl.multiple_of(ci * row_chunk, row_chunk)
+                r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
+                blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
+                send.at[pl.ds(r_dst, row_chunk)][...] = blk_bf
+                recv.at[me, pl.ds(r_dst, row_chunk)][...] = blk_bf
+                return None
+
+            lax.fori_loop(0, n_ch, _body, None)
+
+        _pack_flat(routed_ref, n_rt_chunks, 0)
+        _pack_flat(sh_ref, n_sh_chunks, rt_rows)
+
+        r0 = self._slot_descs(sp, 0, rs_full=True)
+        for d in r0:
+            d.start()
+        if on_r0_start is not None:
+            on_r0_start()
+        for d in r0:
+            d.wait_recv()
+        return _emit_z_and_sh(recv, sp.tp)
+
+    def all_gather(
+        self,
+        slot: int,
+        x_local: jax.Array,
+        *,
+        out_dtype: Any = BF16,
+    ) -> jax.Array:
+        """All-gather column shard `x_local` (`[rows, zw]`) on `slot`."""
+        self._used_slots.add(slot)
+        sp = self.parent.slot_specs[slot]
+        orig_r = int(x_local.shape[0])
+        if sp.tp <= 1 or self.parent.skip_comm or sp.mode == "flat":
+            return x_local.astype(BF16) if out_dtype == BF16 else x_local.astype(F32)
+
+        val = (
+            jnp.concatenate(
+                [x_local, jnp.zeros((sp.rows - orig_r, int(x_local.shape[1])), BF16)],
+                axis=0,
+            )
+            if orig_r < sp.rows
+            else x_local.astype(BF16)
+        )
+        p = f"ar{sp.slot}_"
+        scr, me = self.scr, self.me
+
+        if sp.mode == "hier6":
+            if sp.n_hosts != 1:
+                raise ValueError(
+                    f"all_gather requires single-host hier6, got n_hosts={sp.n_hosts}"
+                )
+            qw = sp.qw
+            c_idx = lax.rem(me, 2)
+            chip = lax.rem(me // 2, 4)
+            c_lo = pl.multiple_of(chip * qw, qw)
+            s2_send, s2_recv = scr[f"{p}s2_send"], scr[f"{p}s2_recv"]
+            s2_send[:, pl.ds(c_lo, qw)] = val.astype(BF16)
+            r_xy_ag = self._slot_descs(sp, 2)
+            for d in r_xy_ag:
+                d.start()
+            for d in r_xy_ag:
+                d.wait_recv()
+            s2_recv[c_idx] = s2_send[...]
+            r_last = self._slot_descs(sp, 3)
+            for d in r_last:
+                d.start()
+            for d in r_last:
+                d.wait_recv()
+            tot = jnp.concatenate([s2_recv[0], s2_recv[1]], axis=-1)
+        else:
+            group_size = sp.group_size
+            local_rank = lax.rem(me, group_size)
+            ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
+            ag_send[...] = val.astype(BF16)
+            ag_recv[local_rank] = ag_send[...]
+            r_ag = self._slot_descs(sp, 1)
+            for d in r_ag:
+                d.start()
+            for d in r_ag:
+                d.wait_recv()
+            tot = jnp.concatenate([ag_recv[j] for j in range(group_size)], axis=-1)
+
+        tot_out = tot[:orig_r] if orig_r < sp.rows else tot
+        return tot_out.astype(BF16) if out_dtype == BF16 else tot_out.astype(F32)
 
     def allreduce(
         self,
@@ -906,7 +1276,8 @@ class _BoundErgoAllReduce:
         ]
         return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
 
-    def drain_sends(self) -> None:
+    def drain_sends(self, *, rs_full_slots: set[int] | None = None) -> None:
         """Wait for any outstanding remote sends before kernel exit."""
         for slot in sorted(self._used_slots):
-            self._wait_sends_slot(self.parent.slot_specs[slot])
+            rs_full = bool(rs_full_slots and slot in rs_full_slots)
+            self._wait_sends_slot(self.parent.slot_specs[slot], rs_full=rs_full)
