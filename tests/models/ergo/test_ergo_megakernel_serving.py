@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import socket
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
@@ -309,7 +310,7 @@ def _make_step_md(
         bt = bt_swa if cfg.is_local_layer(li) else bt_gl
         out[name] = SimpleNamespace(
             input_positions=pos_t,
-            block_tables=bt.reshape(-1).contiguous(),
+            block_tables=bt[:num_seqs].reshape(-1).contiguous(),
             seq_lens=seq_lens,
             query_start_loc=qsl,
             query_start_loc_cpu=qsl,
@@ -334,7 +335,9 @@ def _setup_ergo_model(
         current_platform.device_type = "cpu"
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = "29597"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        os.environ["MASTER_PORT"] = str(sock.getsockname()[1])
     destroy_model_parallel()
     destroy_distributed_environment()
     ergo_model_mod.Attention = _PagedFp8KvEagerAttention  # type: ignore[misc]
@@ -530,8 +533,8 @@ def test_stock_prefill_kernel_decode_and_reverse_shared_kv(
         # Snapshot post-prefill KV caches to compute exact stock reference decode.
         kv_backup = [kv.clone() for kv in kv_list]
 
-        # 2. Stock reference for tokens 5, 6, 7.
-        next_toks = [210, 88, 5]
+        # 2. Stock reference for tokens 5..9 (crosses `_PAGE_SIZE = 8` boundary).
+        next_toks = [210, 88, 5, 17, 63]
         ref_dec_outputs: list[
             tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]
         ] = []
@@ -552,9 +555,9 @@ def test_stock_prefill_kernel_decode_and_reverse_shared_kv(
         for kv, bkp in zip(kv_list, kv_backup, strict=True):
             kv.copy_(bkp)
 
-        # 3. Kernel decode step at pos=5 and pos=6 on those shared KV caches.
+        # 3. Kernel decode steps at pos=5..8 (crossing page 0 -> page 1) on shared KV.
         runner.input_batch.num_computed_tokens_cpu[0] = 5
-        for idx_step, tok_val in enumerate(next_toks[:2]):
+        for idx_step, tok_val in enumerate(next_toks[:4]):
             p = 5 + idx_step
             _ACTIVE_FWD.attn_metadata = _make_step_md(
                 cfg, layer_names, [1], [p], bt_swa, bt_gl
@@ -583,26 +586,30 @@ def test_stock_prefill_kernel_decode_and_reverse_shared_kv(
             mk_lg = lm.compute_logits(mk_h)
             assert int(torch.argmax(mk_lg[0])) == int(torch.argmax(ref_lg[0]))
 
-        # 4. Reverse direction: stock decode at pos=7 reads KV written by kernel.
+        # Page column 1 was populated by kernel (`5` on SWA, `7` on global).
+        assert bool(torch.any(kv_list[0][5] != 0))
+        assert bool(torch.any(kv_list[1][7] != 0))
+
+        # 4. Reverse direction: stock decode at pos=9 reads page 1 written by kernel.
         _ACTIVE_FWD.attn_metadata = _make_step_md(
-            cfg, layer_names, [1], [7], bt_swa, bt_gl
+            cfg, layer_names, [1], [9], bt_swa, bt_gl
         )
-        t_last = torch.tensor([next_toks[2]], dtype=torch.long)
-        p_last = torch.tensor([7], dtype=torch.int32)
+        t_last = torch.tensor([next_toks[4]], dtype=torch.long)
+        p_last = torch.tensor([9], dtype=torch.int32)
         h_after, aux_after = lm(t_last, p_last)
-        ref_h7, ref_aux7, ref_lg7 = ref_dec_outputs[2]
-        rel_h7 = float(
-            torch.norm(h_after.float() - ref_h7.float())
-            / (torch.norm(ref_h7.float()) + 1e-8)
+        ref_h9, ref_aux9, ref_lg9 = ref_dec_outputs[4]
+        rel_h9 = float(
+            torch.norm(h_after.float() - ref_h9.float())
+            / (torch.norm(ref_h9.float()) + 1e-8)
         )
-        assert rel_h7 < 0.03, f"stock-after-kernel pos=7 hidden rel={rel_h7:.5f}"
-        for ai, (aa, ra) in enumerate(zip(aux_after, ref_aux7, strict=True)):
-            rel_a7 = float(
+        assert rel_h9 < 0.03, f"stock-after-kernel pos=9 hidden rel={rel_h9:.5f}"
+        for ai, (aa, ra) in enumerate(zip(aux_after, ref_aux9, strict=True)):
+            rel_a9 = float(
                 torch.norm(aa.float() - ra.float()) / (torch.norm(ra.float()) + 1e-8)
             )
-            assert rel_a7 < 0.03, f"stock-after-kernel aux[{ai}] rel={rel_a7:.5f}"
+            assert rel_a9 < 0.03, f"stock-after-kernel aux[{ai}] rel={rel_a9:.5f}"
         lg_after = lm.compute_logits(h_after)
-        assert int(torch.argmax(lg_after[0])) == int(torch.argmax(ref_lg7[0]))
+        assert int(torch.argmax(lg_after[0])) == int(torch.argmax(ref_lg9[0]))
 
 
 @torch.no_grad()
@@ -832,7 +839,31 @@ def test_shorthand_guards_rank_agreement_and_step_mix(
         runner._attn_metadata_builder_ctx = SimpleNamespace(
             num_reqs=5, start_index=0, position_ids_override=None
         )
+        bt_5 = torch.zeros((5, 4), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1] * 5, [4] * 5, bt_5, bt_5
+        )
         assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [4], bt, bt)
+
+        # Over-context position and oversized block table decline cleanly.
+        runner.input_batch.num_computed_tokens_cpu[:2] = [32, 4]
+        runner.input_batch.num_prompt_tokens[:2] = [4, 4]
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[0] = 32
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+
+        runner.input_batch.num_computed_tokens_cpu[0] = 4
+        runner.positions_np[0] = 4
+        bt_wide = torch.zeros((4, 5), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [4], bt_wide, bt_wide
+        )
+        assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [4], bt, bt)
 
         # Eligible decode steps hit MK (`mk_t4_b4` and `mk_t4_b16`).
         runner.query_start_loc_np[:2] = [0, 1]
@@ -841,15 +872,123 @@ def test_shorthand_guards_rank_agreement_and_step_mix(
         )
         assert drv.try_forward(runner, StepContext(ids, pos))[0]
         runner.query_start_loc_np[:3] = [0, 1, 2]
+        runner.positions_np[:2] = [4, 4]
         runner._attn_metadata_builder_ctx = SimpleNamespace(
             num_reqs=2, start_index=0, position_ids_override=None
+        )
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1, 1], [4, 4], bt, bt
         )
         assert drv.try_forward(runner, StepContext(ids, pos))[0]
 
         assert drv.step_mix_tracker.counts == {
             "stock_prefill": 1,
             "stock_over_batch": 1,
+            "stock_over_ctx": 2,
             "mk_t4_b4": 1,
             "mk_t4_b16": 1,
         }
         del kv_list
+
+
+@torch.no_grad()
+def test_bind_hma_dedup_and_incompatible_kv_declines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HMA shared contiguous KV pools deduplicate without double donation,
+    and incompatible KV layouts (bundle, strided, partial alias, non-unit scale)
+    fail closed at bind()."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=19)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        # 1. Share layer 0 (SWA) and layer 1 (global) on one contiguous tensor (HMA).
+        shared_kv = kv_list[0]
+        lm.model.layers[1].attention.attn.kv_cache = [shared_kv]
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv = _bind_driver(runner, monkeypatch)
+        prog = drv.program
+        assert len(prog._kv_caches) == 3 and prog._layer_kv_pool == (0, 0, 1, 2)
+
+        bt_swa = torch.tensor([[2, 5, 0, 0]], dtype=torch.int32)
+        bt_gl = torch.tensor([[4, 7, 0, 0]], dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [0], bt_swa, bt_gl
+        )
+        runner.input_batch.num_computed_tokens_cpu[0] = 0
+        runner.input_batch.num_prompt_tokens[0] = 0
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[0] = 0
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        hit, _ = drv.try_forward(
+            runner,
+            StepContext(
+                torch.tensor([9], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.int32),
+            ),
+        )
+        assert hit
+        # Both SWA page 2 and global page 4 were written into `shared_kv`.
+        assert bool(torch.any(shared_kv[2] != 0))
+        assert bool(torch.any(shared_kv[4] != 0))
+        assert not bool(torch.any(shared_kv[0] != 0))
+
+        # 2. Non-unit FP8 scale must fail closed with DeclinedDriver.
+        lm.model.layers[0].attention.attn._k_scale_float = 0.5
+        runner_bad_scale = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv_bs = _bind_driver_or_declined(runner_bad_scale, monkeypatch)
+        assert isinstance(drv_bs, driver_mod.DeclinedDriver)
+        assert drv_bs.decline.code == "cache_layout_incompatible"
+        lm.model.layers[0].attention.attn._k_scale_float = 1.0
+
+        # 3. Non-contiguous strided view (block-major bundle slice) fails closed.
+        bundle = torch.zeros(
+            (_NUM_BLOCKS, 2, _PAGE_SIZE, 1, 4, cfg.head_dim), dtype=torch.float8_e4m3fn
+        )
+        lm.model.layers[0].attention.attn.kv_cache = [bundle[:, 0]]
+        runner_strided = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv_st = _bind_driver_or_declined(runner_strided, monkeypatch)
+        assert isinstance(drv_st, driver_mod.DeclinedDriver)
+        assert drv_st.decline.code == "cache_layout_incompatible"
+
+        # 4. Contiguous offset slice sharing backing storage with another layer fails.
+        lm.model.layers[0].attention.attn.kv_cache = [shared_kv]
+        big = torch.zeros(
+            (2 * _NUM_BLOCKS, _PAGE_SIZE, 1, 4, cfg.head_dim), dtype=torch.float8_e4m3fn
+        )
+        lm.model.layers[0].attention.attn.kv_cache = [big[:_NUM_BLOCKS]]
+        lm.model.layers[1].attention.attn.kv_cache = [big[_NUM_BLOCKS:]]
+        runner_off = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv_off = _bind_driver_or_declined(runner_off, monkeypatch)
+        assert isinstance(drv_off, driver_mod.DeclinedDriver)
+        assert drv_off.decline.code == "cache_layout_incompatible"
+
+        # 5. _kv_cache_bundle attribute on runner fails closed.
+        lm.model.layers[0].attention.attn.kv_cache = [kv_list[0]]
+        lm.model.layers[1].attention.attn.kv_cache = [kv_list[1]]
+        runner_bun = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner_bun._kv_cache_bundle = bundle
+        drv_bn = _bind_driver_or_declined(runner_bun, monkeypatch)
+        assert isinstance(drv_bn, driver_mod.DeclinedDriver)
+        assert drv_bn.decline.code == "cache_layout_incompatible"
+
+
+def _bind_driver_or_declined(runner: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+    monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+    monkeypatch.setattr(
+        ergo_mk_mod,
+        "SPEC",
+        dataclasses.replace(
+            ergo_mk_mod.SPEC,
+            tp_sizes=(1,),
+            requires={**ergo_mk_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+        ),
+    )
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    return runner._megakernel

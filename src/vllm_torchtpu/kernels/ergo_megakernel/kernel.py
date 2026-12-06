@@ -251,13 +251,17 @@ def _kv_dma(
     *,
     read: bool,
     wait: bool,
+    sync: bool = False,
 ) -> None:
     op = (
         pltpu.make_async_copy(ref.at[idx], vmem_ref, sem)
         if read
         else pltpu.make_async_copy(vmem_ref, ref.at[idx], sem)
     )
-    if wait:
+    if sync:
+        op.start()
+        op.wait()
+    elif wait:
         op.wait()
     else:
         op.start()
@@ -299,12 +303,13 @@ def make_ergo_decode_step(
     return_expert_hits: bool = False,
     return_hidden: bool = False,
     per_layer_kv: bool = False,
+    layer_kv_pool: tuple[int, ...] | None = None,
     two_page_tables: bool = False,
     k_tile: int = 1024,
     n_tile: int = 1024,
     expert_k_tile: int | None = None,
     expert_n_tile: int | None = None,
-    expert_buffer_count: int = 3,
+    expert_buffer_count: int | None = None,
     skip_comm: bool = False,
     uniform_routing: bool = False,
     expert_body: str = "r5",
@@ -452,9 +457,14 @@ def make_ergo_decode_step(
 
     t_up_tiles = (h // ek_u) * (i_moe // en_u)
     t_dn_tiles = (i_moe // ek_d) * (h // en_d)
-    if expert_buffer_count < 1:
-        raise ValueError(f"expert_buffer_count={expert_buffer_count} must be >= 1")
-    nbe = min(expert_buffer_count, max(t_up_tiles, t_dn_tiles))
+    eff_buf_cnt = (
+        (2 if (mr_e >= 32 and is_mxfp4 and h >= 4096) else 3)
+        if expert_buffer_count is None
+        else expert_buffer_count
+    )
+    if eff_buf_cnt < 1:
+        raise ValueError(f"expert_buffer_count={eff_buf_cnt} must be >= 1")
+    nbe = min(eff_buf_cnt, max(t_up_tiles, t_dn_tiles))
 
     for name, val, div in (
         ("ck_qkv", h, ck_qkv),
@@ -520,7 +530,20 @@ def make_ergo_decode_step(
     chunks_per_dp = mr // row_chunk
     c_tile = 16 if mr_e % 16 == 0 else 8
     hidden_out_shape = (mr, h) if return_hidden else (8, 128)
-    n_kv = l_tot if per_layer_kv else 1
+    if per_layer_kv:
+        layer_pool = (
+            tuple(range(l_tot)) if layer_kv_pool is None else tuple(layer_kv_pool)
+        )
+        if len(layer_pool) != l_tot or any(p < 0 for p in layer_pool):
+            raise ValueError(
+                f"layer_kv_pool must map all {l_tot} layers to non-negative pool ids"
+            )
+        n_kv = max(layer_pool) + 1 if layer_pool else 0
+        if sorted(set(layer_pool)) != list(range(n_kv)):
+            raise ValueError(f"layer_kv_pool ids must cover 0..{n_kv - 1} densely")
+    else:
+        layer_pool = (0,) * l_tot
+        n_kv = 1
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
@@ -1224,7 +1247,7 @@ def make_ergo_decode_step(
                     ).start()
                 elif isinstance(li, int):
                     pltpu.make_async_copy(
-                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                        kv_in_refs[layer_pool[li]].at[pg_idx], dst_ref, sem_ref
                     ).start()
                 else:
                     bswitch(
@@ -1232,14 +1255,14 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_dma,
-                                ref,
+                                kv_in_refs[p],
                                 pg_idx,
                                 dst_ref,
                                 sem_ref,
                                 read=True,
                                 wait=False,
                             )
-                            for ref in kv_in_refs
+                            for p in layer_pool
                         ],
                     )
 
@@ -1250,7 +1273,7 @@ def make_ergo_decode_step(
                     ).wait()
                 elif isinstance(li, int):
                     pltpu.make_async_copy(
-                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                        kv_in_refs[layer_pool[li]].at[pg_idx], dst_ref, sem_ref
                     ).wait()
                 elif interpret:
                     bswitch(
@@ -1258,14 +1281,14 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_dma,
-                                ref,
+                                kv_in_refs[p],
                                 pg_idx,
                                 dst_ref,
                                 sem_ref,
                                 read=True,
                                 wait=True,
                             )
-                            for ref in kv_in_refs
+                            for p in layer_pool
                         ],
                     )
                 else:
@@ -3037,7 +3060,7 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
-                                r,
+                                kv_out_refs[p],
                                 pt_w,
                                 off,
                                 sz,
@@ -3045,7 +3068,7 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=True,
                             )
-                            for r in kv_out_refs
+                            for p in layer_pool
                         ],
                     )
                 else:
@@ -3055,7 +3078,7 @@ def make_ergo_decode_step(
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
-                                fp,
+                                kv_out_flats[p],
                                 pt_w,
                                 row_start,
                                 sz,
@@ -3063,7 +3086,7 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=False,
                             )
-                            for fp in kv_out_flats
+                            for p in layer_pool
                         ],
                     )
 
