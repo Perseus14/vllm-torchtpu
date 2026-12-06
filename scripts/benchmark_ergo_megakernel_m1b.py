@@ -50,6 +50,7 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
 from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 from vllm_torchtpu.kernels.ergo_megakernel.kernel import (
     _dequant_mxfp4_chunked_dot,
+    _r5_mxfp4_chunked_dot,
     _relu2_bf16,
     _rmsnorm_f32,
 )
@@ -811,12 +812,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--expert-k-tile", type=int, default=None)
     p.add_argument("--expert-n-tile", type=int, default=None)
     p.add_argument("--expert-buffer-count", type=int, default=3)
+    p.add_argument(
+        "--expert-body",
+        type=str,
+        default="r5",
+        choices=("r1", "r5"),
+    )
     p.add_argument("--expert-only", action="store_true")
     p.add_argument(
         "--expert-only-body",
         type=str,
         default="all",
-        choices=("all", "r1", "baseline"),
+        choices=("all", "r1", "r5", "baseline"),
     )
     p.add_argument("--expert-only-iters", type=int, default=200)
     p.add_argument("--expert-only-rows", type=str, default="1,2,4,8,16")
@@ -833,6 +840,7 @@ def _compile_expert_only_case(
     cfg: ErgoMegakernelConfig,
     *,
     body: str,
+    rows: int,
     mr: int,
     n_act: int,
     n_pool_exp: int,
@@ -847,7 +855,7 @@ def _compile_expert_only_case(
     vmem_limit_mib: int,
     tag: str,
 ) -> Any:
-    """Compile one isolated `(body, mr, n_act)` expert GEMM-pair loop on one core."""
+    """Compile one isolated `(body, rows, mr, n_act)` expert GEMM-pair loop."""
     from jax import lax
     from jax.experimental import pallas as pl
 
@@ -856,6 +864,9 @@ def _compile_expert_only_case(
     h = cfg.hidden_size
     i_moe = cfg.moe_intermediate_size
     is_baseline = body == "baseline"
+    is_r5 = body == "r5"
+    compact_vreg = is_r5 and rows <= 4
+    eff_rows = rows if is_r5 else mr
     wu_bytes = pool_alias.storage_size((ek_u // 2, en_u), jnp.uint8) if use_alias else 0
     wd_bytes = pool_alias.storage_size((ek_d // 2, en_d), jnp.uint8) if use_alias else 0
     su_bytes = pool_alias.storage_size((ek_u // 32, 8, en_u), F32) if use_alias else 0
@@ -926,9 +937,10 @@ def _compile_expert_only_case(
             en: int,
             wm_b: int,
             sm_b: int,
-            out_r: Any,
+            out_r: Any | None,
             do_relu2: bool,
-        ) -> None:
+        ) -> jax.Array | None:
+            out_rows = mat_x.shape[0]
             nc_tot = n_tot // en
             kc_tot = k_tot // ek
             n_t = nc_tot * kc_tot
@@ -991,10 +1003,13 @@ def _compile_expert_only_case(
 
             for it in range(min(nbe, n_t)):
                 _cp(it, it, wait=False)
+            out_chunks: list[jax.Array] = []
             si = 0
             for nc in range(nc_tot):
                 acc: Any = (
-                    jnp.zeros((mr, en), F32) if (is_baseline or kc_tot > 1) else None
+                    jnp.zeros((out_rows, en), F32)
+                    if (is_baseline or kc_tot > 1)
+                    else None
                 )
                 for kc in range(kc_tot):
                     sl = si % nbe
@@ -1011,35 +1026,60 @@ def _compile_expert_only_case(
                         ).reshape(ek, en)
                         t_acc = jnp.dot(x_sl, w_tile, preferred_element_type=F32)
                     else:
-                        wfp4 = (
-                            wsl.bitcast(jnp.float4_e2m1fn)[...] if use_alias else wb[sl]
-                        )
-                        sc_bf = (
-                            ssl[:, pl.ds(0, 32, 0), :].astype(BF16)
-                            if use_alias
-                            else jnp.broadcast_to(
-                                sb[sl].astype(BF16), (ek // 32, 32, en)
+                        if is_r5:
+                            wfp4_src = (
+                                wsl.bitcast(jnp.float4_e2m1fn)
+                                if use_alias
+                                else wb.at[sl]
                             )
-                        )
-                        t_acc = _dequant_mxfp4_chunked_dot(x_sl, wfp4, sc_bf, ek, en)
+                            sc_src = ssl if use_alias else sb.at[sl]
+                            t_acc = _r5_mxfp4_chunked_dot(
+                                x_sl, wfp4_src, sc_src, ek, en
+                            )
+                        else:
+                            wfp4 = (
+                                wsl.bitcast(jnp.float4_e2m1fn)[...]
+                                if use_alias
+                                else wb[sl]
+                            )
+                            sc_bf = (
+                                ssl[:, pl.ds(0, 32, 0), :].astype(BF16)
+                                if use_alias
+                                else jnp.broadcast_to(
+                                    sb[sl].astype(BF16), (ek // 32, 32, en)
+                                )
+                            )
+                            t_acc = _dequant_mxfp4_chunked_dot(
+                                x_sl, wfp4, sc_bf, ek, en
+                            )
                     acc = t_acc if acc is None else (acc + t_acc)
                     if si + nbe < n_t:
                         _cp(si + nbe, sl, wait=False)
                     si += 1
-                out_r[:, nc * en : (nc + 1) * en] = (
-                    _relu2_bf16(acc) if do_relu2 else round_bf16(acc)
+                val = _relu2_bf16(acc) if do_relu2 else round_bf16(acc)
+                if out_r is not None:
+                    out_r[:, nc * en : (nc + 1) * en] = val
+                else:
+                    out_chunks.append(val)
+            if out_r is None:
+                return (
+                    out_chunks[0]
+                    if len(out_chunks) == 1
+                    else jnp.concatenate(out_chunks, axis=1)
                 )
+            return None
 
         def _iter_fn(it_i: Any, _: Any) -> None:
             acc_v[...] = jnp.zeros((mr, h), F32)
             x_cur = x_v[...]
+            x_act = x_cur[:eff_rows] if compact_vreg else x_cur
 
             def _one_exp(e_i: Any, _e: Any) -> None:
                 e_idx = jax.lax.rem(it_i * n_act + e_i, n_pool_exp)
                 pltpu.make_async_copy(es_r.at[e_idx], es_v, exps_sem.at[0]).start()
                 use_sep_buf = is_baseline or not use_alias
-                _gemm(
-                    x_cur,
+                mid_act = _gemm(
+                    x_act,
                     up_r,
                     ups_r,
                     scrs[8] if use_sep_buf else None,
@@ -1051,11 +1091,14 @@ def _compile_expert_only_case(
                     en_u,
                     wu_bytes,
                     su_bytes,
-                    mid_v,
+                    None if compact_vreg else mid_v,
                     True,
                 )
-                _gemm(
-                    mid_v[...],
+                mid_in = (
+                    mid_act if (compact_vreg and mid_act is not None) else mid_v[...]
+                )
+                y_act = _gemm(
+                    mid_in,
                     dn_r,
                     dns_r,
                     scrs[10] if use_sep_buf else None,
@@ -1067,11 +1110,14 @@ def _compile_expert_only_case(
                     en_d,
                     wd_bytes,
                     sd_bytes,
-                    y_v,
+                    None if compact_vreg else y_v,
                     False,
                 )
                 pltpu.make_async_copy(es_r.at[e_idx], es_v, exps_sem.at[0]).wait()
-                yn = _rmsnorm_f32(y_v[...], es_v[...], cfg.rms_norm_eps)
+                y_in = y_act if (compact_vreg and y_act is not None) else y_v[...]
+                yn = _rmsnorm_f32(y_in, es_v[...], cfg.rms_norm_eps)
+                if compact_vreg and mr > eff_rows:
+                    yn = jnp.pad(yn, ((0, mr - eff_rows), (0, 0)))
                 acc_v[...] = acc_v[...] + yn
 
             jax.lax.fori_loop(0, n_act, _one_exp, None)
@@ -1099,6 +1145,77 @@ def _compile_expert_only_case(
     )
 
 
+def _expert_tile_params(
+    cfg: ErgoMegakernelConfig,
+    *,
+    body: str,
+    expert_k_tile: int | None,
+    expert_n_tile: int | None,
+    expert_buffer_count: int,
+    interpret: Any,
+) -> tuple[int, int, int, int, int, bool, int]:
+    """Return `(ek_u, en_u, ek_d, en_d, nbe, use_alias, bytes_per_expert)`."""
+    h = cfg.hidden_size
+    i_moe = cfg.moe_intermediate_size
+    if body == "baseline":
+        ek_u = min(h, 1024)
+        en_u = min(i_moe, 1024)
+        ek_d = min(i_moe, 1024)
+        en_d = min(h, 1024)
+        bytes_per_exp = (
+            h * i_moe // 2
+            + i_moe * h // 2
+            + (h // 32) * i_moe
+            + (i_moe // 32) * h
+            + h * 4
+        )
+        return ek_u, en_u, ek_d, en_d, 2, False, bytes_per_exp
+    ek_u = h if (expert_k_tile is None and h >= 4096) else min(h, expert_k_tile or 128)
+    en_u = (
+        (1024 if i_moe % 1024 == 0 else i_moe)
+        if expert_n_tile is None and h >= 4096
+        else min(i_moe, expert_n_tile or 128)
+    )
+    ek_d = (
+        i_moe
+        if (expert_k_tile is None and i_moe >= 4096)
+        else min(i_moe, expert_k_tile or 128)
+    )
+    en_d = (
+        (2048 if h % 2048 == 0 else h)
+        if expert_n_tile is None and h >= 4096
+        else min(h, expert_n_tile or 128)
+    )
+    n_t_max = max((h // ek_u) * (i_moe // en_u), (i_moe // ek_d) * (h // en_d))
+    nbe = min(expert_buffer_count, n_t_max)
+    use_alias = (
+        not interpret
+        and (ek_u // 2) % 32 == 0
+        and en_u % 128 == 0
+        and (ek_d // 2) % 32 == 0
+        and en_d % 128 == 0
+    )
+    bytes_per_exp = (
+        h * i_moe // 2
+        + i_moe * h // 2
+        + (h // 32) * i_moe * 4
+        + (i_moe // 32) * h * 4
+        + h * 4
+    )
+    return ek_u, en_u, ek_d, en_d, nbe, use_alias, bytes_per_exp
+
+
+def _diff_metrics(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
+    af = a.astype(np.float32)
+    bf = b.astype(np.float32)
+    diff = np.abs(af - bf)
+    denom = float(np.linalg.norm(bf)) + 1e-8
+    return {
+        "max_abs_diff": float(np.max(diff)),
+        "rel_l2_diff": float(np.linalg.norm(af - bf) / denom),
+    }
+
+
 def _run_expert_only_bench(
     cfg: ErgoMegakernelConfig,
     dev: Any,
@@ -1121,7 +1238,7 @@ def _run_expert_only_bench(
     l_moe = min(cfg.num_moe_layers, 16)
     er = 8
     n_pool_exp = l_moe * er
-    bodies = ("baseline", "r1") if body_mode == "all" else (body_mode,)
+    bodies = ("baseline", "r1", "r5") if body_mode == "all" else (body_mode,)
 
     key = jax.random.PRNGKey(0)
     k1, k2, k3 = jax.random.split(key, 3)
@@ -1132,23 +1249,57 @@ def _run_expert_only_bench(
         "bodies": list(bodies),
         "n_iters": int(n_iters),
         "cases": {},
+        "parity": {},
     }
 
-    for body in bodies:
-        if body == "baseline":
-            ek_u = min(h, 1024)
-            en_u = min(i_moe, 1024)
-            ek_d = min(i_moe, 1024)
-            en_d = min(h, 1024)
-            nbe = 2
-            use_alias = False
-            bytes_per_expert = (
-                h * i_moe // 2
-                + i_moe * h // 2
-                + (h // 32) * i_moe
-                + (i_moe // 32) * h
-                + h * 4
+    fp4_weights: tuple[Any, Any, Any, Any] | None = None
+
+    def _get_fp4_weights() -> tuple[Any, Any, Any, Any]:
+        nonlocal fp4_weights
+        if fp4_weights is None:
+            wu = jax.device_put(
+                jax.lax.bitcast_convert_type(
+                    jax.random.randint(
+                        k1, (n_pool_exp, h, i_moe // 2), 0, 256, jnp.uint8
+                    ),
+                    jnp.float4_e2m1fn,
+                ).reshape(n_pool_exp, h, i_moe),
+                dev,
             )
+            wd = jax.device_put(
+                jax.lax.bitcast_convert_type(
+                    jax.random.randint(
+                        k2, (n_pool_exp, i_moe, h // 2), 0, 256, jnp.uint8
+                    ),
+                    jnp.float4_e2m1fn,
+                ).reshape(n_pool_exp, i_moe, h),
+                dev,
+            )
+            su = jax.device_put(
+                jnp.full((n_pool_exp, h // 32, 1, i_moe), 0.125, F32), dev
+            )
+            sd = jax.device_put(
+                jnp.full((n_pool_exp, i_moe // 32, 1, h), 0.125, F32), dev
+            )
+            jax.block_until_ready((wu, wd, su, sd))
+            fp4_weights = (wu, wd, su, sd)
+        return fp4_weights
+
+    parity_rows = tuple(
+        dict.fromkeys([row_counts[0], *[r for r in row_counts if r >= 2][:1]])
+    )
+    parity_outputs: dict[tuple[str, int], np.ndarray] = {}
+
+    for body in bodies:
+        ek_u, en_u, ek_d, en_d, nbe, use_alias, bytes_per_expert = _expert_tile_params(
+            cfg,
+            body=body,
+            expert_k_tile=expert_k_tile,
+            expert_n_tile=expert_n_tile,
+            expert_buffer_count=expert_buffer_count,
+            interpret=interpret,
+        )
+        if body == "baseline":
             w_up = jax.device_put(
                 jax.random.randint(k1, (n_pool_exp, h // 2, i_moe), 0, 256, jnp.uint8),
                 dev,
@@ -1163,70 +1314,11 @@ def _run_expert_only_bench(
             s_dn = jax.device_put(
                 jnp.full((n_pool_exp, i_moe // 32, h), 124, jnp.uint8), dev
             )
+            jax.block_until_ready((w_up, w_dn, s_up, s_dn))
         else:
-            ek_u = (
-                h
-                if (expert_k_tile is None and h >= 4096)
-                else min(h, expert_k_tile or 128)
-            )
-            en_u = (
-                (1024 if i_moe % 1024 == 0 else i_moe)
-                if expert_n_tile is None and h >= 4096
-                else min(i_moe, expert_n_tile or 128)
-            )
-            ek_d = (
-                i_moe
-                if (expert_k_tile is None and i_moe >= 4096)
-                else min(i_moe, expert_k_tile or 128)
-            )
-            en_d = (
-                (2048 if h % 2048 == 0 else h)
-                if expert_n_tile is None and h >= 4096
-                else min(h, expert_n_tile or 128)
-            )
-            n_t_max = max((h // ek_u) * (i_moe // en_u), (i_moe // ek_d) * (h // en_d))
-            nbe = min(expert_buffer_count, n_t_max)
-            use_alias = (
-                not interpret
-                and (ek_u // 2) % 32 == 0
-                and en_u % 128 == 0
-                and (ek_d // 2) % 32 == 0
-                and en_d % 128 == 0
-            )
-            bytes_per_expert = (
-                h * i_moe // 2
-                + i_moe * h // 2
-                + (h // 32) * i_moe * 4
-                + (i_moe // 32) * h * 4
-                + h * 4
-            )
-            w_up = jax.device_put(
-                jax.lax.bitcast_convert_type(
-                    jax.random.randint(
-                        k1, (n_pool_exp, h, i_moe // 2), 0, 256, jnp.uint8
-                    ),
-                    jnp.float4_e2m1fn,
-                ).reshape(n_pool_exp, h, i_moe),
-                dev,
-            )
-            w_dn = jax.device_put(
-                jax.lax.bitcast_convert_type(
-                    jax.random.randint(
-                        k2, (n_pool_exp, i_moe, h // 2), 0, 256, jnp.uint8
-                    ),
-                    jnp.float4_e2m1fn,
-                ).reshape(n_pool_exp, i_moe, h),
-                dev,
-            )
-            s_up = jax.device_put(
-                jnp.full((n_pool_exp, h // 32, 1, i_moe), 0.125, F32), dev
-            )
-            s_dn = jax.device_put(
-                jnp.full((n_pool_exp, i_moe // 32, 1, h), 0.125, F32), dev
-            )
-        jax.block_until_ready((w_up, w_dn, s_up, s_dn))
+            w_up, w_dn, s_up, s_dn = _get_fp4_weights()
 
-        compiled_by_mr: dict[tuple[int, int], tuple[Any, float]] = {}
+        compiled_by_shape: dict[tuple[int, int], tuple[Any, float]] = {}
         for rows in row_counts:
             mr = max(8, ((rows + 7) // 8) * 8)
             x_raw = (jax.random.normal(k3, (mr, h), F32) * 0.02).astype(BF16)
@@ -1234,10 +1326,12 @@ def _run_expert_only_bench(
             x_in = jax.device_put(jnp.where(row_mask, x_raw, jnp.bfloat16(0.0)), dev)
             for n_act in occupancies:
                 tag = f"{body}_r{rows}_occ{n_act}"
-                if (mr, n_act) not in compiled_by_mr:
+                shape_key = (rows if body == "r5" else mr, n_act)
+                if shape_key not in compiled_by_shape:
                     fn = _compile_expert_only_case(
                         cfg,
                         body=body,
+                        rows=rows,
                         mr=mr,
                         n_act=n_act,
                         n_pool_exp=n_pool_exp,
@@ -1255,11 +1349,17 @@ def _run_expert_only_bench(
                     t0 = time.perf_counter()
                     compiled = fn.lower(x_in, w_up, s_up, w_dn, s_dn, exp_s).compile()
                     compile_s = time.perf_counter() - t0
-                    compiled_by_mr[(mr, n_act)] = (compiled, compile_s)
+                    compiled_by_shape[shape_key] = (compiled, compile_s)
                 else:
-                    compiled, compile_s = compiled_by_mr[(mr, n_act)]
+                    compiled, compile_s = compiled_by_shape[shape_key]
                 out = compiled(x_in, w_up, s_up, w_dn, s_dn, exp_s)
                 jax.block_until_ready(out)
+                if (
+                    body in ("r1", "r5")
+                    and rows in parity_rows
+                    and n_act == occupancies[0]
+                ):
+                    parity_outputs[(body, rows)] = np.asarray(out[:rows])
                 times_ms = []
                 for _ in range(5):
                     t_a = time.perf_counter()
@@ -1295,7 +1395,73 @@ def _run_expert_only_bench(
                 out.delete()
             x_in.delete()
 
-        for arr in (w_up, w_dn, s_up, s_dn):
+        if body == "baseline":
+            for arr in (w_up, w_dn, s_up, s_dn):
+                arr.delete()
+
+    if fp4_weights is not None:
+        w_up, w_dn, s_up, s_dn = fp4_weights
+        p_rows = row_counts[0]
+        p_mr = max(8, ((p_rows + 7) // 8) * 8)
+        p_occ = occupancies[0]
+        x_p_raw = (jax.random.normal(k3, (p_mr, h), F32) * 0.02).astype(BF16)
+        x_p = jax.device_put(
+            jnp.where(jnp.arange(p_mr)[:, None] < p_rows, x_p_raw, jnp.bfloat16(0.0)),
+            dev,
+        )
+        ek_u, en_u, ek_d, en_d, nbe, use_alias, _ = _expert_tile_params(
+            cfg,
+            body="r1",
+            expert_k_tile=expert_k_tile,
+            expert_n_tile=expert_n_tile,
+            expert_buffer_count=expert_buffer_count,
+            interpret=interpret,
+        )
+        if use_alias and ("r1", p_rows) in parity_outputs:
+            noalias_fn = _compile_expert_only_case(
+                cfg,
+                body="r1",
+                rows=p_rows,
+                mr=p_mr,
+                n_act=p_occ,
+                n_pool_exp=n_pool_exp,
+                n_iters=n_iters,
+                ek_u=ek_u,
+                en_u=en_u,
+                ek_d=ek_d,
+                en_d=en_d,
+                nbe=nbe,
+                use_alias=False,
+                interpret=interpret,
+                vmem_limit_mib=vmem_limit_mib,
+                tag="r1_noalias_parity",
+            )
+            noalias_c = noalias_fn.lower(x_p, w_up, s_up, w_dn, s_dn, exp_s).compile()
+            out_noalias = noalias_c(x_p, w_up, s_up, w_dn, s_dn, exp_s)
+            jax.block_until_ready(out_noalias)
+            m_alias = _diff_metrics(
+                parity_outputs[("r1", p_rows)], np.asarray(out_noalias[:p_rows])
+            )
+            results["parity"]["r1_alias_vs_noalias"] = m_alias
+            _log(
+                "[expert-only-parity] r1_alias_vs_noalias "
+                f"(rows={p_rows}, occ={p_occ}): {json.dumps(m_alias)}"
+            )
+            out_noalias.delete()
+        for pr in parity_rows:
+            if ("r1", pr) in parity_outputs and ("r5", pr) in parity_outputs:
+                m_r5 = _diff_metrics(
+                    parity_outputs[("r5", pr)], parity_outputs[("r1", pr)]
+                )
+                if pr == p_rows:
+                    results["parity"]["r5_vs_r1"] = m_r5
+                results["parity"][f"r5_vs_r1_r{pr}"] = m_r5
+                _log(
+                    f"[expert-only-parity] r5_vs_r1 (rows={pr}, occ={p_occ}): "
+                    f"{json.dumps(m_r5)}"
+                )
+        x_p.delete()
+        for arr in fp4_weights:
             arr.delete()
 
     exp_s.delete()
@@ -1405,13 +1571,6 @@ def main(argv: list[str] | None = None) -> int:
             "or --dry-run-cpu"
         )
 
-    row_buckets = _parse_row_buckets(args.row_buckets)
-    max_req_bucket = max(mq for _, mq, _ in row_buckets)
-    num_pages = max(4, max_req_bucket) * args.max_seq_pages
-    w_s, kv_s = _build_weight_and_kv_specs(
-        mesh, cfg, num_pages=num_pages, page_size=args.page_size
-    )
-
     interpret: Any = (
         pltpu.InterpretParams(detect_races=False) if args.dry_run_cpu else False
     )
@@ -1440,6 +1599,13 @@ def main(argv: list[str] | None = None) -> int:
             _log(f"[done] wrote {out_json}")
         _sync_all("expert_only_done")
         return 0
+
+    row_buckets = _parse_row_buckets(args.row_buckets)
+    max_req_bucket = max(mq for _, mq, _ in row_buckets)
+    num_pages = max(4, max_req_bucket) * args.max_seq_pages
+    w_s, kv_s = _build_weight_and_kv_specs(
+        mesh, cfg, num_pages=num_pages, page_size=args.page_size
+    )
 
     hier = 0 if args.dry_run_cpu else args.hier
     rsag = False if args.dry_run_cpu else args.rsag
@@ -1477,6 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
                 expert_k_tile=tiles["expert_k_tile"],
                 expert_n_tile=tiles["expert_n_tile"],
                 expert_buffer_count=int(tiles["expert_buffer_count"] or 3),
+                expert_body=args.expert_body,
                 skip_comm=use_skip_comm,
                 uniform_routing=use_uniform_routing,
                 vmem_limit_mib=args.vmem_limit_mib,
@@ -1602,6 +1769,7 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "status": "OK" if sanity_ok else "FAILED_SANITY",
         "backend": backend,
+        "expert_body": args.expert_body,
         "random_weights": bool(args.random_weights),
         "tp_size": mesh.size,
         "skip_comm": base_skip_comm,
