@@ -2064,7 +2064,8 @@ def test_static_dispatch_routed_experts_capture_parity(monkeypatch, gated, ep):
 
 
 @pytest.mark.parametrize(
-    "ep_impl", ["default", "adaptive", "none", "fp8_all_gather", "collection_chunks"]
+    "ep_impl",
+    ["default", "adaptive", "routing", "none", "fp8_all_gather", "collection_chunks"],
 )
 def test_stands_down_when_fused_ep_serves_layer(
     monkeypatch, ep_impl, fp8_moe_runner_kit
@@ -2072,8 +2073,9 @@ def test_stands_down_when_fused_ep_serves_layer(
     """An FP8 pure-EP layer armed with a fused EP kernel must not also be armed
     by fused_moe_decode: apply_monolithic returns from the fused EP branch
     before fused_moe_decode, so arming decode would drop the runner's shared
-    expert and routed_scaling_factor. The same holds when the MoE takes vLLM's
-    collectives (TPU_MOE_FP8_ALL_GATHER, or TPU_MOE_COLLECTION_CHUNK_SIZE > 0):
+    expert and routed_scaling_factor. Likewise for the routing MoE kernel.
+    The same holds when the MoE takes vLLM's collectives
+    (TPU_MOE_FP8_ALL_GATHER, or TPU_MOE_COLLECTION_CHUNK_SIZE > 0):
     apply_monolithic returns the pipelined GMM first. 'none' is the positive
     control: the same layer with neither arms, so a refusal in the other cases
     comes from the stand-down, not from another _admit check."""
@@ -2083,7 +2085,7 @@ def test_stands_down_when_fused_ep_serves_layer(
     from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
         vllm_adapter as adaptive_moe,
     )
-    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.layers.adapter import fused_moe_ep, routing_moe
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
         VllmMoERunner,  # noqa: F401
     )
@@ -2106,7 +2108,8 @@ def test_stands_down_when_fused_ep_serves_layer(
     # setitem on the module dict: undo deletes the key, so envs.__getattr__
     # reads the real environment again for later tests.
     for name, value in {
-        "USE_MOE_FUSED_EP_KERNEL": True,
+        "USE_MOE_FUSED_EP_KERNEL": ep_impl != "routing",
+        "TPU_USE_ROUTING_MOE": ep_impl == "routing",
         "MOE_FUSED_EP_KERNEL_MIN_TOKENS": 1,
         "MOE_FUSED_EP_SORTED_GATHER": False,
         "FUSED_MOE_DECODE_KERNEL": True,
@@ -2125,10 +2128,10 @@ def test_stands_down_when_fused_ep_serves_layer(
     monkeypatch.setattr(vllm_config, "get_current_vllm_config", lambda: cfg_stub)
     monkeypatch.setattr(adaptive_moe, "get_current_vllm_config", lambda: cfg_stub)
 
-    for mod in (fused_moe_ep, adaptive_moe, bridge):
+    for mod in (fused_moe_ep, adaptive_moe, routing_moe, bridge):
         monkeypatch.setattr(mod, "build_ep_mesh", lambda: mesh)
         monkeypatch.setattr(mod, "ep_mesh_index", lambda: 0)
-    for mod in (fused_moe_ep, adaptive_moe):
+    for mod in (fused_moe_ep, adaptive_moe, routing_moe):
         monkeypatch.setattr(mod, "ep_rank_order", lambda: tuple(range(n_ranks)))
         monkeypatch.setattr(mod, "ep_token_replica_groups", lambda **_k: ())
         monkeypatch.setattr(mod, "_build_op", lambda *_a, **_k: fake_ep_op)
@@ -2157,6 +2160,12 @@ def test_stands_down_when_fused_ep_serves_layer(
     )
     if ep_impl in ("none", "fp8_all_gather", "collection_chunks"):
         pass  # no fused EP op
+    elif ep_impl == "routing":
+        routing_op = routing_moe.prebuild_routing_moe(
+            routed, topk=topk, renormalize=True, activation="silu"
+        )
+        assert routing_op is not None
+        setattr(qm, routing_moe.ROUTING_MOE_OP_ATTR, routing_op)
     elif ep_impl == "adaptive":
         qm._use_adaptive_fused_moe = True
         qm._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(

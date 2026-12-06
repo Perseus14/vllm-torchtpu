@@ -491,6 +491,7 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
         VllmFp8MoEMethodTPU,
         moe_owns_collectives,
     )
+    from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
     cfg = runner.moe_config
     par = cfg.moe_parallel_config
@@ -511,13 +512,18 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
         return None
-    # apply_monolithic dispatches to an armed fused EP kernel first, so arming
-    # here would strip the runner's shared expert and routed scale for an op
-    # that never runs (and static dispatch would run decode ahead of fused EP).
-    if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):
+    # apply_monolithic dispatches to an armed fused EP or routing MoE kernel
+    # first, so arming here would strip the runner's shared expert and routed
+    # scale for an op that never runs (and static dispatch would run decode
+    # ahead of that kernel).
+    if (
+        qm._use_adaptive_fused_moe
+        or fused_moe_ep_supported(qm)
+        or routing_moe_supported(qm)
+    ):
         logger.info_once(
-            "FUSED_MOE_DECODE_KERNEL: a fused EP MoE kernel serves this layer; "
-            "the fused MoE decode kernel stands down on it."
+            "FUSED_MOE_DECODE_KERNEL: a fused EP or routing MoE kernel serves "
+            "this layer; the fused MoE decode kernel stands down on it."
         )
         return None
     # With vLLM's collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
