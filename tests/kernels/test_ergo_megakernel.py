@@ -1028,6 +1028,158 @@ def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
     assert np.array_equal(nxt_r5, nxt_r1)
 
 
+def _inproc_tp2_sanity_and_margin() -> None:
+    """Verify 32-prompt prompt loading, top-2 divergence margin, and aux compare."""
+    import json
+    import tempfile
+
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from scripts import benchmark_ergo_megakernel_m1b as m1b
+
+    assert len(m1b._R9_GREEDY_32) == 32
+    cfg = _tiny_cfg(quantization="mxfp4", aux_layers=(4,))
+    ckpt = _build_ckpt(cfg, seed=13)
+    mesh = make_ergo_tp_mesh(jax.devices("cpu"))
+    assert mesh.size == 2
+    w_jax = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
+    )
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=1,
+        page_size=8,
+        hier=0,
+        interpret=pltpu.InterpretParams(detect_races=False),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt = jax.device_put(
+        jnp.arange(8, dtype=jnp.int32)[None, :], NamedSharding(mesh, P())
+    )
+    kv = jax.device_put(
+        jnp.zeros(
+            (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        NamedSharding(mesh, P("tp")),
+    )
+    ctrl0 = np.full((3, 8), -1, dtype=np.int32)
+    ctrl0[2, :] = 0
+    ctrl0[0, :3] = [1, 2, 3]
+    ctrl0[1, :3] = [0, 1, 2]
+    nxt0, kv, aux0, lg0 = step(
+        jax.device_put(ctrl0, NamedSharding(mesh, P())), pt, w_jax, kv
+    )
+    toks_obs = [int(nxt0[0, 2])]
+    aux_chunks = [np.asarray(aux0[0, :, :3])]
+    lg_chunks = [
+        np.concatenate([np.asarray(lg0[r, 2]) for r in range(2)], axis=-1).astype(
+            np.float32
+        )
+    ]
+    pos = 3
+    for _ in range(3):
+        c1 = np.full((3, 8), -1, dtype=np.int32)
+        c1[2, :] = 0
+        c1[0, 0] = toks_obs[-1]
+        c1[1, 0] = pos
+        nxt1, kv, aux1, lg1 = step(
+            jax.device_put(c1, NamedSharding(mesh, P())), pt, w_jax, kv
+        )
+        toks_obs.append(int(nxt1[0, 0]))
+        aux_chunks.append(np.asarray(aux1[0, :, :1]))
+        lg_chunks.append(
+            np.concatenate([np.asarray(lg1[r, 0]) for r in range(2)], axis=-1).astype(
+                np.float32
+            )
+        )
+        pos += 1
+
+    # Find runner-up at pos=1 so we verify top-2 detection in _run_greedy_sanity.
+    lg_p1 = lg_chunks[1]
+    top2_p1 = sorted(
+        (int(i) for i in np.argpartition(lg_p1, -2)[-2:]),
+        key=lambda i: (-float(lg_p1[i]), i),
+    )
+    assert top2_p1[0] == toks_obs[1]
+    runner_up_1 = top2_p1[1]
+
+    vocab = {f"tok{i}": i for i in range(cfg.vocab_size)}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="tok0"))
+    tok.pre_tokenizer = Whitespace()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tok_path = os.path.join(tmpdir, "tokenizer.json")
+        tok.save(tok_path)
+        aux_path = os.path.join(tmpdir, "stock_aux.npz")
+        np.savez(
+            aux_path,
+            aux_layers=np.array([4], dtype=np.int32),
+            aux=np.concatenate(aux_chunks, axis=1),
+        )
+        # Verify loading 32 prompts with embedded _R9_GREEDY_32 + overrides.
+        p_jsonl = os.path.join(tmpdir, "prompts.jsonl")
+        with open(p_jsonl, "w", encoding="utf-8") as f:
+            for pid in m1b._R9_GREEDY_32:
+                f.write(json.dumps({"id": pid, "prompt": "tok1 tok2 tok3"}) + "\n")
+        loaded_32 = m1b._load_prompts(p_jsonl, max_prompts=32)
+        assert len(loaded_32) == 32
+        assert all(p["r9_greedy"] == m1b._R9_GREEDY_32[p["id"]] for p in loaded_32)
+
+        prompts_test = [
+            {
+                "id": "p_match",
+                "prompt": "tok1 tok2 tok3",
+                "r9_tokens": [f"tok{t}" for t in toks_obs],
+                "r9_greedy": " ".join(f"tok{t}" for t in toks_obs),
+            },
+            {
+                "id": "p_div1",
+                "prompt": "tok1 tok2 tok3",
+                "r9_tokens": [f"tok{toks_obs[0]}", f"tok{runner_up_1}", "tok0", "tok0"],
+                "r9_greedy": f"tok{toks_obs[0]} tok{runner_up_1} tok0 tok0",
+            },
+        ]
+        ok, res_l, summary, aux_cmp, kv_out = m1b._run_greedy_sanity(
+            mesh,
+            cfg,
+            w_jax,
+            step,
+            tok_path,
+            prompts_test,
+            num_pages=8,
+            max_seq_pages=8,
+            page_size=8,
+            greedy_tokens=4,
+            stock_aux_file=aux_path,
+        )
+        assert ok is True
+        assert res_l[0]["first_token_match_r9"] is True
+        assert res_l[0]["prefix_token_match_r9"] == 4
+        assert res_l[0]["first_divergence"] is None
+        assert res_l[1]["first_token_match_r9"] is True
+        assert res_l[1]["prefix_token_match_r9"] == 1
+        div1 = res_l[1]["first_divergence"]
+        assert div1 is not None and div1["pos"] == 1
+        assert div1["r9_is_mk_top2"] is True
+        assert div1["r9_rank_in_mk"] == 2
+        assert (
+            abs(div1["top1_top2_margin"] - float(lg_p1[top2_p1[0]] - lg_p1[top2_p1[1]]))
+            < 1e-5
+        )
+        assert summary["first_token_agree_r9"] == 2
+        assert summary["exact_full_match_r9"] == 1
+        assert summary["div_r9_is_top2_count"] == 1
+        assert aux_cmp["status"] == "ok"
+        assert aux_cmp["layers"][0]["rel_l2"] < 1e-6
+        del kv_out
+
+
 def _inproc_tpu7x_mosaic_compile(
     max_reqs: int, *, rsag: bool = False, skip_comm: bool = False
 ) -> None:
@@ -1164,6 +1316,7 @@ _SUBTESTS = {
     "tp16_collectives_modes_and_races": _inproc_tp16_collectives_modes_and_races,
     "tp32_collectives_z_rsag_and_races": _inproc_tp32_collectives_z_rsag_and_races,
     "tp2_wide_tile_r1_r5_parity": _inproc_tp2_wide_tile_r1_r5_parity,
+    "tp2_sanity_and_margin": _inproc_tp2_sanity_and_margin,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
@@ -1374,6 +1527,10 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
                 assert c["eff_hbm_gbs"] > 0.0
     for pk in ("r5_vs_r1", "r5_vs_r1_r1", "r5_vs_r1_r2"):
         assert exp["parity"][pk]["rel_l2_diff"] < 1e-2
+
+
+def test_m1b_greedy_sanity_and_divergence_margin() -> None:
+    _spawn_cpu_subtest(2, "tp2_sanity_and_margin")
 
 
 @pytest.mark.parametrize("max_reqs", [1, 4, 8, 16])

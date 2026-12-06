@@ -104,6 +104,137 @@ _FALLBACK_MMLU_PROMPTS: list[dict[str, str]] = [
     },
 ]
 
+_R9_GREEDY_32: dict[str, str] = {
+    "mmlu_dev_abstract_algebra_4": (
+        " A\nPage Ref: 143\nTopic: Rings\nSkill: Knowledge\n\n"
+        "Find the characteristic of the ring Z_3 × Z_4."
+    ),
+    "mmlu_dev_anatomy_4": (
+        " B\n\nWhich of the following is the body cavity that contains the lungs?\n"
+        "A. Abdominal\nB. Cranial\nC. Pleural\nD."
+    ),
+    "mmlu_dev_astronomy_2": (
+        " A\n\nWhat is the name of the galaxy that contains the Sun?\n"
+        "A. The Milky Way\nB. The Andromeda Galaxy\nC. The Large Magellan"
+    ),
+    "mmlu_dev_business_ethics_1": (
+        " B\n\n_______ is the direct attempt to formally or informally manage "
+        "ethical issues or problems, through specific policies, practices and "
+        "programmes.\nA. Corporate social responsibility\n"
+    ),
+    "mmlu_dev_clinical_knowledge_0": (
+        " A\n\nThe most important function of the sarcoplasmic reticulum in "
+        "skeletal muscle is to:\nA. synthesize proteins.\nB. release Ca2+.\nC"
+    ),
+    "mmlu_dev_college_biology_4": (
+        " B\n\nWhich of the following is a characteristic of a typical eukaryotic "
+        "gene?\nA. It is transcribed by RNA polymerase II\nB. It is translated by"
+    ),
+    "mmlu_dev_college_chemistry_2": (
+        " C\nStep 1: The methyl radical (CH3•) has three equivalent hydrogen "
+        "atoms (protons) with nuclear spin I = 1/2"
+    ),
+    "mmlu_dev_college_computer_science_0": (
+        " C\n\nWhich of the following is a regular expression for the set of all "
+        "strings over the alphabet {a, b} that contain exactly one a?\nA"
+    ),
+    "mmlu_dev_college_mathematics_3": (
+        " C\n\nIf f(x) = x^2 + 1 and g(x) = 2x - 3, then f(g("
+    ),
+    "mmlu_dev_college_physics_0": (
+        " A\n\nA refracting telescope consists of two converging lenses separated "
+        "by 100 cm. The eye-piece lens has a focal length of 20"
+    ),
+    "mmlu_dev_computer_security_0": (
+        " A\n\nSHA-1 has a block size of\nA. 160 bits\nB. 512 bits\nC. 62"
+    ),
+    "mmlu_dev_conceptual_physics_4": (
+        " B\n\nWhich of these three elements has the most mass per nucleon?\n"
+        "A. Hydrogen\nB. Iron\nC. Uranium\nD. Same in"
+    ),
+    "mmlu_dev_econometrics_0": (
+        " A\n\nThe following are multiple choice questions (with answers) about "
+        "econometrics.\n\nFor a stationary autoregressive process, shocks will\n"
+        "A. Eventually die away\n"
+    ),
+    "mmlu_dev_electrical_engineering_0": (
+        " D\n\nIn an SR latch built from NOR gates, which condition is not "
+        "allowed\nA. S=0, R=0\nB. S=0"
+    ),
+    "mmlu_dev_elementary_mathematics_4": (
+        " B\n\nWhich expression is equivalent to 12 x 15?\nA. (12 x 10) + (12 x "
+    ),
+    "mmlu_dev_formal_logic_0": (
+        " C\n\nSelect the best translation into predicate logic: Some people drive "
+        "on Mars.\nA. (∃x)(Px & Dx)\nB. (∃"
+    ),
+    "mmlu_dev_global_facts_4": (
+        " A\n\nIn the last 20 years, the proportion of the world population living "
+        "in extreme poverty has... *\nA. almost doubled\nB. remained"
+    ),
+    "mmlu_dev_high_school_biology_0": (
+        " A\n\nWhich of the following is not a way to form recombinant DNA?\n"
+        "A. Translation\nB. Conjugation\nC. Specialized transduction\nD."
+    ),
+    "mmlu_dev_high_school_chemistry_0": (
+        " C\n\nWhich of the following is considered a base anhydride?\n"
+        "A. NaOH\nB. Na2O\nC. Na2SO4\nD."
+    ),
+    "mmlu_dev_high_school_computer_science_2": (
+        ' C\n\nWhat is the output of "abc"[1:] in Python 3?\n'
+        "A. Error\nB. abc\nC. bc\nD."
+    ),
+    "mmlu_dev_high_school_geography_4": (
+        " C\n\nWhich one of the following is an example of a formal region?\n"
+        "A. The South\nB. The Bible Belt\nC. The Sun Belt"
+    ),
+    "mmlu_dev_high_school_mathematics_3": (
+        " D\n\nSimplify the expression: $$\\frac{1}{2} \\cdot \\frac{1}{3} \\cdot "
+        "\\frac{1}{4}"
+    ),
+    "mmlu_dev_high_school_physics_3": (
+        " D\n\nA 100 W light bulb is connected to a 120 V outlet. What is the "
+        "resistance of the light bulb?\nA"
+    ),
+    "mmlu_dev_high_school_psychology_4": (
+        " C\n\nWhich of the following is a characteristic of a good theory?\n"
+        "A. It is not testable.\nB. It is not falsifiable.\n"
+    ),
+    "mmlu_dev_human_aging_3": (
+        " B\n\nWhich of the following is not a risk factor for heart disease?\n"
+        "A. Smoking\nB. High blood pressure\nC. High cholesterol\nD"
+    ),
+    "mmlu_dev_logical_fallacies_3": (
+        " B\n\nArguing that what is true of the whole must be true of the parts is "
+        "the fallacy of...\nA. Division\nB. Composition\n"
+    ),
+    "mmlu_dev_machine_learning_1": (
+        " A\n\nWhich of the following is not a common activation function?\n"
+        "A. ReLU\nB. tanh\nC. sigmoid\nD. cosine\nAnswer"
+    ),
+    "mmlu_dev_marketing_0": (
+        " A\nDiff: 1\nSkill: Remember\nObjective: 02-01\nAACSB: Reflective "
+        "Thinking\nLearning Outcome: 02"
+    ),
+    "mmlu_dev_nutrition_4": (
+        " B\n\nWhat is the first-line drug for patients with type 2 diabetes and "
+        "cardiovascular disease, as of 2020?\nA. Ac"
+    ),
+    "mmlu_dev_philosophy_2": (
+        " C\n\nAccording to d'Holbach, the idea of free will is _____.\n"
+        "A. a necessary illusion\nB. a useful fiction\nC."
+    ),
+    "mmlu_dev_virology_3": (
+        " D\n\nWhich of the following is not a key element of a behavioral "
+        "intervention?\nA. Behavior change\nB. Behavior change theory\nC. Behavior "
+        "change"
+    ),
+    "mmlu_dev_world_religions_1": (
+        " A\n\nWhat is the Third Gem in Buddhism?\nA. The Dharma\n"
+        "B. The Sangha\nC. The Buddha\nD. The Bodhisatt"
+    ),
+}
+
 
 def _log(msg: str) -> None:
     if jax.process_index() == 0:
@@ -247,11 +378,32 @@ def _is_garbled_text(text: str, gen_ids: list[int]) -> bool:
     return printable < len(text) * 0.7
 
 
-def _load_prompts(prompt_file: str | None) -> list[dict[str, str]]:
+def _load_prompts(
+    prompt_file: str | None,
+    *,
+    r9_greedy_file: str = "",
+    max_prompts: int = 32,
+) -> list[dict[str, Any]]:
+    ref_by_id: dict[str, str] = dict(_R9_GREEDY_32)
+    ref_tokens_by_id: dict[str, list[str]] = {}
+    if r9_greedy_file and os.path.exists(r9_greedy_file):
+        with open(r9_greedy_file, encoding="utf-8") as rf:
+            for line in rf:
+                line = line.strip()
+                if not line:
+                    continue
+                r_row = json.loads(line)
+                rid = str(r_row.get("id", ""))
+                if rid and "text" in r_row:
+                    ref_by_id[rid] = str(r_row["text"])
+                if rid and isinstance(r_row.get("tokens"), list):
+                    ref_tokens_by_id[rid] = [str(t) for t in r_row["tokens"]]
+
     if not prompt_file or not os.path.exists(prompt_file):
-        return _FALLBACK_MMLU_PROMPTS[:2]
-    ref_by_id = {p["id"]: p["r9_greedy"] for p in _FALLBACK_MMLU_PROMPTS}
-    loaded: list[dict[str, str]] = []
+        out = [dict(p) for p in _FALLBACK_MMLU_PROMPTS]
+        return out[:max_prompts] if max_prompts > 0 else out
+
+    loaded: list[dict[str, Any]] = []
     with open(prompt_file, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -260,11 +412,21 @@ def _load_prompts(prompt_file: str | None) -> list[dict[str, str]]:
             row = json.loads(line)
             pid = str(row.get("id", f"prompt_{len(loaded)}"))
             text = row.get("prompt") or row.get("text") or row.get("input") or ""
-            if pid in ref_by_id and text:
-                loaded.append({"id": pid, "prompt": text, "r9_greedy": ref_by_id[pid]})
+            if text:
+                loaded.append(
+                    {
+                        "id": pid,
+                        "prompt": text,
+                        "r9_greedy": str(
+                            row.get("r9_greedy") or ref_by_id.get(pid, "")
+                        ),
+                        "r9_tokens": ref_tokens_by_id.get(pid, []),
+                    }
+                )
     if loaded:
-        return loaded[:2]
-    return _FALLBACK_MMLU_PROMPTS[:2]
+        return loaded[:max_prompts] if max_prompts > 0 else loaded
+    out = [dict(p) for p in _FALLBACK_MMLU_PROMPTS]
+    return out[:max_prompts] if max_prompts > 0 else out
 
 
 def _make_ctrl_pt_buffers(
@@ -351,37 +513,178 @@ def _summarize_expert_hits(hits_arr: jax.Array) -> dict[str, Any]:
     }
 
 
+def _inspect_logit_divergence(
+    logits_1d: np.ndarray, r9_id: int, tok_obj: Any
+) -> dict[str, Any]:
+    """Return top-1 vs top-2 margin and stock token rank on a 1D vocab vector."""
+    n_vocab = int(logits_1d.shape[0])
+    top2_cand = np.argpartition(logits_1d, -2)[-2:]
+    sorted_2 = sorted(
+        (int(idx) for idx in top2_cand),
+        key=lambda i: (-float(logits_1d[i]), i),
+    )
+    top1_id, top2_id = sorted_2[0], sorted_2[1]
+    top1_val = float(logits_1d[top1_id])
+    top2_val = float(logits_1d[top2_id])
+    r9_val = float(logits_1d[r9_id])
+    r9_rank = (
+        int(
+            np.sum(
+                (logits_1d > r9_val)
+                | ((logits_1d == r9_val) & (np.arange(n_vocab) < r9_id))
+            )
+        )
+        + 1
+    )
+    return {
+        "mk_top1_id": top1_id,
+        "mk_top1_token": tok_obj.decode([top1_id], skip_special_tokens=False),
+        "mk_top1_logit": top1_val,
+        "mk_top2_id": top2_id,
+        "mk_top2_token": tok_obj.decode([top2_id], skip_special_tokens=False),
+        "mk_top2_logit": top2_val,
+        "top1_top2_margin": top1_val - top2_val,
+        "r9_token_id": r9_id,
+        "r9_token": tok_obj.decode([r9_id], skip_special_tokens=False),
+        "r9_logit": r9_val,
+        "r9_rank_in_mk": r9_rank,
+        "r9_is_mk_top2": r9_id == top2_id,
+    }
+
+
+def _resolve_r9_ids(p_item: dict[str, Any], tok_obj: Any) -> list[int]:
+    ref_tokens = p_item.get("r9_tokens") or []
+    if ref_tokens:
+        mapped = [tok_obj.token_to_id(t) for t in ref_tokens]
+        if all(tid is not None for tid in mapped):
+            return [int(tid) for tid in mapped]
+    ref_text = str(p_item.get("r9_greedy", ""))
+    return (
+        list(tok_obj.encode(ref_text, add_special_tokens=False).ids) if ref_text else []
+    )
+
+
+def _compare_aux_states(
+    mk_aux_layers: tuple[int, ...],
+    mk_aux: np.ndarray,
+    stock_aux_file: str,
+    prompt_id: str,
+) -> dict[str, Any]:
+    """Compare captured `(n_aux, n_tok, h)` against a saved stock `.npz` dump."""
+    if not stock_aux_file or not os.path.exists(stock_aux_file):
+        return {"status": "not_provided"}
+    data = np.load(stock_aux_file)
+    if "aux" not in data:
+        return {"status": "missing_aux_key", "path": stock_aux_file}
+    ref_aux = np.asarray(data["aux"], dtype=np.float32)
+    ref_layers = (
+        [int(x) for x in data["aux_layers"].tolist()]
+        if "aux_layers" in data
+        else list(mk_aux_layers)
+    )
+    mk_by_layer = {layer_i: mk_aux[idx] for idx, layer_i in enumerate(mk_aux_layers)}
+    n_tok = int(min(mk_aux.shape[1], ref_aux.shape[1]))
+    per_layer: list[dict[str, Any]] = []
+    for ref_idx, layer_i in enumerate(ref_layers):
+        if layer_i not in mk_by_layer or n_tok <= 0:
+            continue
+        got = mk_by_layer[layer_i][:n_tok].astype(np.float32)
+        ref = ref_aux[ref_idx, :n_tok]
+        diff = got - ref
+        ref_norm = float(np.linalg.norm(ref))
+        rel_l2 = float(np.linalg.norm(diff) / (ref_norm + 1e-8))
+        max_abs = float(np.max(np.abs(diff)))
+        cos = float(
+            np.sum(got * ref) / ((float(np.linalg.norm(got)) * ref_norm) + 1e-12)
+        )
+        per_layer.append(
+            {
+                "layer": int(layer_i),
+                "rel_l2": rel_l2,
+                "max_abs": max_abs,
+                "cosine": cos,
+            }
+        )
+    return {
+        "status": "ok" if per_layer else "layer_mismatch",
+        "prompt_id": prompt_id,
+        "compared_tokens": n_tok,
+        "layers": per_layer,
+    }
+
+
 def _run_greedy_sanity(
     mesh: Mesh,
     cfg: ErgoMegakernelConfig,
     weights: dict[str, jax.Array],
     compiled_r4: Any,
     tokenizer_path: str,
-    prompts: list[dict[str, str]],
+    prompts: list[dict[str, Any]],
     *,
     num_pages: int,
     max_seq_pages: int,
     page_size: int,
     greedy_tokens: int,
-) -> tuple[bool, list[dict[str, Any]], jax.Array]:
-    """Verify greedy generation on real weights using `compiled_r4`."""
+    stock_aux_file: str = "",
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any], dict[str, Any], jax.Array]:
+    """Verify greedy generation on real weights and log top-2 divergence margins."""
     from tokenizers import Tokenizer
 
     tok_obj = Tokenizer.from_file(tokenizer_path)
     rep_sharding = NamedSharding(mesh, P())
+    tp_sharding = NamedSharding(mesh, P("tp"))
     mr = 8
     t_step = 4
     kv_caches = _allocate_kv_caches(
         mesh, cfg, num_pages=num_pages, page_size=page_size, seed_scale=0.0, seed=0
     )
 
+    slice_logits_row = jax.jit(
+        lambda lg, idx: jax.lax.dynamic_index_in_dim(lg, idx, axis=1, keepdims=False),
+        out_shardings=tp_sharding,
+    )
+
+    def _gather_logits_1d(lg_arr: jax.Array, row_idx: int) -> np.ndarray:
+        row_sh = slice_logits_row(lg_arr, jnp.int32(row_idx))
+        gathered = (
+            np.asarray(multihost_utils.process_allgather(row_sh, tiled=True))
+            if jax.process_count() > 1
+            else np.asarray(row_sh)
+        )
+        return gathered.reshape(-1).astype(np.float32)[: cfg.vocab_size]
+
+    def _check_divergence(
+        pos_idx: int,
+        chosen_id: int,
+        r9_seq: list[int],
+        lg_tensor: jax.Array,
+        row_idx: int,
+    ) -> dict[str, Any] | None:
+        if pos_idx >= len(r9_seq):
+            return None
+        r9_id = int(r9_seq[pos_idx])
+        if chosen_id == r9_id:
+            return None
+        has_full = int(lg_tensor.shape[0]) * int(lg_tensor.shape[2]) >= cfg.vocab_size
+        info: dict[str, Any] = {
+            "pos": pos_idx,
+            "mk_token_id": chosen_id,
+            "r9_token_id": r9_id,
+        }
+        if has_full:
+            logits_1d = _gather_logits_1d(lg_tensor, row_idx)
+            info.update(_inspect_logit_divergence(logits_1d, r9_id, tok_obj))
+        return info
+
     pt_np = np.arange(max_seq_pages, dtype=np.int32)[None, :]
     pt_dev = jax.device_put(pt_np, rep_sharding)
 
     results: list[dict[str, Any]] = []
     all_ok = True
+    capture_aux = bool(stock_aux_file and os.path.exists(stock_aux_file))
+    p0_aux_chunks: list[np.ndarray] = []
 
-    for p_item in prompts:
+    for p_idx, p_item in enumerate(prompts):
         kv_caches.delete()
         gc.collect()
         kv_caches = _allocate_kv_caches(
@@ -392,8 +695,14 @@ def _run_greedy_sanity(
         if len(prompt_ids) + greedy_tokens + t_step >= max_seq_pages * page_size:
             raise ValueError(f"Prompt too long for max_seq_pages={max_seq_pages}")
 
+        r9_ids = _resolve_r9_ids(p_item, tok_obj)
+        ref_text = str(p_item.get("r9_greedy", ""))
+        first_div: dict[str, Any] | None = None
+
         finite_ok = True
         next_id = 0
+        last_lg: jax.Array | None = None
+        last_valid = 0
         for off in range(0, len(prompt_ids), t_step):
             chunk = prompt_ids[off : off + t_step]
             valid = len(chunk)
@@ -403,14 +712,20 @@ def _run_greedy_sanity(
             ctrl_np[1, :valid] = np.arange(off, off + valid, dtype=np.int32)
             ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
             res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
-            tok_arr, kv_caches, aux_arr = res[0], res[1], res[2]
-            jax.block_until_ready((tok_arr, kv_caches, aux_arr))
+            tok_arr, kv_caches, aux_arr, lg_arr = res[0], res[1], res[2], res[3]
+            jax.block_until_ready((tok_arr, kv_caches, aux_arr, lg_arr))
             ctrl_dev.delete()
             if not _check_aux_finite_global(aux_arr):
                 finite_ok = False
                 break
+            if capture_aux and p_idx == 0 and jax.process_index() == 0:
+                p0_aux_chunks.append(
+                    np.asarray(aux_arr.addressable_shards[0].data)[0, :, :valid]
+                )
             local_tok = np.asarray(tok_arr.addressable_shards[0].data)[0, :mr]
             next_id = int(local_tok[valid - 1])
+            last_lg = lg_arr
+            last_valid = valid
 
         gen_ids: list[int] = []
         pos = len(prompt_ids)
@@ -418,6 +733,10 @@ def _run_greedy_sanity(
             if not (0 <= next_id < cfg.vocab_size):
                 finite_ok = False
             else:
+                if last_lg is not None:
+                    first_div = _check_divergence(
+                        0, next_id, r9_ids, last_lg, last_valid - 1
+                    )
                 gen_ids.append(next_id)
                 for _ in range(greedy_tokens - 1):
                     ctrl_np = np.full((3, mr), -1, dtype=np.int32)
@@ -426,17 +745,25 @@ def _run_greedy_sanity(
                     ctrl_np[1, 0] = pos
                     ctrl_dev = jax.device_put(ctrl_np, rep_sharding)
                     res = compiled_r4(ctrl_dev, pt_dev, weights, kv_caches)
-                    tok_arr, kv_caches, aux_arr = res[0], res[1], res[2]
-                    jax.block_until_ready((tok_arr, kv_caches, aux_arr))
+                    tok_arr, kv_caches, aux_arr, lg_arr = res[0], res[1], res[2], res[3]
+                    jax.block_until_ready((tok_arr, kv_caches, aux_arr, lg_arr))
                     ctrl_dev.delete()
                     if not _check_aux_finite_global(aux_arr):
                         finite_ok = False
                         break
+                    if capture_aux and p_idx == 0 and jax.process_index() == 0:
+                        p0_aux_chunks.append(
+                            np.asarray(aux_arr.addressable_shards[0].data)[0, :, :1]
+                        )
                     local_tok = np.asarray(tok_arr.addressable_shards[0].data)[0, :mr]
                     next_id = int(local_tok[0])
                     if not (0 <= next_id < cfg.vocab_size):
                         finite_ok = False
                         break
+                    if first_div is None:
+                        first_div = _check_divergence(
+                            len(gen_ids), next_id, r9_ids, lg_arr, 0
+                        )
                     gen_ids.append(next_id)
                     pos += 1
 
@@ -445,17 +772,13 @@ def _run_greedy_sanity(
         if garbled:
             all_ok = False
 
-        ref_text = p_item.get("r9_greedy", "")
-        r9_ids = (
-            tok_obj.encode(ref_text, add_special_tokens=False).ids if ref_text else []
-        )
         prefix_tok_match = 0
         for a, b in zip(gen_ids, r9_ids):
             if a != b:
                 break
             prefix_tok_match += 1
 
-        rec = {
+        rec: dict[str, Any] = {
             "id": p_item["id"],
             "prompt_tokens": len(prompt_ids),
             "generated_tokens": len(gen_ids),
@@ -465,21 +788,65 @@ def _run_greedy_sanity(
                 gen_ids and r9_ids and gen_ids[0] == r9_ids[0]
             ),
             "prefix_token_match_r9": prefix_tok_match,
+            "first_divergence": first_div,
             "generated_text": gen_text,
             "r9_greedy_text": ref_text,
             "generated_ids": gen_ids,
         }
         results.append(rec)
+        div_str = ""
+        if first_div and "top1_top2_margin" in first_div:
+            div_str = (
+                f" div@{first_div['pos']}(margin={first_div['top1_top2_margin']:.4f},"
+                f"r9_rank={first_div['r9_rank_in_mk']},"
+                f"r9_top2={first_div['r9_is_mk_top2']})"
+            )
         _log(
             f"[sanity] {p_item['id']}: finite={finite_ok} garbled={garbled} "
             f"first_tok_match={rec['first_token_match_r9']} "
-            f"prefix_match={prefix_tok_match}/{len(gen_ids)}\n"
-            f"  mk_text={gen_text!r}\n"
-            f"  r9_text={ref_text!r}"
+            f"prefix_match={prefix_tok_match}/{len(gen_ids)}{div_str}"
         )
 
+    margins = [
+        float(r["first_divergence"]["top1_top2_margin"])
+        for r in results
+        if r["first_divergence"] and "top1_top2_margin" in r["first_divergence"]
+    ]
+    r9_refs = [r for r in results if r["r9_greedy_text"]]
+    sanity_summary = {
+        "num_prompts": len(results),
+        "finite_ok_count": sum(1 for r in results if r["finite_ok"]),
+        "coherent_count": sum(1 for r in results if not r["garbled"]),
+        "r9_ref_count": len(r9_refs),
+        "first_token_agree_r9": sum(1 for r in r9_refs if r["first_token_match_r9"]),
+        "exact_full_match_r9": sum(
+            1
+            for r in r9_refs
+            if r["generated_tokens"] > 0
+            and r["prefix_token_match_r9"] >= min(greedy_tokens, r["generated_tokens"])
+            and r["first_divergence"] is None
+        ),
+        "diverged_count": sum(1 for r in r9_refs if r["first_divergence"] is not None),
+        "div_r9_is_top2_count": sum(
+            1
+            for r in results
+            if r["first_divergence"] and r["first_divergence"].get("r9_is_mk_top2")
+        ),
+        "div_max_margin": max(margins) if margins else 0.0,
+        "div_median_margin": float(statistics.median(margins)) if margins else 0.0,
+    }
+    _log(f"[sanity-summary] {json.dumps(sanity_summary)}")
+
+    aux_compare: dict[str, Any] = {"status": "not_provided"}
+    if capture_aux and jax.process_index() == 0 and p0_aux_chunks:
+        mk_aux_cat = np.concatenate(p0_aux_chunks, axis=1)
+        aux_compare = _compare_aux_states(
+            cfg.aux_layers, mk_aux_cat, stock_aux_file, prompts[0]["id"]
+        )
+        _log(f"[sanity-aux] {json.dumps(aux_compare)}")
+
     pt_dev.delete()
-    return all_ok, results, kv_caches
+    return all_ok, results, sanity_summary, aux_compare, kv_caches
 
 
 def _run_bench_case(
@@ -790,6 +1157,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="/gcs/tools/references/benchmark_prompts/mmlu_subset.jsonl",
     )
+    p.add_argument("--r9-greedy-file", type=str, default="")
+    p.add_argument("--max-sanity-prompts", type=int, default=32)
+    p.add_argument("--stock-aux-file", type=str, default="")
+    p.add_argument("--aux-layers", type=str, default="")
     p.add_argument("--greedy-tokens", type=int, default=32)
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--hier", type=int, default=None)
@@ -1560,9 +1931,14 @@ def main(argv: list[str] | None = None) -> int:
         cfg = _dry_run_cfg()
     elif args.weights_dir:
         base_cfg = load_ergo_config_from_dir(args.weights_dir, aux_layers=())
-        cfg = ErgoMegakernelConfig(
-            **{**asdict(base_cfg), "aux_layers": (base_cfg.num_hidden_layers,)}
-        )
+        aux_layers: tuple[int, ...] = (base_cfg.num_hidden_layers,)
+        if args.aux_layers.strip():
+            aux_layers = tuple(int(x) for x in args.aux_layers.split(",") if x.strip())
+        elif args.stock_aux_file and os.path.exists(args.stock_aux_file):
+            with np.load(args.stock_aux_file) as aux_npz:
+                if "aux_layers" in aux_npz:
+                    aux_layers = tuple(int(x) for x in aux_npz["aux_layers"].tolist())
+        cfg = ErgoMegakernelConfig(**{**asdict(base_cfg), "aux_layers": aux_layers})
     elif args.random_weights or args.expert_only:
         cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(64,))
     else:
@@ -1707,6 +2083,50 @@ def main(argv: list[str] | None = None) -> int:
         use_uniform_routing=base_uniform_routing,
         tag_prefix="baseline" if args.comm_ablation else "",
     )
+    tokenizer_path = (
+        os.path.join(args.weights_dir, "tokenizer.json") if args.weights_dir else ""
+    )
+    need_sanity = bool(
+        not args.skip_greedy
+        and not args.random_weights
+        and not args.dry_run_cpu
+        and tokenizer_path
+        and os.path.exists(tokenizer_path)
+    )
+    compiled_r4_sanity: Any = None
+    if need_sanity:
+        tiles_r4 = _tiles_for_mr(cfg, 8, args)
+        sanity_step_fn = make_ergo_decode_step(
+            mesh,
+            cfg,
+            T=4,
+            max_reqs=1,
+            page_size=args.page_size,
+            hier=hier,
+            rsag=rsag,
+            comm_mode=comm_mode,
+            interpret=interpret,
+            return_logits=True,
+            return_expert_hits=False,
+            k_tile=int(tiles_r4["k_tile"] or 1024),
+            n_tile=int(tiles_r4["n_tile"] or 1024),
+            expert_k_tile=tiles_r4["expert_k_tile"],
+            expert_n_tile=tiles_r4["expert_n_tile"],
+            expert_buffer_count=int(tiles_r4["expert_buffer_count"] or 3),
+            expert_body=args.expert_body,
+            skip_comm=False,
+            uniform_routing=False,
+            vmem_limit_mib=args.vmem_limit_mib,
+        )
+        ctrl_r4 = jax.ShapeDtypeStruct(
+            (3, 8), jnp.int32, sharding=NamedSharding(mesh, P())
+        )
+        pt_r4 = jax.ShapeDtypeStruct(
+            (1, args.max_seq_pages), jnp.int32, sharding=NamedSharding(mesh, P())
+        )
+        t_cs0 = time.perf_counter()
+        compiled_r4_sanity = sanity_step_fn.lower(ctrl_r4, pt_r4, w_s, kv_s).compile()
+        _log(f"[compile] sanity_r4_logits: {time.perf_counter() - t_cs0:.2f}s")
 
     _sync_all("compiled")
     hbm_post_compile = _gather_hbm_stats(mesh)
@@ -1740,30 +2160,35 @@ def main(argv: list[str] | None = None) -> int:
 
     sanity_ok = True
     sanity_results: list[dict[str, Any]] = []
-    tokenizer_path = (
-        os.path.join(args.weights_dir, "tokenizer.json") if args.weights_dir else ""
-    )
-    if (
-        not args.skip_greedy
-        and not args.random_weights
-        and not args.dry_run_cpu
-        and tokenizer_path
-        and os.path.exists(tokenizer_path)
-    ):
-        prompts = _load_prompts(args.prompt_file)
-        compiled_r4 = compiled_cases["r4_mr8"][0]
-        sanity_ok, sanity_results, kv_caches = _run_greedy_sanity(
+    sanity_summary: dict[str, Any] = {}
+    sanity_aux_compare: dict[str, Any] = {"status": "not_run"}
+    if need_sanity:
+        prompts = _load_prompts(
+            args.prompt_file,
+            r9_greedy_file=args.r9_greedy_file,
+            max_prompts=args.max_sanity_prompts,
+        )
+        (
+            sanity_ok,
+            sanity_results,
+            sanity_summary,
+            sanity_aux_compare,
+            kv_caches,
+        ) = _run_greedy_sanity(
             mesh,
             cfg,
             weights,
-            compiled_r4,
+            compiled_r4_sanity,
             tokenizer_path,
             prompts,
             num_pages=num_pages,
             max_seq_pages=args.max_seq_pages,
             page_size=args.page_size,
             greedy_tokens=args.greedy_tokens,
+            stock_aux_file=args.stock_aux_file,
         )
+        del compiled_r4_sanity
+        gc.collect()
         _sync_all("post_sanity")
 
     report: dict[str, Any] = {
@@ -1788,6 +2213,8 @@ def main(argv: list[str] | None = None) -> int:
             "post_kv": hbm_post_kv,
         },
         "sanity_ok": sanity_ok,
+        "sanity_summary": sanity_summary,
+        "sanity_aux_compare": sanity_aux_compare,
         "sanity": sanity_results,
         "baselines_ms": {
             "r9_verify_t16": _BASELINE_R9_VERIFY_MS,
