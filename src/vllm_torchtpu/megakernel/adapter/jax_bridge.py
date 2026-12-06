@@ -139,6 +139,9 @@ def sharded_jax_callable(
     return call
 
 
+_FLOAT4_X2 = getattr(torch, "float4_e2m1fn_x2", None)
+
+
 def torch_cpu_to_jax(
     t: torch.Tensor, sharding: NamedSharding | None = None
 ) -> jax.Array:
@@ -156,7 +159,12 @@ def torch_cpu_to_jax(
             "without it JAX narrows it to 32 bits. Pass a 32-bit tensor or "
             "enable x64"
         )
-    if t_c.dtype == torch.float8_e4m3fn:
+    if _FLOAT4_X2 is not None and t_c.dtype == _FLOAT4_X2:
+        u8 = jnp.asarray(t_c.view(torch.uint8).numpy())
+        arr = jax.lax.bitcast_convert_type(u8, jnp.float4_e2m1fn).reshape(
+            *u8.shape[:-1], u8.shape[-1] * 2
+        )
+    elif t_c.dtype == torch.float8_e4m3fn:
         arr = jnp.asarray(t_c.view(torch.uint8).numpy()).view(jnp.float8_e4m3fn)
     elif t_c.dtype == torch.bfloat16:
         arr = jnp.asarray(t_c.view(torch.uint16).numpy()).view(jnp.bfloat16)
@@ -237,13 +245,17 @@ def _out_structs(
     structs = []
     for i, t in enumerate(operands):
         shape = tuple(t.shape)
+        if _FLOAT4_X2 is not None and t.dtype == _FLOAT4_X2:
+            if len(shape) > 0:
+                shape = (*shape[:-1], shape[-1] * 2)
+            jax_dtype = jnp.float4_e2m1fn
+        else:
+            jax_dtype = _TORCH_TO_JAX_DTYPE[t.dtype]
         sharding = None
         if mesh is not None:
             shape = get_global_shape(shape, mesh, in_specs[i])
             sharding = NamedSharding(mesh, in_specs[i])
-        structs.append(
-            jax.ShapeDtypeStruct(shape, _TORCH_TO_JAX_DTYPE[t.dtype], sharding=sharding)
-        )
+        structs.append(jax.ShapeDtypeStruct(shape, jax_dtype, sharding=sharding))
     outs = jax.tree.leaves(jax.eval_shape(fn, *structs))
     if len(outs) != n_out:
         raise ValueError(f"step returned {len(outs)} outputs, out_specs has {n_out}")

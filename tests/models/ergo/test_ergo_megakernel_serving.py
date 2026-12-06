@@ -1,0 +1,855 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU serving-integration and KV-sharing parity tests for Ergo megakernel."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import os
+from contextlib import ExitStack
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from torch import nn
+from vllm.config import (
+    DeviceConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.config.compilation import CompilationMode
+from vllm.distributed.parallel_state import (
+    destroy_distributed_environment,
+    destroy_model_parallel,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
+
+from vllm_torchtpu.kernels.ergo_megakernel import ErgoMegakernelConfig
+from vllm_torchtpu.megakernel.adapter import agreement as agreement_mod
+from vllm_torchtpu.megakernel.adapter import driver as driver_mod
+from vllm_torchtpu.megakernel.adapter import stepping, testing
+from vllm_torchtpu.megakernel.adapter.hooks import StepContext
+from vllm_torchtpu.models.ergo import config as ergo_cfg_mod
+from vllm_torchtpu.models.ergo import megakernel as ergo_mk_mod
+from vllm_torchtpu.models.ergo import model as ergo_model_mod
+
+_PAGE_SIZE = 8
+_NUM_BLOCKS = 24
+
+
+def _tiny_serving_cfg() -> ErgoMegakernelConfig:
+    return ErgoMegakernelConfig(
+        vocab_size=256,
+        hidden_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        local_attention_window=8,
+        global_attention_every_n_layers=2,
+        global_attention_scale=1.25,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=256,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_intermediate_size=256,
+        quantization="mxfp4",
+        aux_layers=(0, 2, 4),
+    )
+
+
+def _to_hf_config(cfg: ErgoMegakernelConfig) -> ergo_cfg_mod.ErgoConfig:
+    hf = ergo_cfg_mod.ErgoConfig(
+        vocab_size=cfg.vocab_size,
+        hidden_size=cfg.hidden_size,
+        num_hidden_layers=cfg.num_hidden_layers,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        max_position_embeddings=256,
+        rope_theta=cfg.rope_theta,
+        rms_norm_eps=cfg.rms_norm_eps,
+        local_attention_window=cfg.local_attention_window,
+        global_attention_every_n_layers=cfg.global_attention_every_n_layers,
+        global_attention_scale=cfg.global_attention_scale,
+        num_dense_blocks=cfg.num_dense_blocks,
+        first_dense_intermediate_size=cfg.first_dense_intermediate_size,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        moe_intermediate_size=cfg.moe_intermediate_size,
+        shared_intermediate_size=cfg.shared_intermediate_size,
+        moe_routed_scaling_factor=cfg.moe_routed_scaling_factor,
+    )
+    hf.architectures = ["ErgoForCausalLM"]
+    return hf
+
+
+def _build_ckpt(cfg: ErgoMegakernelConfig, seed: int = 17) -> dict[str, torch.Tensor]:
+    rng = torch.Generator().manual_seed(seed)
+    h, hd = cfg.hidden_size, cfg.head_dim
+    heads, kvh = cfg.num_attention_heads, cfg.num_key_value_heads
+
+    def mat(*s: int, fan_in: int) -> torch.Tensor:
+        return (torch.randn(s, generator=rng) / math.sqrt(fan_in)).to(torch.bfloat16)
+
+    def gain(*s: int) -> torch.Tensor:
+        return 1.0 + 0.1 * torch.randn(s, generator=rng)
+
+    ckpt: dict[str, torch.Tensor] = {
+        "tok_embeddings.weight": torch.randn(cfg.vocab_size, h, generator=rng),
+        "norm.weight": gain(h),
+        "output.weight": mat(cfg.vocab_size, h, fan_in=h),
+    }
+    for li in range(cfg.num_hidden_layers):
+        p = f"layers.{li}"
+        qkv_rows = (heads + 2 * kvh) * hd
+        ckpt |= {
+            f"{p}.attention_norm.weight": gain(h),
+            f"{p}.attention.wqkv.weight": mat(qkv_rows, h, fan_in=h),
+            f"{p}.attention.q_norm.weight": gain(hd),
+            f"{p}.attention.k_norm.weight": gain(hd),
+            f"{p}.attention.wo.weight": mat(h, heads * hd, fan_in=heads * hd),
+            f"{p}.post_attention_norm.weight": gain(h),
+            f"{p}.post_attention_residual.scale": 0.2 * torch.randn(h, generator=rng),
+            f"{p}.ffn_norm.weight": gain(h),
+            f"{p}.post_ffn_norm.weight": gain(h),
+            f"{p}.post_ffn_residual.scale": 0.2 * torch.randn(h, generator=rng),
+        }
+        ff = f"{p}.feed_forward"
+        if not cfg.is_moe_layer(li):
+            ckpt[f"{ff}.up.weight"] = mat(
+                cfg.first_dense_intermediate_size, h, fan_in=h
+            )
+            ckpt[f"{ff}.down.weight"] = mat(
+                h,
+                cfg.first_dense_intermediate_size,
+                fan_in=cfg.first_dense_intermediate_size,
+            )
+        else:
+            ckpt |= {
+                f"{ff}.gate_kernel": mat(h, cfg.num_experts, fan_in=h),
+                f"{ff}.router_bias": 0.2 * torch.randn(cfg.num_experts, generator=rng),
+                f"{ff}.expert_output_norm.scale": gain(cfg.num_experts, h),
+                f"{ff}.shared_up_proj": mat(h, cfg.shared_intermediate_size, fan_in=h),
+                f"{ff}.shared_down_proj": mat(
+                    cfg.shared_intermediate_size,
+                    h,
+                    fan_in=cfg.shared_intermediate_size,
+                ),
+                f"{ff}.shared_expert_output_norm.scale": gain(h),
+                f"{ff}.up_proj": torch.randint(
+                    0,
+                    256,
+                    (cfg.num_experts, cfg.moe_intermediate_size, h // 2),
+                    generator=rng,
+                    dtype=torch.uint8,
+                ),
+                f"{ff}.up_proj_scale": torch.randint(
+                    121,
+                    125,
+                    (cfg.num_experts, cfg.moe_intermediate_size, h // 32),
+                    generator=rng,
+                    dtype=torch.uint8,
+                ),
+                f"{ff}.down_proj": torch.randint(
+                    0,
+                    256,
+                    (cfg.num_experts, h, cfg.moe_intermediate_size // 2),
+                    generator=rng,
+                    dtype=torch.uint8,
+                ),
+                f"{ff}.down_proj_scale": torch.randint(
+                    121,
+                    125,
+                    (cfg.num_experts, h, cfg.moe_intermediate_size // 32),
+                    generator=rng,
+                    dtype=torch.uint8,
+                ),
+            }
+    return ckpt
+
+
+class _ActiveFwd:
+    attn_metadata: dict[str, Any] = {}
+
+
+_ACTIVE_FWD = _ActiveFwd()
+
+
+class _PagedFp8KvEagerAttention(nn.Module):
+    """CPU paged attention sharing `(num_blocks, page_size, 1, 4, head_dim)`
+    FP8 KV caches with the Ergo megakernel via `_ACTIVE_FWD.attn_metadata`."""
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        num_kv_heads: int,
+        *,
+        prefix: str = "",
+        per_layer_sliding_window: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__()
+        del kwargs
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = scale
+        self.num_kv_heads = num_kv_heads
+        self.layer_name = prefix
+        self.prefix = prefix
+        self.window = per_layer_sliding_window
+        self.kv_cache: list[torch.Tensor] = []
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        md = _ACTIVE_FWD.attn_metadata[self.layer_name]
+        kv = self.kv_cache[0]  # (num_blocks, page_size, 1, 4, head_dim) FP8
+        page_size = kv.shape[1]
+        num_seqs = int(md.num_seqs)
+        qsl = md.query_start_loc
+        pos_all = md.input_positions
+        bt = md.block_tables.reshape(int(md.seq_lens.shape[0]), -1)
+        groups = self.num_heads // self.num_kv_heads
+        out_chunks: list[torch.Tensor] = []
+
+        for r in range(num_seqs):
+            s0, s1 = int(qsl[r]), int(qsl[r + 1])
+            q_len = s1 - s0
+            for t in range(q_len):
+                p = int(pos_all[s0 + t])
+                blk = int(bt[r, p // page_size])
+                off = p % page_size
+                kv[blk, off, 0, 0, :] = (
+                    k[s0 + t].reshape(self.head_size).to(torch.float8_e4m3fn)
+                )
+                kv[blk, off, 0, 1, :] = (
+                    v[s0 + t].reshape(self.head_size).to(torch.float8_e4m3fn)
+                )
+
+            p_end = int(pos_all[s1 - 1])
+            p_start = (
+                max(0, int(pos_all[s0]) - (self.window - 1))
+                if self.window is not None
+                else 0
+            )
+            ks: list[torch.Tensor] = []
+            vs: list[torch.Tensor] = []
+            for kp in range(p_start, p_end + 1):
+                blk = int(bt[r, kp // page_size])
+                off = kp % page_size
+                ks.append(kv[blk, off, 0, 0, :].to(q.dtype))
+                vs.append(kv[blk, off, 0, 1, :].to(q.dtype))
+            k_seq = torch.stack(ks, dim=0)  # (seq, hd)
+            v_seq = torch.stack(vs, dim=0)
+            k_exp = k_seq[None, :, :].expand(self.num_heads, -1, -1)
+            v_exp = v_seq[None, :, :].expand(self.num_heads, -1, -1)
+            q_r = (
+                q[s0:s1].reshape(q_len, self.num_heads, self.head_size).transpose(0, 1)
+            )
+            sc = torch.matmul(q_r.float(), k_exp.float().transpose(1, 2)) * self.scale
+            q_pos = pos_all[s0:s1, None]
+            k_pos = torch.arange(p_start, p_end + 1)[None, :]
+            allowed = k_pos <= q_pos
+            if self.window is not None:
+                allowed = allowed & (k_pos > q_pos - self.window)
+            sc = sc.masked_fill(~allowed[None, :, :], float("-inf"))
+            probs = torch.softmax(sc, dim=-1, dtype=torch.float32).to(q.dtype)
+            attn_r = torch.matmul(probs, v_exp).transpose(0, 1).reshape(q_len, -1)
+            out_chunks.append(attn_r)
+        del groups
+        tail_rows = int(q.shape[0]) - int(qsl[num_seqs])
+        if tail_rows > 0:
+            out_chunks.append(
+                torch.zeros((tail_rows, self.num_heads * self.head_size), dtype=q.dtype)
+            )
+        return torch.cat(out_chunks, dim=0)
+
+
+def _make_step_md(
+    cfg: ErgoMegakernelConfig,
+    layer_names: list[str],
+    q_lens: list[int],
+    positions_list: list[int],
+    bt_swa: torch.Tensor,
+    bt_gl: torch.Tensor,
+) -> dict[str, Any]:
+    qsl = torch.tensor([0], dtype=torch.int32)
+    cur = 0
+    lens = []
+    for q in q_lens:
+        cur += q
+        lens.append(cur)
+    qsl = torch.tensor([0, *lens], dtype=torch.int32)
+    pos_t = torch.tensor(positions_list, dtype=torch.int32)
+    num_seqs = len(q_lens)
+    seq_lens = torch.full((num_seqs,), 1, dtype=torch.int32)
+    out: dict[str, Any] = {}
+    for li, name in enumerate(layer_names):
+        bt = bt_swa if cfg.is_local_layer(li) else bt_gl
+        out[name] = SimpleNamespace(
+            input_positions=pos_t,
+            block_tables=bt.reshape(-1).contiguous(),
+            seq_lens=seq_lens,
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl,
+            num_seqs=num_seqs,
+        )
+    return out
+
+
+def _setup_ergo_model(
+    cfg: ErgoMegakernelConfig, ckpt: dict[str, torch.Tensor]
+) -> tuple[
+    ExitStack, ergo_model_mod.ErgoForCausalLM, Any, list[torch.Tensor], list[str]
+]:
+    stack = ExitStack()
+    orig_attn = ergo_model_mod.Attention
+    orig_dev_name = current_platform.device_name
+    orig_dev_type = current_platform.device_type
+    try:
+        torch.device("tpu")
+    except RuntimeError:
+        current_platform.device_name = "cpu"
+        current_platform.device_type = "cpu"
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29597"
+    destroy_model_parallel()
+    destroy_distributed_environment()
+    ergo_model_mod.Attention = _PagedFp8KvEagerAttention  # type: ignore[misc]
+
+    def _cleanup() -> None:
+        ergo_model_mod.Attention = orig_attn
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        current_platform.device_name = orig_dev_name
+        current_platform.device_type = orig_dev_type
+
+    stack.callback(_cleanup)
+
+    hf_cfg = _to_hf_config(cfg)
+    vllm_cfg = VllmConfig(device_config=DeviceConfig("cpu"))
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=hf_cfg,
+            model=None,
+            dtype=torch.bfloat16,
+            max_model_len=256,
+            quantization=cfg.quantization,
+            enable_sleep_mode=False,
+            multimodal_config=None,
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            tensor_parallel_size=1,
+            enable_eplb=False,
+            enable_expert_parallel=False,
+            data_parallel_size=1,
+            expert_placement_strategy="linear",
+        ),
+        load_config=SimpleNamespace(load_format="dummy"),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, static_forward_context={}
+        ),
+        cache_config=SimpleNamespace(
+            block_size=_PAGE_SIZE,
+            cache_dtype="fp8",
+            mamba_ssm_cache_dtype="auto",
+            mamba_cache_mode="none",
+            enable_prefix_caching=True,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+        quant_config=None,
+        aux_output_config=SimpleNamespace(enabled=False),
+        additional_config={"megakernel": {"plugin": "ergo"}},
+    )
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        distributed_init_method="env://",
+        local_rank=0,
+        backend="gloo",
+    )
+    with (
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.no_grad(),
+    ):
+        initialize_model_parallel(tensor_model_parallel_size=1)
+        lm = ergo_model_mod.ErgoForCausalLM(vllm_config=vllm_cfg)
+        loaded = lm.load_weights(ckpt.items())
+        assert loaded == {n for n, _ in lm.named_parameters()}
+        for child in lm.modules():
+            qm = getattr(child, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(child)
+        lm.set_aux_hidden_state_layers(cfg.aux_layers)
+
+    kv_list: list[torch.Tensor] = []
+    layer_names: list[str] = []
+    for li, layer in enumerate(lm.model.layers):
+        attn = layer.attention.attn
+        kv = torch.zeros(
+            (_NUM_BLOCKS, _PAGE_SIZE, 1, 4, cfg.head_dim), dtype=torch.float8_e4m3fn
+        )
+        attn.kv_cache = [kv]
+        name = attn.layer_name
+        vllm_cfg.compilation_config.static_forward_context[name] = attn
+        kv_list.append(kv)
+        layer_names.append(name)
+    return stack, lm, vllm_cfg, kv_list, layer_names
+
+
+def _make_serving_runner(
+    lm: ergo_model_mod.ErgoForCausalLM,
+    vllm_cfg: Any,
+    cfg: ErgoMegakernelConfig,
+) -> Any:
+    runner = testing.fake_runner(
+        model=lm,
+        hf_config=vllm_cfg.model_config.hf_config,
+        megakernel={
+            "plugin": "ergo",
+            "options": {
+                "buckets": (1, 4),
+                "page_size": _PAGE_SIZE,
+                "k_tile": 128,
+                "n_tile": 128,
+                "from_model": True,
+            },
+        },
+        tp_size=1,
+        block_size=_PAGE_SIZE,
+        kv_cache_dtype="fp8",
+        enable_prefix_caching=True,
+        req_block_pairs=((4, 4),),
+        token_paddings=(8, 16),
+    )
+    vllm_cfg.additional_config = runner.vllm_config.additional_config
+    runner.vllm_config = vllm_cfg
+    runner.model_config = vllm_cfg.model_config
+    runner.cache_config = vllm_cfg.cache_config
+    runner.parallel_config = vllm_cfg.parallel_config
+    runner.input_batch = SimpleNamespace(
+        num_computed_tokens_cpu=np.zeros((8,), dtype=np.int32),
+        num_prompt_tokens=np.zeros((8,), dtype=np.int32),
+    )
+    runner.query_start_loc_np = np.zeros((9,), dtype=np.int32)
+    runner.positions_np = np.zeros((32,), dtype=np.int32)
+    runner._attn_metadata_builder_ctx = SimpleNamespace(
+        num_reqs=0, start_index=0, position_ids_override=None
+    )
+    del cfg
+    return runner
+
+
+def _bind_driver(
+    runner: Any, monkeypatch: pytest.MonkeyPatch
+) -> driver_mod.ProgramDriver:
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+    monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+    monkeypatch.setattr(
+        ergo_mk_mod,
+        "SPEC",
+        dataclasses.replace(
+            ergo_mk_mod.SPEC,
+            tp_sizes=(1,),
+            requires={**ergo_mk_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+        ),
+    )
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    return drv
+
+
+@torch.no_grad()
+def test_stock_prefill_kernel_decode_and_reverse_shared_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stock prefill -> kernel decode -> stock decode on the exact same FP8 KV
+    tensors, checking hidden, aux, logits, and in-place KV buffer donation."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=29)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv = _bind_driver(runner, monkeypatch)
+        kv_ptrs = [kv.data_ptr() for kv in kv_list]
+
+        # SWA uses physical pages [2, 5]; global uses distinct pages [4, 7].
+        bt_swa = torch.tensor([[2, 5, 0, 0]], dtype=torch.int32)
+        bt_gl = torch.tensor([[4, 7, 0, 0]], dtype=torch.int32)
+
+        # 1. Stock prefill for 5 tokens (poses 0..4).
+        prompt = [12, 45, 78, 199, 3]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [5], list(range(5)), bt_swa, bt_gl
+        )
+        runner.input_batch.num_computed_tokens_cpu[0] = 0
+        runner.input_batch.num_prompt_tokens[0] = 5
+        runner.query_start_loc_np[:2] = [0, 5]
+        runner.positions_np[:5] = list(range(5))
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        ids_pre = torch.tensor(prompt, dtype=torch.long)
+        pos_pre = torch.arange(5, dtype=torch.int32)
+        # Must decline prefill (`q_len=5 > T=4` and `num_computed < num_prompt`).
+        hit_pre, _ = drv.try_forward(runner, StepContext(ids_pre, pos_pre))
+        assert not hit_pre
+        stock_pre_h, stock_pre_aux = lm(ids_pre, pos_pre)
+        del stock_pre_h, stock_pre_aux
+
+        # Snapshot post-prefill KV caches to compute exact stock reference decode.
+        kv_backup = [kv.clone() for kv in kv_list]
+
+        # 2. Stock reference for tokens 5, 6, 7.
+        next_toks = [210, 88, 5]
+        ref_dec_outputs: list[
+            tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]
+        ] = []
+        for idx_step, tok_val in enumerate(next_toks):
+            p = 5 + idx_step
+            _ACTIVE_FWD.attn_metadata = _make_step_md(
+                cfg, layer_names, [1], [p], bt_swa, bt_gl
+            )
+            t_in = torch.tensor([tok_val], dtype=torch.long)
+            p_in = torch.tensor([p], dtype=torch.int32)
+            h_ref, aux_ref = lm(t_in, p_in)
+            lg_ref = lm.compute_logits(h_ref)
+            ref_dec_outputs.append(
+                (h_ref.clone(), [a.clone() for a in aux_ref], lg_ref)
+            )
+
+        # Restore post-prefill KV caches into the shared buffers in place.
+        for kv, bkp in zip(kv_list, kv_backup, strict=True):
+            kv.copy_(bkp)
+
+        # 3. Kernel decode step at pos=5 and pos=6 on those shared KV caches.
+        runner.input_batch.num_computed_tokens_cpu[0] = 5
+        for idx_step, tok_val in enumerate(next_toks[:2]):
+            p = 5 + idx_step
+            _ACTIVE_FWD.attn_metadata = _make_step_md(
+                cfg, layer_names, [1], [p], bt_swa, bt_gl
+            )
+            runner.query_start_loc_np[:2] = [0, 1]
+            runner.positions_np[0] = p
+            t_in = torch.tensor([tok_val], dtype=torch.int32)
+            p_in = torch.tensor([p], dtype=torch.int32)
+            hit, out = drv.try_forward(runner, StepContext(t_in, p_in))
+            assert hit
+            mk_h, mk_aux = out
+            assert [kv.data_ptr() for kv in kv_list] == kv_ptrs
+
+            ref_h, ref_aux, ref_lg = ref_dec_outputs[idx_step]
+            rel_h = float(
+                torch.norm(mk_h.float() - ref_h.float())
+                / (torch.norm(ref_h.float()) + 1e-8)
+            )
+            assert rel_h < 0.03, f"step pos={p} hidden rel={rel_h:.5f}"
+            for ai, (ma, ra) in enumerate(zip(mk_aux, ref_aux, strict=True)):
+                rel_a = float(
+                    torch.norm(ma.float() - ra.float())
+                    / (torch.norm(ra.float()) + 1e-8)
+                )
+                assert rel_a < 0.03, f"step pos={p} aux[{ai}] rel={rel_a:.5f}"
+            mk_lg = lm.compute_logits(mk_h)
+            assert int(torch.argmax(mk_lg[0])) == int(torch.argmax(ref_lg[0]))
+
+        # 4. Reverse direction: stock decode at pos=7 reads KV written by kernel.
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [7], bt_swa, bt_gl
+        )
+        t_last = torch.tensor([next_toks[2]], dtype=torch.long)
+        p_last = torch.tensor([7], dtype=torch.int32)
+        h_after, aux_after = lm(t_last, p_last)
+        ref_h7, ref_aux7, ref_lg7 = ref_dec_outputs[2]
+        rel_h7 = float(
+            torch.norm(h_after.float() - ref_h7.float())
+            / (torch.norm(ref_h7.float()) + 1e-8)
+        )
+        assert rel_h7 < 0.03, f"stock-after-kernel pos=7 hidden rel={rel_h7:.5f}"
+        for ai, (aa, ra) in enumerate(zip(aux_after, ref_aux7, strict=True)):
+            rel_a7 = float(
+                torch.norm(aa.float() - ra.float()) / (torch.norm(ra.float()) + 1e-8)
+            )
+            assert rel_a7 < 0.03, f"stock-after-kernel aux[{ai}] rel={rel_a7:.5f}"
+        lg_after = lm.compute_logits(h_after)
+        assert int(torch.argmax(lg_after[0])) == int(torch.argmax(ref_lg7[0]))
+
+
+@torch.no_grad()
+def test_ragged_windows_and_async_device_positions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ragged windows `[3, 1]` with padded output rows `[8]` and device-updated
+    positions (`subtract_num_rejected_tokens` simulation) match stock per request."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=11)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv = _bind_driver(runner, monkeypatch)
+
+        # Prefill request 0 (4 tokens) and request 1 (3 tokens) in separate pages.
+        bt_swa = torch.tensor([[2, 3, 0, 0], [8, 9, 0, 0]], dtype=torch.int32)
+        bt_gl = torch.tensor([[4, 5, 0, 0], [10, 11, 0, 0]], dtype=torch.int32)
+        p0_toks = [11, 22, 33, 44]
+        p1_toks = [55, 66, 77]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg,
+            layer_names,
+            [4, 3],
+            [0, 1, 2, 3, 0, 1, 2],
+            bt_swa,
+            bt_gl,
+        )
+        lm(
+            torch.tensor(p0_toks + p1_toks, dtype=torch.long),
+            torch.tensor([0, 1, 2, 3, 0, 1, 2], dtype=torch.int32),
+        )
+        kv_backup = [kv.clone() for kv in kv_list]
+
+        # Stock reference for ragged step: req0 gets [88, 99, 111] @ [4, 5, 6],
+        # req1 gets [123] @ [2] (simulating 1 rejected draft token -> pos 2!).
+        r0_new = [88, 99, 111]
+        r1_new = [123]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg,
+            layer_names,
+            [3, 1],
+            [4, 5, 6, 2],
+            bt_swa,
+            bt_gl,
+        )
+        ref_h, ref_aux = lm(
+            torch.tensor(r0_new + r1_new, dtype=torch.long),
+            torch.tensor([4, 5, 6, 2], dtype=torch.int32),
+        )
+
+        for kv, bkp in zip(kv_list, kv_backup, strict=True):
+            kv.copy_(bkp)
+
+        # Kernel ragged forward with 8 padded rows; host positions_np keeps
+        # optimistic pos=3 for req1 while device positions tensor has corrected 2.
+        runner.input_batch.num_computed_tokens_cpu[:2] = [4, 3]
+        runner.input_batch.num_prompt_tokens[:2] = [4, 3]
+        runner.query_start_loc_np[:3] = [0, 3, 4]
+        runner.positions_np[:4] = [4, 5, 6, 3]
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=2, start_index=0, position_ids_override=None
+        )
+        tok_padded = torch.tensor(r0_new + r1_new + [0, 0, 0, 0], dtype=torch.int32)
+        pos_padded = torch.tensor([4, 5, 6, 2, 0, 0, 0, 0], dtype=torch.int32)
+        hit, out = drv.try_forward(runner, StepContext(tok_padded, pos_padded))
+        assert hit
+        mk_h, mk_aux = out
+        assert mk_h.shape == (8, cfg.hidden_size) and mk_h.dtype == torch.bfloat16
+        rel_h = float(
+            torch.norm(mk_h[:4].float() - ref_h.float())
+            / (torch.norm(ref_h.float()) + 1e-8)
+        )
+        assert rel_h < 0.03, f"ragged hidden rel={rel_h:.5f}"
+        assert torch.equal(mk_h[4:], torch.zeros_like(mk_h[4:]))
+        for ai, (ma, ra) in enumerate(zip(mk_aux, ref_aux, strict=True)):
+            assert ma.shape == (8, cfg.hidden_size) and ma.dtype == torch.float32
+            rel_a = float(
+                torch.norm(ma[:4].float() - ra.float())
+                / (torch.norm(ra.float()) + 1e-8)
+            )
+            assert rel_a < 0.03, f"ragged aux[{ai}] rel={rel_a:.5f}"
+            assert torch.equal(ma[4:], torch.zeros_like(ma[4:]))
+
+
+def test_shorthand_guards_rank_agreement_and_step_mix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `VLLM_TPU_MEGAKERNEL=ergo`, startup/bind decline guards, rank
+    agreement, and step-mix hit-rate tracking via `fake_runner`."""
+    monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+    monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+
+    cfg = _tiny_serving_cfg()
+    hf_cfg = _to_hf_config(cfg)
+
+    def _spec_runner(**kw: Any) -> Any:
+        defaults: dict[str, Any] = {
+            "hf_config": hf_cfg,
+            "megakernel": "ergo",
+            "tp_size": 32,
+            "block_size": 128,
+            "kv_cache_dtype": "fp8",
+            "enable_expert_parallel": True,
+            "enable_prefix_caching": True,
+        }
+        defaults.update(kw)
+        return testing.fake_runner(**defaults)
+
+    # Shorthand via VLLM_TPU_MEGAKERNEL=ergo resolves to Ergo and declines bad TP.
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "ergo")
+    assert (
+        driver_mod.ProgramDriver.maybe_create(_spec_runner(megakernel=None, tp_size=8))
+        is None
+    )
+    monkeypatch.delenv("VLLM_TPU_MEGAKERNEL", raising=False)
+    assert driver_mod.ProgramDriver.maybe_create(_spec_runner(tp_size=8)) is None
+    # Unsupported KV dtype / block size / DP>1 / LoRA / multimodal decline.
+    assert (
+        driver_mod.ProgramDriver.maybe_create(_spec_runner(kv_cache_dtype="auto"))
+        is None
+    )
+    assert driver_mod.ProgramDriver.maybe_create(_spec_runner(block_size=256)) is None
+    assert (
+        driver_mod.ProgramDriver.maybe_create(_spec_runner(lora_config=object()))
+        is None
+    )
+    assert (
+        driver_mod.ProgramDriver.maybe_create(_spec_runner(supports_mm_inputs=True))
+        is None
+    )
+    # Wrong TPU chip declines via check_spec.
+    monkeypatch.setattr(
+        "vllm_torchtpu.utils.local_device_kind", lambda: "TPU6e", raising=False
+    )
+    assert (
+        driver_mod.ProgramDriver.maybe_create(
+            _spec_runner(device=SimpleNamespace(type="tpu"))
+        )
+        is None
+    )
+    # Missing weights declines cleanly with DeclinedDriver.
+    hf_tp32 = _to_hf_config(
+        ErgoMegakernelConfig(
+            vocab_size=4096,
+            hidden_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=64,
+            num_key_value_heads=1,
+            head_dim=128,
+            local_attention_window=8,
+            global_attention_every_n_layers=2,
+            num_dense_blocks=1,
+            first_dense_intermediate_size=4096,
+            num_experts=32,
+            num_experts_per_tok=2,
+            moe_intermediate_size=128,
+            shared_intermediate_size=4096,
+            quantization="mxfp4",
+        )
+    )
+    drv_no_w = driver_mod.ProgramDriver.maybe_create(
+        _spec_runner(hf_config=hf_tp32, model=None)
+    )
+    assert isinstance(drv_no_w, driver_mod.DeclinedDriver)
+    assert drv_no_w.decline.code == "ergo_weights_unavailable"
+
+    # Full bind + peer agreement decline + step-mix hit rate on CPU model.
+    ckpt = _build_ckpt(cfg, seed=7)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        # Peer decline during bind agreement propagates cleanly to DeclinedDriver.
+        codes = driver_mod.vote_codes(ergo_mk_mod.SPEC.decline_codes)
+        calls = {"n": 0}
+
+        def _fake_reduce(t: Any, g: Any = None) -> None:
+            del g
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                t[0] = max(int(t[0]), codes.index("cache_layout_incompatible") + 1)
+
+        fake_grp = SimpleNamespace(all_reduce_max=_fake_reduce)
+        monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: fake_grp)
+        monkeypatch.setattr(agreement_mod, "_all_reduce_max", _fake_reduce)
+        monkeypatch.setattr(
+            ergo_mk_mod,
+            "SPEC",
+            dataclasses.replace(
+                ergo_mk_mod.SPEC,
+                tp_sizes=(1,),
+                requires={**ergo_mk_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+            ),
+        )
+        drv_peer = driver_mod.ProgramDriver.maybe_create(runner)
+        assert isinstance(drv_peer, driver_mod.ProgramDriver)
+        runner._megakernel = drv_peer
+        drv_peer.bind_and_warmup(runner)
+        assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
+        assert (
+            runner._megakernel.decline.code == "peer_declined:cache_layout_incompatible"
+        )
+
+        # Normal single-rank driver tracks prefill decline, batch decline, and MK hits.
+        drv = _bind_driver(runner, monkeypatch)
+        drv.on_warmup_done(runner)
+        bt = torch.zeros((4, 4), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [4], bt, bt)
+
+        # Prefill step declined (`num_computed < num_prompt`).
+        runner.input_batch.num_computed_tokens_cpu[0] = 0
+        runner.input_batch.num_prompt_tokens[0] = 4
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[0] = 0
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        ids = torch.zeros((8,), dtype=torch.int32)
+        pos = torch.zeros((8,), dtype=torch.int32)
+        assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+
+        # Over-batch step declined (`num_reqs=5 > max_reqs=4`).
+        runner.input_batch.num_computed_tokens_cpu[:5] = 4
+        runner.input_batch.num_prompt_tokens[:5] = 4
+        runner.query_start_loc_np[:6] = [0, 1, 2, 3, 4, 5]
+        runner.positions_np[:5] = 4
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=5, start_index=0, position_ids_override=None
+        )
+        assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+
+        # Eligible decode steps hit MK (`mk_t4_b4` and `mk_t4_b16`).
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        assert drv.try_forward(runner, StepContext(ids, pos))[0]
+        runner.query_start_loc_np[:3] = [0, 1, 2]
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=2, start_index=0, position_ids_override=None
+        )
+        assert drv.try_forward(runner, StepContext(ids, pos))[0]
+
+        assert drv.step_mix_tracker.counts == {
+            "stock_prefill": 1,
+            "stock_over_batch": 1,
+            "mk_t4_b4": 1,
+            "mk_t4_b16": 1,
+        }
+        del kv_list

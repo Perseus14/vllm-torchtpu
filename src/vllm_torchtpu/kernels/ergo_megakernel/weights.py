@@ -450,31 +450,21 @@ def load_ergo_config_from_dir(
     )
 
 
-def load_ergo_mxfp4_safetensors_sharded(
+def load_host_rank_arrays(
     weights_dir: str,
-    mesh: jax.sharding.Mesh,
     cfg: ErgoMegakernelConfig,
     *,
+    local_ranks: Sequence[int],
+    tp_size: int,
+    ep_size: int | None = None,
     num_workers: int = 8,
-) -> dict[str, jax.Array]:
-    """Stream per-host slices from safetensors shards onto `mesh` layer by layer.
-
-    Each host reads only the TP/EP slices owned by its local devices, keeping
-    host RAM small and avoiding co-residency with stock PyTorch weights.
-    """
+) -> dict[str, np.ndarray]:
+    """Read only `local_ranks` slices from safetensors shards into host numpy."""
     import safetensors
 
-    is_dp_tp = mesh.axis_names == ("dp", "tp")
-    tp_size = mesh.shape["tp"] if is_dp_tp else mesh.size
-    ep_size = mesh.size
-    cfg.validate(tp_size, page_size=8, ep_size=ep_size)
-    my_pid = jax.process_index()
-    mesh_devs = list(mesh.devices.flat)
-    local_pairs = [
-        (rank, dev) for rank, dev in enumerate(mesh_devs) if dev.process_index == my_pid
-    ]
-    n_loc = len(local_pairs)
-    local_ranks = [r for r, _ in local_pairs]
+    eff_ep = tp_size if ep_size is None else ep_size
+    cfg.validate(tp_size, page_size=8, ep_size=eff_ep)
+    n_loc = len(local_ranks)
 
     idx_path = os.path.join(weights_dir, "model.safetensors.index.json")
     if os.path.exists(idx_path):
@@ -497,7 +487,7 @@ def load_ergo_mxfp4_safetensors_sharded(
     qkv_w = (nh + 2) * hd
     i_dense_r = cfg.first_dense_intermediate_size // tp_size
     is_r = cfg.shared_intermediate_size // tp_size
-    er = cfg.num_experts // ep_size
+    er = cfg.num_experts // eff_ep
     i_moe = cfg.moe_intermediate_size
     v_r = cfg.vocab_size // tp_size
     q_tot = cfg.num_attention_heads * hd
@@ -732,6 +722,38 @@ def load_ergo_mxfp4_safetensors_sharded(
     else:
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             list(pool.map(_load_layer, range(l_tot)))
+    return host_arrs
+
+
+def load_ergo_mxfp4_safetensors_sharded(
+    weights_dir: str,
+    mesh: jax.sharding.Mesh,
+    cfg: ErgoMegakernelConfig,
+    *,
+    num_workers: int = 8,
+) -> dict[str, jax.Array]:
+    """Stream per-host slices from safetensors shards onto `mesh` layer by layer.
+
+    Each host reads only the TP/EP slices owned by its local devices, keeping
+    host RAM small and avoiding co-residency with stock PyTorch weights.
+    """
+    is_dp_tp = mesh.axis_names == ("dp", "tp")
+    tp_size = mesh.shape["tp"] if is_dp_tp else mesh.size
+    ep_size = mesh.size
+    my_pid = jax.process_index()
+    mesh_devs = list(mesh.devices.flat)
+    local_pairs = [
+        (rank, dev) for rank, dev in enumerate(mesh_devs) if dev.process_index == my_pid
+    ]
+    host_arrs = load_host_rank_arrays(
+        weights_dir,
+        cfg,
+        local_ranks=[r for r, _ in local_pairs],
+        tp_size=tp_size,
+        ep_size=ep_size,
+        num_workers=num_workers,
+    )
+    is_mxfp4 = cfg.quantization == "mxfp4"
 
     @jax.jit
     def _unpack_fp4_kmajor_dev(w_u8: jax.Array) -> jax.Array:

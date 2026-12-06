@@ -49,7 +49,13 @@ class Shorthand(NamedTuple):
 
 # Built-in templates by shorthand name. Imported by string only, so the
 # adapter never imports a template at module load.
-SHORTHANDS: Mapping[str, Shorthand] = {}
+SHORTHANDS: Mapping[str, Shorthand] = {
+    "ergo": Shorthand(
+        module="vllm_torchtpu.models.ergo.megakernel",
+        architectures=("ErgoForCausalLM",),
+        model_types=("ergo",),
+    ),
+}
 
 
 class RunnerProtocol(Protocol):
