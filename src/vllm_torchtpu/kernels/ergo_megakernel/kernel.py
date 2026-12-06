@@ -434,13 +434,13 @@ def make_ergo_decode_step(
         and h >= 4096
         and i_moe >= 4096
     ):
-        # Match gmm_v2 single-K contraction (k_chunks=1); at Layout D R_h>=32
-        # use en=512 to stay comfortably within 62 MiB VMEM without split-K IMEM.
+        # Match gmm_v2 single-K contraction (k_chunks=1); at Layout D R_h>=32,
+        # e_down (ek=i_moe=h/2) doubles en_d 512->1024 at zero extra VMEM vs e_up.
         ek_u = h
         ek_d = i_moe
         if is_dp_layout and mr >= 32:
             en_u = 512 if i_moe % 512 == 0 else min(i_moe, n_tile)
-            en_d = 512 if h % 512 == 0 else min(h, n_tile)
+            en_d = 1024 if h % 1024 == 0 else min(h, n_tile)
         else:
             en_u = 1024 if i_moe % 1024 == 0 else min(i_moe, n_tile)
             en_d = 2048 if h % 2048 == 0 else min(h, n_tile)

@@ -2501,10 +2501,7 @@ def _inproc_tpu7x_mosaic_compile(
     k_tile = 1024
     n_tile = 1024
     if is_dp:
-        if mr >= 32:
-            en_tile = 512
-            nbe = 2
-        elif mr_e >= 32:
+        if mr_e >= 32:
             nbe = 2
     elif mr_e >= 64:
         ek_tile = 4096

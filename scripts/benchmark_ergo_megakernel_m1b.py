@@ -1973,11 +1973,8 @@ def _tiles_for_mr(
     ):
         if dp_size > 1:
             # Layout D scales non-expert buffers by host mr (not dp_size * mr),
-            # keeping full-K k_chunks=1 to avoid split-K IMEM DMA thrash.
-            if mr >= 32:
-                tiles["expert_n_tile"] = 512
-                tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
-            elif mr * dp_size >= 32:
+            # delegating per-mr en_u/en_d defaults (512/1024 at mr>=32) to kernel.py.
+            if mr * dp_size >= 32:
                 tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
         elif mr >= 64:
             tiles["expert_k_tile"] = 4096
