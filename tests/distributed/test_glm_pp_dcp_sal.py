@@ -30,6 +30,7 @@ The MLA caches use the SparseCore word-row layouts. No TPU runtime or
 transport is involved.
 """
 
+import importlib
 import math
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -48,6 +49,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     TPUConnectorMetadata,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
+    _glm_indexer_seq_along_lane,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     KVLayout,
@@ -60,6 +62,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.metadata import (
 )
 
 from .raiden_test_utils import FakeTensor
+from .test_glm_dcp_identity import _raiden_glm_env
 from .test_glm_dcp_spans import _decode_tag_skips, _replay
 from .test_raiden_layout_fingerprint import _glm_layout_getter, _glm_versions
 from .test_tpu_connector import (
@@ -521,12 +524,6 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
         ]
 
 
-def test_sal_decode_check_refuses_a_producer():
-    worker = _pp_producer()
-    with pytest.raises(ValueError, match="only on a DCP decode, got topology tp1_"):
-        worker._validate_glm_seq_along_lane_decode("tp1_prefill")
-
-
 @pytest.mark.parametrize(
     ("dst_dcp", "dst_interleave", "message"),
     [
@@ -645,6 +642,49 @@ def test_scheduler_checks_the_launch_interleave_of_a_sal_dcp_decode(
                 TPURaidenConnectorScheduler(cfg)
         else:
             TPURaidenConnectorScheduler(cfg)
+
+
+def test_explicit_sal_without_identity_keeps_seq_along_lane_unpatched(monkeypatch):
+    # The admission tests above patch _glm_indexer_seq_along_lane; this one
+    # runs it on the environment it reads. Without DCP identity, an explicit
+    # sal keeps the indexer SEQ_ALONG_LANE under Raiden GLM admission, so a
+    # DCP decode launched below a whole-page interleave is refused at startup.
+    _raiden_glm_env(monkeypatch, identity=False)
+    monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+    cfg = _make_vllm_config(
+        is_producer=False, block_size=PAGE, tp_size=DCP, interleave_size=PAGE
+    )
+    cfg.parallel_config.decode_context_parallel_size = DCP
+    assert _glm_indexer_seq_along_lane(cfg) is True
+    with (
+        patch(f"{_MOD}.dist_utils.get_kv_ips", return_value="127.0.0.1"),
+        patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=9100),
+    ):
+        TPURaidenConnectorScheduler(cfg)
+        cfg.parallel_config.cp_kv_cache_interleave_size = 4
+        with pytest.raises(
+            ValueError,
+            match="--cp-kv-cache-interleave-size equal to the block size 256, got 4",
+        ):
+            TPURaidenConnectorScheduler(cfg)
+
+
+def test_default_sal_fallback_warning_advises_has_only(monkeypatch):
+    # The default mode falls back to packed rows under Raiden GLM admission;
+    # the warning advises only has, which works whatever the peer can ship.
+    st_mod = importlib.import_module(
+        "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    )
+    monkeypatch.setattr(st_mod, "_INDEXER_KV_LAYOUT_FALLBACK_LOGGED", set())
+    _raiden_glm_env(monkeypatch, identity=False)
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
+    with patch.object(st_mod.logger, "warning") as warning:
+        assert st_mod.indexer_kv_layout(PAGE) == KVLayout.HEAD_ALONG_SUBLANE
+    (message,) = warning.call_args.args
+    assert message.endswith(
+        "Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has to silence this warning."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +891,12 @@ def test_decode_refuses_a_producer_with_the_other_indexer_layout(
         assert reason is None
     else:
         assert "indexer K cache layouts differ" in reason
+        # The advice changes this engine to the producer's layout, which
+        # works whichever layouts the producer can ship.
+        assert (
+            "set VLLM_TPU_INDEXER_KV_CACHE_MODE on this engine to match the "
+            "producer: sal for 'seq_along_lane', has for 'head_along_sublane'"
+        ) in reason
         assert "VLLM_TPU_INDEXER_KV_CACHE_MODE" in reason
 
 

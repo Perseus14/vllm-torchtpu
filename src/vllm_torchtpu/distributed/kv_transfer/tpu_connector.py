@@ -1733,7 +1733,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # The pages copy as raw bytes, so both legs' indexer K caches must share
         # one layout. Per-layer pool tags keep the measured indexer page out of
         # the compared layout fingerprint, so name the cause here, early. (A DCP
-        # identity pair keeps the indexer in its fingerprint instead.)
+        # identity pair keeps the indexer in its fingerprint instead.) The
+        # advice changes this engine: matching the producer works whichever
+        # layouts the producer can ship.
         if _use_raiden_glm_admission() and not _raiden_glm_dcp_identity():
             src_layout = params.get(_GLM_INDEXER_LAYOUT_PARAM, _GLM_INDEXER_LAYOUT_HAS)
             layout = _glm_indexer_layout_name(self.vllm_config)
@@ -1741,8 +1743,10 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 return (
                     "Stage-3 GLM producer and decode indexer K cache layouts "
                     f"differ: {_GLM_INDEXER_LAYOUT_PARAM}={src_layout!r}, this "
-                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE to the "
-                    "same value (sal or has) on both legs"
+                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE on "
+                    "this engine to match the producer: sal for "
+                    f"{_GLM_INDEXER_LAYOUT_SAL!r}, has for "
+                    f"{_GLM_INDEXER_LAYOUT_HAS!r}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
@@ -3207,8 +3211,8 @@ class TPURaidenConnectorWorker:
         config there are none; a draft of another kind is taken to add no GLM
         pools. Admission checks the result against the pools it tagged.
         """
-        spec = getattr(self.vllm_config, "speculative_config", None)
-        if spec is None or "mtp" not in str(getattr(spec, "method", "") or ""):
+        spec = self.vllm_config.speculative_config
+        if spec is None or "mtp" not in str(spec.method or ""):
             return 0
         return self._model_config_int("num_nextn_predict_layers", 0)
 
@@ -3279,8 +3283,8 @@ class TPURaidenConnectorWorker:
             )
             if dcp_size == 1:
                 self._validate_glm_seq_along_lane_producer(topology)
-            else:
-                self._validate_glm_seq_along_lane_decode(topology)
+            # A DCP engine here is a decode; the scheduler checks its interleave
+            # (_validate_glm_seq_along_lane_interleave).
         # Per-stage tags: the stage partition. Off, the manifest call is
         # exactly the per-layer one.
         stages = self._raiden_pool_tag_stages()
@@ -3372,23 +3376,6 @@ class TPURaidenConnectorWorker:
                 int(geo["num_blocks"]),
                 int(geo["block_stride_bytes"]),
                 int(geo["live_bytes_per_block"]),
-            )
-
-    def _validate_glm_seq_along_lane_decode(self, topology: str) -> None:
-        """Admits a SEQ_ALONG_LANE indexer cache on a DCP engine outside DCP
-        identity only as a decode.
-
-        Its producer is a pipeline TP1 prefill
-        (`_validate_glm_seq_along_lane_producer`). The decode's interleave is
-        checked by the scheduler (`_validate_glm_seq_along_lane_interleave`):
-        by now vLLM has set this worker's copy to the block size, after the
-        kernels captured theirs.
-        """
-        if self.is_producer:
-            raise ValueError(
-                "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
-                f"only on a DCP decode, got topology {topology}; set "
-                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
             )
 
     def _validate_glm_seq_along_lane_producer(self, topology: str) -> None:
