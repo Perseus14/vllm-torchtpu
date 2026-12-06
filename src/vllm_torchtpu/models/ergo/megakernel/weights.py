@@ -141,11 +141,17 @@ def extract_ergo_torch_weights_from_model(
     is_mxfp4 = cfg.quantization == "mxfp4"
     dev_type = getattr(device, "type", "cpu")
 
+    def _dev_key(dev: Any) -> tuple[str, int]:
+        idx = getattr(dev, "index", None)
+        return str(getattr(dev, "type", "") or dev), 0 if idx is None else int(idx)
+
+    target_dev_key = _dev_key(device)
+
     def _to_dev(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         out_t = t.detach()
         if out_t.dtype != dtype:
             out_t = out_t.to(dtype)
-        if out_t.device != device:
+        if _dev_key(out_t.device) != target_dev_key:
             out_t = out_t.to(device)
         return out_t.contiguous()
 
@@ -227,8 +233,16 @@ def extract_ergo_torch_weights_from_model(
                 eus_l.append(_np_to_torch_tensor(up_sk, device))
                 eds_l.append(_np_to_torch_tensor(dn_sk, device))
             else:
-                eu_l.append(exp.up_proj.detach().to(device).contiguous())
-                ed_l.append(exp.down_proj.detach().to(device).contiguous())
+                eu_l.append(
+                    exp.up_proj.detach().contiguous()
+                    if _dev_key(exp.up_proj.device) == target_dev_key
+                    else exp.up_proj.detach().to(device).contiguous()
+                )
+                ed_l.append(
+                    exp.down_proj.detach().contiguous()
+                    if _dev_key(exp.down_proj.device) == target_dev_key
+                    else exp.down_proj.detach().to(device).contiguous()
+                )
                 eus_l.append(_to_dev(exp.up_proj_scale, torch.float32))
                 eds_l.append(_to_dev(exp.down_proj_scale, torch.float32))
         else:

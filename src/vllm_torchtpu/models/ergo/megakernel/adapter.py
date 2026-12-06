@@ -157,6 +157,13 @@ def _verify_dp4_mesh_topology(mesh: Any, dp_size: int, tp_size: int) -> None:
                 )
 
 
+def _normalize_device(dev: Any) -> tuple[str, int]:
+    """Return `(type, index)` with `index=None` normalized to `0`."""
+    dev_type = str(getattr(dev, "type", "") or dev)
+    idx = getattr(dev, "index", None)
+    return dev_type, 0 if idx is None else int(idx)
+
+
 def _has_safetensors_dir(path: Any) -> bool:
     """Return True iff `path` has local single or indexed `.safetensors` shards."""
     if not isinstance(path, (str, os.PathLike)):
@@ -706,7 +713,7 @@ class ErgoMonoProgram:
                         f"(_, {expected_tail})",
                     )
                 )
-            if kv.device != self._device:
+            if _normalize_device(kv.device) != _normalize_device(self._device):
                 raise LayoutDecline(
                     EligibilityResult(
                         False,
@@ -906,16 +913,13 @@ class ErgoMonoProgram:
         self._warmed_buckets.add(bucket.key)
         max_reqs = bucket.B // bucket.T
         mr = round_up(bucket.B, 8)
-        tok_in = torch.zeros((mr,), dtype=torch.int32, device=self._device)
-        pos_in = torch.full((mr,), -1, dtype=torch.int32, device=self._device)
-        gather_idx = torch.arange(mr, dtype=torch.int32, device=self._device)
-        valid_mask = torch.zeros((mr,), dtype=torch.bool, device=self._device)
-        pt_swa = torch.zeros(
-            (max_reqs, self._max_pages), dtype=torch.int32, device=self._device
-        )
-        pt_gl = torch.zeros(
-            (max_reqs, self._max_pages), dtype=torch.int32, device=self._device
-        )
+        dev = self._kv_caches[0].device if self._kv_caches else self._device
+        tok_in = torch.zeros((mr,), dtype=torch.int32, device=dev)
+        pos_in = torch.full((mr,), -1, dtype=torch.int32, device=dev)
+        gather_idx = torch.arange(mr, dtype=torch.int32, device=dev)
+        valid_mask = torch.zeros((mr,), dtype=torch.bool, device=dev)
+        pt_swa = torch.zeros((max_reqs, self._max_pages), dtype=torch.int32, device=dev)
+        pt_gl = torch.zeros((max_reqs, self._max_pages), dtype=torch.int32, device=dev)
         return WarmupCase((tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl))
 
     def _host_batch_info(
