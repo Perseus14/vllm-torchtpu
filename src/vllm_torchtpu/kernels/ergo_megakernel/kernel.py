@@ -124,6 +124,120 @@ def _dequant_mxfp4_chunked_dot(
     return jnp.concatenate(accs, axis=1)
 
 
+def _r5_block_dot(
+    x_3d: jax.Array,
+    w_fp4_src: Any,
+    scale_3d_src: Any,
+    mask_2d: jax.Array,
+    off: int,
+    dot_tile: int,
+    sn: int,
+    n_sub: int,
+) -> jax.Array:
+    """Contract one `[rows, dot_tile]` slice against `float8_e4m3fn` and post-scale."""
+    w_b = dot_tile // 32
+    b0 = off // 32
+    left = jnp.where(mask_2d[None, :, :], x_3d[:, None, off : off + dot_tile], BF16(0))
+    w_fp8 = w_fp4_src[off : off + dot_tile, sn : sn + n_sub].astype(FP8)
+    part = lax.dot_general(
+        left,
+        w_fp8,
+        (((2,), (0,)), ((), ())),
+        preferred_element_type=F32,
+    )
+    sc_sub = scale_3d_src[b0 : b0 + w_b, 0, sn : sn + n_sub]
+    return jnp.sum(part * sc_sub[None, :, :], axis=1)
+
+
+def _r5_mxfp4_chunked_dot(
+    x_in_mat: jax.Array,
+    w_fp4_src: Any,
+    scale_3d_src: Any,
+    k_tile: int,
+    n_tile: int,
+) -> jax.Array:
+    """R5 MXFP4 dot: exact FP4->FP8 weight cast + post-MXU block-32 F32 scaling.
+
+    Slices `w_fp4_src` and `scale_3d_src` per sub-tile inside the loop so Mosaic
+    never materializes the full tile in VREGs.
+    """
+    rows = x_in_mat.shape[0]
+
+    def _pick_div(target: int, val: int, fallbacks: tuple[int, ...]) -> int:
+        if val % target == 0:
+            return target
+        for cand in fallbacks:
+            if val % cand == 0:
+                return cand
+        return val
+
+    if rows == 1:
+        dot_tile = _pick_div(256, k_tile, (128, 32))
+        n_sub = _pick_div(512, n_tile, (256, 128))
+        w_b = dot_tile // 32
+        mask = jnp.arange(w_b, dtype=I32)[:, None] == (
+            jnp.arange(dot_tile, dtype=I32)[None, :] // 32
+        )
+        accs: list[jax.Array] = []
+        for sn in range(0, n_tile, n_sub):
+            acc_sn = jnp.zeros((1, n_sub), F32)
+            for off in range(0, k_tile, dot_tile):
+                b0 = off // 32
+                left = jnp.where(mask, x_in_mat[:, off : off + dot_tile], BF16(0))
+                w_fp8 = w_fp4_src[off : off + dot_tile, sn : sn + n_sub].astype(FP8)
+                part = lax.dot_general(
+                    left,
+                    w_fp8,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=F32,
+                )
+                sc_sub = scale_3d_src[b0 : b0 + w_b, 0, sn : sn + n_sub]
+                acc_sn = acc_sn + jnp.sum(part * sc_sub, axis=0, keepdims=True)
+            accs.append(acc_sn)
+        return accs[0] if len(accs) == 1 else jnp.concatenate(accs, axis=1)
+
+    target_dt = 512 if rows <= 4 else 256
+    dot_tile = _pick_div(target_dt, k_tile, (256, 128, 32))
+    n_sub = _pick_div(512 if rows == 2 else 256, n_tile, (256, 128))
+    w_b = dot_tile // 32
+    mask = jnp.arange(w_b, dtype=I32)[:, None] == (
+        jnp.arange(dot_tile, dtype=I32)[None, :] // 32
+    )
+    if rows == 2:
+        n_starts = list(range(0, n_tile, n_sub))
+        accs = [jnp.zeros((2, n_sub), F32) for _ in n_starts]
+        for off in range(0, k_tile, dot_tile):
+            for idx, sn in enumerate(n_starts):
+                accs[idx] = accs[idx] + _r5_block_dot(
+                    x_in_mat,
+                    w_fp4_src,
+                    scale_3d_src,
+                    mask,
+                    off,
+                    dot_tile,
+                    sn,
+                    n_sub,
+                )
+        return accs[0] if len(accs) == 1 else jnp.concatenate(accs, axis=1)
+
+    accs = []
+    for sn in range(0, n_tile, n_sub):
+        acc_sn = jnp.zeros((rows, n_sub), F32)
+        for off in range(0, k_tile, dot_tile):
+            acc_sn = acc_sn + _r5_block_dot(
+                x_in_mat,
+                w_fp4_src,
+                scale_3d_src,
+                mask,
+                off,
+                dot_tile,
+                sn,
+                n_sub,
+            )
+        accs.append(acc_sn)
+    return accs[0] if len(accs) == 1 else jnp.concatenate(accs, axis=1)
+
+
 def _resolve_hier(tp: int, h: int, hier: int | None) -> int:
     if tp == 1:
         return 0
@@ -150,6 +264,7 @@ def make_ergo_decode_step(
     expert_k_tile: int | None = None,
     expert_n_tile: int | None = None,
     expert_buffer_count: int = 3,
+    expert_body: str = "r5",
     vmem_limit_mib: int = 62,
 ) -> Callable[..., tuple[Any, ...]]:
     """Build an SPMD `jit(shard_map(...))` decode/verify step for Ergo."""
@@ -159,6 +274,8 @@ def make_ergo_decode_step(
         raise ValueError(f"T={T} and max_reqs={max_reqs} must be positive")
     if page_size < T:
         raise ValueError(f"page_size={page_size} must be >= T={T}")
+    if expert_body not in ("r1", "r5"):
+        raise ValueError(f"expert_body={expert_body!r} must be 'r1' or 'r5'")
 
     r_tok = max_reqs * T
     mr = round_up(r_tok, 8)
@@ -1009,9 +1126,12 @@ def make_ergo_decode_step(
                 en: int,
                 w_mat_bytes: int,
                 s_mat_bytes: int,
-                out_vmem: Any,
+                out_vmem: Any | None,
                 apply_relu2: bool,
-            ) -> None:
+                *,
+                use_r5: bool = False,
+            ) -> jax.Array | None:
+                out_rows = x_in_mat.shape[0]
                 n_chunks = n_tot // en
                 k_chunks = k_tot // ek
                 n_tiles = n_chunks * k_chunks
@@ -1091,30 +1211,42 @@ def make_ergo_decode_step(
                 for init_t in range(min(nbe, n_tiles)):
                     _copy_tile(init_t, init_t, wait=False)
 
+                out_chunks: list[jax.Array] = []
                 step_i = 0
                 for nc in range(n_chunks):
-                    acc: Any = None if k_chunks == 1 else jnp.zeros((mr, en), F32)
+                    acc: Any = None if k_chunks == 1 else jnp.zeros((out_rows, en), F32)
                     for kc in range(k_chunks):
                         s = step_i % nbe
                         _copy_tile(step_i, s, wait=True)
                         w_sl, s_sl = _slot_refs(s)
                         x_sl = x_in_mat[:, kc * ek : (kc + 1) * ek]
                         if is_mxfp4:
-                            w_fp4 = (
-                                w_sl.bitcast(jnp.float4_e2m1fn)[...]
-                                if use_pool_alias
-                                else w_buf[s]
-                            )
-                            sc_bf16 = (
-                                s_sl[:, pl.ds(0, 32, 0), :].astype(BF16)
-                                if use_pool_alias
-                                else jnp.broadcast_to(
-                                    s_buf[s].astype(BF16), (ek // 32, 32, en)
+                            if use_r5:
+                                w_fp4_src = (
+                                    w_sl.bitcast(jnp.float4_e2m1fn)
+                                    if use_pool_alias
+                                    else w_buf.at[s]
                                 )
-                            )
-                            tile_acc = _dequant_mxfp4_chunked_dot(
-                                x_sl, w_fp4, sc_bf16, ek, en
-                            )
+                                sc_src = s_sl if use_pool_alias else s_buf.at[s]
+                                tile_acc = _r5_mxfp4_chunked_dot(
+                                    x_sl, w_fp4_src, sc_src, ek, en
+                                )
+                            else:
+                                w_fp4 = (
+                                    w_sl.bitcast(jnp.float4_e2m1fn)[...]
+                                    if use_pool_alias
+                                    else w_buf[s]
+                                )
+                                sc_bf16 = (
+                                    s_sl[:, pl.ds(0, 32, 0), :].astype(BF16)
+                                    if use_pool_alias
+                                    else jnp.broadcast_to(
+                                        s_buf[s].astype(BF16), (ek // 32, 32, en)
+                                    )
+                                )
+                                tile_acc = _dequant_mxfp4_chunked_dot(
+                                    x_sl, w_fp4, sc_bf16, ek, en
+                                )
                         else:
                             tile_acc = jnp.dot(
                                 x_sl, w_buf[s], preferred_element_type=F32
@@ -1125,15 +1257,25 @@ def make_ergo_decode_step(
                             _copy_tile(nxt, s, wait=False)
                         step_i += 1
                     val = _relu2_bf16(acc) if apply_relu2 else round_bf16(acc)
-                    out_vmem[:, nc * en : (nc + 1) * en] = val
+                    if out_vmem is not None:
+                        out_vmem[:, nc * en : (nc + 1) * en] = val
+                    else:
+                        out_chunks.append(val)
+                if out_vmem is None:
+                    return (
+                        out_chunks[0]
+                        if len(out_chunks) == 1
+                        else jnp.concatenate(out_chunks, axis=1)
+                    )
+                return None
 
             def _expert_step(e_loc: Any, _: Any) -> None:
                 g_e = e_base + e_loc
                 tok_w_1d = jnp.sum(jnp.where(topk_ids == g_e, topk_w, 0.0), axis=1)
+                active_mask = tok_w_1d > 0.0
                 is_hit = jnp.max(tok_w_1d) > 0.0
 
-                @pl.when(is_hit)
-                def _run_local_expert():
+                def _run_full_mr() -> None:
                     pltpu.make_async_copy(
                         w["expert_scale"].at[mi, e_loc],
                         scr["exp_s"].at[0],
@@ -1173,7 +1315,6 @@ def make_ergo_decode_step(
                         scr["exp_y"],
                         False,
                     )
-
                     pltpu.make_async_copy(
                         w["expert_scale"].at[mi, e_loc],
                         scr["exp_s"].at[0],
@@ -1186,6 +1327,76 @@ def make_ergo_decode_step(
                     scr["routed_acc"][...] = (
                         scr["routed_acc"][...] + y_norm.astype(F32) * tok_w_mat
                     )
+
+                def _run_singleton_r5() -> None:
+                    pltpu.make_async_copy(
+                        w["expert_scale"].at[mi, e_loc],
+                        scr["exp_s"].at[0],
+                        scr["exps_sem"].at[0],
+                    ).start()
+                    x_1 = jnp.sum(
+                        jnp.where(active_mask[:, None], x_ff.astype(F32), 0.0),
+                        axis=0,
+                        keepdims=True,
+                    ).astype(BF16)
+                    mid_1 = _expert_gemm_kn(
+                        x_1,
+                        w["e_up"],
+                        w["e_up_s"],
+                        scr.get("eu_w"),
+                        scr.get("eu_s"),
+                        mi,
+                        e_loc,
+                        h,
+                        i_moe,
+                        ek_u,
+                        en_u,
+                        wu_bytes,
+                        su_bytes,
+                        None,
+                        True,
+                        use_r5=True,
+                    )
+                    y_1 = _expert_gemm_kn(
+                        mid_1,
+                        w["e_down"],
+                        w["e_down_s"],
+                        scr.get("ed_w"),
+                        scr.get("ed_s"),
+                        mi,
+                        e_loc,
+                        i_moe,
+                        h,
+                        ek_d,
+                        en_d,
+                        wd_bytes,
+                        sd_bytes,
+                        None,
+                        False,
+                        use_r5=True,
+                    )
+                    pltpu.make_async_copy(
+                        w["expert_scale"].at[mi, e_loc],
+                        scr["exp_s"].at[0],
+                        scr["exps_sem"].at[0],
+                    ).wait()
+                    y_norm_1 = _rmsnorm_f32(y_1, scr["exp_s"][0], eps).astype(BF16)
+                    scr["routed_acc"][...] = scr["routed_acc"][...] + jnp.where(
+                        active_mask[:, None],
+                        y_norm_1.astype(F32) * tok_w_1d[:, None],
+                        0.0,
+                    )
+
+                @pl.when(is_hit)
+                def _run_local_expert():
+                    if is_mxfp4 and expert_body == "r5":
+                        c_act = jnp.sum(active_mask.astype(I32))
+                        if r_tok == 1:
+                            _run_singleton_r5()
+                        else:
+                            lax.cond(c_act == 1, _run_singleton_r5, _run_full_mr)
+                    else:
+                        _run_full_mr()
 
             lax.fori_loop(0, er, _expert_step, None)
 

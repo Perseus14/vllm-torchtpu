@@ -64,6 +64,7 @@ def _tiny_cfg(
     hidden_size: int = 256,
     num_attention_heads: int = 2,
     num_key_value_heads: int = 2,
+    moe_intermediate_size: int = 128,
     quantization: str | None = "mxfp4",
     aux_layers: tuple[int, ...] = (0, 1, 2, 3, 4),
 ) -> ErgoMegakernelConfig:
@@ -81,7 +82,7 @@ def _tiny_cfg(
         first_dense_intermediate_size=hidden_size,
         num_experts=8,
         num_experts_per_tok=2,
-        moe_intermediate_size=128,
+        moe_intermediate_size=moe_intermediate_size,
         shared_intermediate_size=hidden_size,
         quantization=quantization,
         aux_layers=aux_layers,
@@ -661,6 +662,98 @@ def _inproc_tp2_safetensors_and_single_tok() -> None:
         assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
 
 
+def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
+    """Verify R1 and R5 parity on wide tiles (`n_tile=512 > 256`, `k_chunks=1`)."""
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        moe_intermediate_size=512,
+        quantization="mxfp4",
+        aux_layers=(0, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=19)
+    mesh = make_ergo_tp_mesh(jax.devices("cpu"))
+    assert mesh.size == 2
+    sp_rep = NamedSharding(mesh, P())
+    sp_tp = NamedSharding(mesh, P("tp"))
+    w_jax = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
+    )
+    seq_tokens = [12, 45, 78, 199, 3, 210]
+    [(ref_streams, ref_logits)] = _run_ergo_stack_cpu(cfg, ckpt, [seq_tokens])
+
+    body_outputs: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for body in ("r1", "r5"):
+        step = make_ergo_decode_step(
+            mesh,
+            cfg,
+            T=4,
+            max_reqs=1,
+            page_size=8,
+            hier=0,
+            interpret=pltpu.InterpretParams(detect_races=True),
+            return_logits=True,
+            k_tile=512,
+            n_tile=512,
+            expert_k_tile=512,
+            expert_n_tile=512,
+            expert_body=body,
+        )
+        kv = jax.device_put(
+            jnp.zeros(
+                (2, cfg.num_hidden_layers, 8, 8, 1, 4, cfg.head_dim),
+                jnp.float8_e4m3fn,
+            ),
+            sp_tp,
+        )
+        pt = jax.device_put(jnp.array([[0, 1, 2, 3]], jnp.int32), sp_rep)
+        # Step 1: 4 active tokens (`c_act >= 2` + `c_act == 1`).
+        ctrl0 = np.full((3, 8), -1, dtype=np.int32)
+        ctrl0[2, :] = 0
+        ctrl0[0, :4] = seq_tokens[:4]
+        ctrl0[1, :4] = [0, 1, 2, 3]
+        nxt0, kv, aux0, lg0 = step(jax.device_put(ctrl0, sp_rep), pt, w_jax, kv)
+        # Step 2: 2 active tokens.
+        ctrl1 = np.full((3, 8), -1, dtype=np.int32)
+        ctrl1[2, :] = 0
+        ctrl1[0, :2] = seq_tokens[4:6]
+        ctrl1[1, :2] = [4, 5]
+        nxt1, kv, aux1, lg1 = step(jax.device_put(ctrl1, sp_rep), pt, w_jax, kv)
+
+        assert ipc.races is not None and not ipc.races.races_found
+        mk_aux = np.concatenate(
+            [np.asarray(aux0[0, 1, :4]), np.asarray(aux1[0, 1, :2])], axis=0
+        )
+        mk_lg = np.concatenate(
+            [
+                np.concatenate([np.asarray(lg0[r, :4]) for r in range(2)], axis=-1),
+                np.concatenate([np.asarray(lg1[r, :2]) for r in range(2)], axis=-1),
+            ],
+            axis=0,
+        )
+        mk_nxt = np.concatenate([np.asarray(nxt0[0, :4]), np.asarray(nxt1[0, :2])])
+        rel = float(
+            np.linalg.norm(mk_aux - ref_streams[4])
+            / (np.linalg.norm(ref_streams[4]) + 1e-8)
+        )
+        assert rel < 0.03, f"body={body} aux rel={rel:.5f}"
+        max_lg_diff = float(np.max(np.abs(mk_lg - ref_logits)))
+        assert max_lg_diff < 0.35, f"body={body} logits max_diff={max_lg_diff:.5f}"
+        sorted_ref = np.sort(ref_logits, axis=-1)
+        clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+        assert np.array_equal(mk_nxt[clear], np.argmax(ref_logits, axis=-1)[clear])
+        body_outputs[body] = (mk_aux, mk_lg, mk_nxt)
+
+    aux_r1, lg_r1, nxt_r1 = body_outputs["r1"]
+    aux_r5, lg_r5, nxt_r5 = body_outputs["r5"]
+    rel_r5_r1 = float(np.linalg.norm(aux_r5 - aux_r1) / (np.linalg.norm(aux_r1) + 1e-8))
+    assert rel_r5_r1 < 1e-2, f"r5 vs r1 aux rel={rel_r5_r1:.6f}"
+    max_r5_r1_lg = float(np.max(np.abs(lg_r5 - lg_r1)))
+    assert max_r5_r1_lg < 0.05, f"r5 vs r1 logits max_diff={max_r5_r1_lg:.6f}"
+    assert np.array_equal(nxt_r5, nxt_r1)
+
+
 def _inproc_tpu7x_mosaic_compile(max_reqs: int) -> None:
     from jax.experimental import topologies
 
@@ -761,6 +854,7 @@ _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
     "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
+    "tp2_wide_tile_r1_r5_parity": _inproc_tp2_wide_tile_r1_r5_parity,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
 }
@@ -810,6 +904,10 @@ def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
 
 def test_tp2_safetensors_and_single_tok() -> None:
     _spawn_cpu_subtest(2, "tp2_safetensors_and_single_tok")
+
+
+def test_r1_r5_wide_tile_and_single_k_parity() -> None:
+    _spawn_cpu_subtest(2, "tp2_wide_tile_r1_r5_parity")
 
 
 def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
@@ -883,7 +981,7 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
             "--out-dir",
             out_dir,
             "--expert-only-rows",
-            "8",
+            "1,4,8",
             "--expert-only-occupancy",
             "1,2",
         ],
@@ -897,12 +995,16 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
         report = json.load(f)
     assert report["status"] == "OK"
     exp = report["expert_only"]
-    assert exp["bodies"] == ["baseline", "r1"]
-    for key in ("baseline_r8_occ1", "baseline_r8_occ2", "r1_r8_occ1", "r1_r8_occ2"):
-        c = exp["cases"][key]
-        assert c["bytes_per_expert"] > 0
-        assert c["us_per_expert"] > 0.0
-        assert c["eff_hbm_gbs"] > 0.0
+    assert exp["bodies"] == ["baseline", "r1", "r5"]
+    for body in ("baseline", "r1", "r5"):
+        for rows in (1, 4, 8):
+            for occ in (1, 2):
+                c = exp["cases"][f"{body}_r{rows}_occ{occ}"]
+                assert c["bytes_per_expert"] > 0
+                assert c["us_per_expert"] > 0.0
+                assert c["eff_hbm_gbs"] > 0.0
+    r5_par = exp["parity"]["r5_vs_r1"]
+    assert r5_par["rel_l2_diff"] < 1e-2
 
 
 @pytest.mark.parametrize("max_reqs", [1, 4])
