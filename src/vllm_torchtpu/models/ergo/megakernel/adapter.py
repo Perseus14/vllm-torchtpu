@@ -703,7 +703,18 @@ class ErgoMonoProgram:
         if any(q <= 0 for q in q_lens):
             return StepDecision(False, "stock_bad_qsl", num_reqs, 0)
 
-        max_ctx = self._max_pages * self._page_size
+        bt_tables: list[torch.Tensor] = []
+        eff_pages = self._max_pages
+        for layer_name in (self._swa_layer_name, self._gl_layer_name):
+            try:
+                bt_2d = _resolve_block_table_2d(attn_md[layer_name], num_reqs)
+            except ValueError:
+                return StepDecision(False, "stock_bad_bt", num_reqs, max(q_lens))
+            if bt_2d is not None:
+                bt_tables.append(bt_2d)
+                eff_pages = min(eff_pages, int(bt_2d.shape[1]))
+
+        max_ctx = eff_pages * self._page_size
         runner = self._runner
         batch = getattr(runner, "input_batch", None)
         num_comp = getattr(batch, "num_computed_tokens_cpu", None) if batch else None
@@ -735,14 +746,8 @@ class ErgoMonoProgram:
         if chosen_max_reqs is None:
             return StepDecision(False, "stock_over_batch", num_reqs, max(q_lens))
 
-        for layer_name in (self._swa_layer_name, self._gl_layer_name):
-            try:
-                bt_2d = _resolve_block_table_2d(attn_md[layer_name], num_reqs)
-            except ValueError:
-                return StepDecision(False, "stock_bad_bt", num_reqs, max(q_lens))
-            if bt_2d is not None and (
-                int(bt_2d.shape[0]) < num_reqs or int(bt_2d.shape[1]) > self._max_pages
-            ):
+        for bt_2d in bt_tables:
+            if int(bt_2d.shape[0]) < num_reqs or int(bt_2d.shape[1]) > self._max_pages:
                 return StepDecision(False, "stock_over_ctx", num_reqs, max(q_lens))
 
         self._last_q_lens = tuple(q_lens)

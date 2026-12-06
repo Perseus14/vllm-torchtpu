@@ -863,6 +863,16 @@ def test_shorthand_guards_rank_agreement_and_step_mix(
             cfg, layer_names, [1], [4], bt_wide, bt_wide
         )
         assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+
+        runner.input_batch.num_computed_tokens_cpu[0] = 8
+        runner.positions_np[0] = 8
+        bt_narrow = torch.zeros((4, 1), dtype=torch.int32)
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [8], bt_narrow, bt_narrow
+        )
+        assert not drv.try_forward(runner, StepContext(ids, pos))[0]
+        runner.input_batch.num_computed_tokens_cpu[0] = 4
+        runner.positions_np[0] = 4
         _ACTIVE_FWD.attn_metadata = _make_step_md(cfg, layer_names, [1], [4], bt, bt)
 
         # Eligible decode steps hit MK (`mk_t4_b4` and `mk_t4_b16`).
@@ -884,7 +894,7 @@ def test_shorthand_guards_rank_agreement_and_step_mix(
         assert drv.step_mix_tracker.counts == {
             "stock_prefill": 1,
             "stock_over_batch": 1,
-            "stock_over_ctx": 2,
+            "stock_over_ctx": 3,
             "mk_t4_b4": 1,
             "mk_t4_b16": 1,
         }
@@ -934,6 +944,39 @@ def test_bind_hma_dedup_and_incompatible_kv_declines(
         assert bool(torch.any(shared_kv[2] != 0))
         assert bool(torch.any(shared_kv[4] != 0))
         assert not bool(torch.any(shared_kv[0] != 0))
+
+        # Decode parity at pos=1 reading pages written into the HMA-shared pool
+        # (SWA layer 0 page 2, global layer 1 page 4).
+        hma_bkp = [kv.clone() for kv in prog._kv_caches]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [1], [1], bt_swa, bt_gl
+        )
+        t_ref = torch.tensor([23], dtype=torch.long)
+        p_ref = torch.tensor([1], dtype=torch.int32)
+        h_ref, aux_ref = lm(t_ref, p_ref)
+        for kv, bkp in zip(prog._kv_caches, hma_bkp, strict=True):
+            kv.copy_(bkp)
+        runner.input_batch.num_computed_tokens_cpu[0] = 1
+        runner.positions_np[0] = 1
+        hit_dec, out_dec = drv.try_forward(
+            runner,
+            StepContext(
+                torch.tensor([23], dtype=torch.int32),
+                torch.tensor([1], dtype=torch.int32),
+            ),
+        )
+        assert hit_dec
+        mk_h_dec, mk_aux_dec = out_dec
+        rel_h = float(
+            torch.norm(mk_h_dec.float() - h_ref.float())
+            / (torch.norm(h_ref.float()) + 1e-8)
+        )
+        assert rel_h < 0.03, f"HMA decode hidden rel={rel_h:.5f}"
+        for ai, (ma, ra) in enumerate(zip(mk_aux_dec, aux_ref, strict=True)):
+            rel_a = float(
+                torch.norm(ma.float() - ra.float()) / (torch.norm(ra.float()) + 1e-8)
+            )
+            assert rel_a < 0.03, f"HMA decode aux[{ai}] rel={rel_a:.5f}"
 
         # 2. Non-unit FP8 scale must fail closed with DeclinedDriver.
         lm.model.layers[0].attention.attn._k_scale_float = 0.5
