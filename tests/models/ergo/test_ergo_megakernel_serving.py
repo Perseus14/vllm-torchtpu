@@ -295,6 +295,7 @@ def _make_step_md(
     positions_list: list[int],
     bt_swa: torch.Tensor,
     bt_gl: torch.Tensor,
+    per_layer_bt: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     qsl = torch.tensor([0], dtype=torch.int32)
     cur = 0
@@ -306,17 +307,35 @@ def _make_step_md(
     pos_t = torch.tensor(positions_list, dtype=torch.int32)
     num_seqs = len(q_lens)
     seq_lens = torch.full((num_seqs,), 1, dtype=torch.int32)
+    swa_md = SimpleNamespace(
+        input_positions=pos_t,
+        block_tables=bt_swa[:num_seqs].reshape(-1).contiguous(),
+        seq_lens=seq_lens,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        num_seqs=num_seqs,
+    )
+    gl_md = SimpleNamespace(
+        input_positions=pos_t,
+        block_tables=bt_gl[:num_seqs].reshape(-1).contiguous(),
+        seq_lens=seq_lens,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        num_seqs=num_seqs,
+    )
     out: dict[str, Any] = {}
     for li, name in enumerate(layer_names):
-        bt = bt_swa if cfg.is_local_layer(li) else bt_gl
-        out[name] = SimpleNamespace(
-            input_positions=pos_t,
-            block_tables=bt[:num_seqs].reshape(-1).contiguous(),
-            seq_lens=seq_lens,
-            query_start_loc=qsl,
-            query_start_loc_cpu=qsl,
-            num_seqs=num_seqs,
-        )
+        if per_layer_bt is not None and name in per_layer_bt:
+            out[name] = SimpleNamespace(
+                input_positions=pos_t,
+                block_tables=per_layer_bt[name][:num_seqs].reshape(-1).contiguous(),
+                seq_lens=seq_lens,
+                query_start_loc=qsl,
+                query_start_loc_cpu=qsl,
+                num_seqs=num_seqs,
+            )
+        else:
+            out[name] = swa_md if cfg.is_local_layer(li) else gl_md
     return out
 
 
@@ -1478,6 +1497,8 @@ bt_gl = torch.tensor([[4, 7, 0, 0]], dtype=torch.int32)
 md = {{
     "l0": SimpleNamespace(block_tables=bt_swa),
     "l1": SimpleNamespace(block_tables=bt_gl),
+    "l2": SimpleNamespace(block_tables=bt_swa),
+    "l3": SimpleNamespace(block_tables=bt_gl),
 }}
 runner.input_batch = SimpleNamespace(
     num_computed_tokens_cpu=np.array([0], dtype=np.int32),
@@ -1667,6 +1688,18 @@ def test_has_safetensors_dir_and_runai_streamer_decline(
     assert prog_tpu._weights_dir == str(idx_only)
 
 
+class _FakeDevTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, fake_dev: Any) -> _FakeDevTensor:
+        out = torch.Tensor._make_subclass(cls, data)
+        out._fake_dev = fake_dev
+        return out
+
+    @property  # type: ignore[override]
+    def device(self) -> Any:
+        return self._fake_dev
+
+
 def test_bind_normalizes_device_index_none_to_zero() -> None:
     """Verify `bind()` normalizes `device.index=None` to `0` (`tpu` vs `tpu:0`)
     while still rejecting mismatched device indices or types."""
@@ -1686,17 +1719,6 @@ def test_bind_normalizes_device_index_none_to_zero() -> None:
         "tpu",
         1,
     )
-
-    class _FakeDevTensor(torch.Tensor):
-        @staticmethod
-        def __new__(cls, data: torch.Tensor, fake_dev: Any) -> _FakeDevTensor:
-            out = torch.Tensor._make_subclass(cls, data)
-            out._fake_dev = fake_dev
-            return out
-
-        @property  # type: ignore[override]
-        def device(self) -> Any:
-            return self._fake_dev
 
     cfg = _tiny_serving_cfg()
     tpu_dev_none = SimpleNamespace(type="tpu", index=None)
@@ -1771,3 +1793,124 @@ def test_bind_normalizes_device_index_none_to_zero() -> None:
     with pytest.raises(LayoutDecline) as exc_info:
         prog_a.bind(view_bad)
     assert exc_info.value.result.code == "cache_layout_incompatible"
+
+
+def test_bind_declines_on_multiple_kv_groups_per_layer_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`bind()` must fail closed when SWA or global layers span >1 KV group."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=41)
+    stack, lm, vllm_cfg, _kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: None)
+        monkeypatch.setattr(stepping, "get_forward_context", lambda: _ACTIVE_FWD)
+        monkeypatch.setattr(
+            ergo_mk_mod,
+            "SPEC",
+            dataclasses.replace(
+                ergo_mk_mod.SPEC,
+                tp_sizes=(1,),
+                requires={**ergo_mk_mod.SPEC.requires, "block_size": str(_PAGE_SIZE)},
+            ),
+        )
+        swa_all = [n for li, n in enumerate(layer_names) if cfg.is_local_layer(li)]
+        gl_all = [n for li, n in enumerate(layer_names) if not cfg.is_local_layer(li)]
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=[swa_all[0]]),
+                SimpleNamespace(layer_names=swa_all[1:]),
+                SimpleNamespace(layer_names=gl_all),
+            ]
+        )
+        drv = driver_mod.ProgramDriver.maybe_create(runner)
+        assert isinstance(drv, driver_mod.ProgramDriver)
+        runner._megakernel = drv
+        drv.bind_and_warmup(runner)
+        assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
+        assert runner._megakernel.decline.code == "multi_kv_group_unsupported"
+
+        # 1 group for SWA + 1 group for GL binds cleanly; same via 1 uniform group.
+        for groups in (
+            [
+                SimpleNamespace(layer_names=swa_all),
+                SimpleNamespace(layer_names=gl_all),
+            ],
+            [SimpleNamespace(layer_names=list(layer_names))],
+        ):
+            runner2 = _make_serving_runner(lm, vllm_cfg, cfg)
+            runner2.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+            drv2 = _bind_driver(runner2, monkeypatch)
+            assert drv2._bound
+
+
+@torch.no_grad()
+def test_decide_declines_when_block_tables_differ_across_same_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`decide()` fails closed with `stock_multi_kv_group` if layers of a type
+    do not share the same block table (both distinct values and distinct
+    non-CPU backing tensors)."""
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter_mod
+
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=43)
+    stack, lm, vllm_cfg, _kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        drv = _bind_driver(runner, monkeypatch)
+
+        bt_swa_l0 = torch.tensor([[2, 5, 0, 0]], dtype=torch.int32)
+        bt_swa_l2 = torch.tensor([[8, 9, 0, 0]], dtype=torch.int32)
+        bt_gl = torch.tensor([[4, 7, 0, 0]], dtype=torch.int32)
+
+        runner.input_batch.num_computed_tokens_cpu[0] = 5
+        runner.input_batch.num_prompt_tokens[0] = 5
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[0] = 5
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg,
+            layer_names,
+            [1],
+            [5],
+            bt_swa_l0,
+            bt_gl,
+            per_layer_bt={layer_names[2]: bt_swa_l2},
+        )
+        hit, out = drv.try_forward(
+            runner,
+            StepContext(
+                torch.tensor([210], dtype=torch.int32),
+                torch.tensor([5], dtype=torch.int32),
+            ),
+        )
+        assert not hit
+        assert out is None
+        assert drv.step_mix_tracker.counts.get("stock_multi_kv_group", 0) == 1
+
+        # Distinct non-CPU backing tensors decline without calling torch.equal,
+        # while views sharing (data_ptr, shape, storage_offset) succeed.
+        fake_tpu = SimpleNamespace(type="tpu", index=0)
+        bt_a = _FakeDevTensor(bt_swa_l0.clone(), fake_tpu)
+        bt_b = _FakeDevTensor(bt_swa_l0.clone(), fake_tpu)
+        md: dict[str, Any] = {
+            layer_names[0]: SimpleNamespace(block_tables=bt_a),
+            layer_names[1]: SimpleNamespace(block_tables=bt_b),
+        }
+        resolved, reason = ergo_adapter_mod._uniform_block_table_2d(
+            md, (layer_names[0], layer_names[1]), 1
+        )
+        assert resolved is None
+        assert reason == "stock_multi_kv_group"
+
+        bt_same_storage = _FakeDevTensor(bt_a.as_subclass(torch.Tensor), fake_tpu)
+        md[layer_names[1]] = SimpleNamespace(block_tables=bt_same_storage)
+        resolved_ok, reason_ok = ergo_adapter_mod._uniform_block_table_2d(
+            md, (layer_names[0], layer_names[1]), 1
+        )
+        assert reason_ok is None
+        assert resolved_ok is bt_a

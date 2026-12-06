@@ -28,6 +28,7 @@ from vllm_torchtpu.megakernel.core.runtime.contract import (
 _DECLINE_CODES = (
     "ergo_unsupported_config",
     "ergo_weights_unavailable",
+    "multi_kv_group_unsupported",
 )
 
 SPEC = TpuMonoSpec(

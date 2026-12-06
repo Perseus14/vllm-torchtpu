@@ -383,6 +383,106 @@ def _format_block_table(
     return bt_2d.to(dtype=torch.int32)
 
 
+def _check_single_kv_group_per_type(
+    runner: Any,
+    swa_names: Sequence[str],
+    gl_names: Sequence[str],
+) -> None:
+    """Decline at bind when SWA or global target layers span multiple KV groups."""
+    groups: Any = getattr(
+        getattr(runner, "kv_cache_config", None), "kv_cache_groups", None
+    )
+    flat_groups: list[Any] = []
+    if isinstance(groups, Sequence) and groups:
+        flat_groups = list(groups)
+    else:
+        attn_groups: Any = getattr(runner, "attn_groups", None)
+        if isinstance(attn_groups, Sequence) and attn_groups:
+            for g_entry in attn_groups:
+                if isinstance(g_entry, Sequence):
+                    flat_groups.extend(g_entry)
+                else:
+                    flat_groups.append(g_entry)
+    if not flat_groups:
+        return
+
+    swa_set = set(swa_names)
+    gl_set = set(gl_names)
+    swa_gids: set[int] = set()
+    gl_gids: set[int] = set()
+    for gid, grp in enumerate(flat_groups):
+        layer_names = set(getattr(grp, "layer_names", ()) or ())
+        if layer_names & swa_set:
+            swa_gids.add(gid)
+        if layer_names & gl_set:
+            gl_gids.add(gid)
+    if len(swa_gids) > 1 or len(gl_gids) > 1:
+        raise LayoutDecline(
+            EligibilityResult(
+                False,
+                "multi_kv_group_unsupported",
+                "Ergo megakernel supports at most 1 local SWA and 1 global KV cache "
+                f"group (passes 1 pt_swa and 1 pt_gl); got {len(swa_gids)} SWA groups "
+                f"{sorted(swa_gids)} and {len(gl_gids)} global groups "
+                f"{sorted(gl_gids)}",
+            )
+        )
+
+
+def _uniform_block_table_2d(
+    attn_md: Mapping[str, Any],
+    layer_names: Sequence[str],
+    num_reqs: int,
+) -> tuple[torch.Tensor | None, str | None]:
+    """Return the shared 2D block table if every layer agrees, else a reason."""
+    md0 = attn_md.get(layer_names[0])
+    if md0 is None:
+        return None, "stock_missing_layer_md"
+    ref_raw: Any = getattr(md0, "block_tables", None)
+    try:
+        ref_2d = _resolve_block_table_2d(md0, num_reqs)
+    except ValueError:
+        return None, "stock_bad_bt"
+
+    for name in layer_names[1:]:
+        md = attn_md.get(name)
+        if md is None:
+            return None, "stock_missing_layer_md"
+        if md is md0:
+            continue
+        bt_raw: Any = getattr(md, "block_tables", None)
+        if bt_raw is ref_raw:
+            continue
+        if (bt_raw is None) != (ref_raw is None):
+            return None, "stock_multi_kv_group"
+        if bt_raw is None:
+            continue
+        try:
+            bt_2d = _resolve_block_table_2d(md, num_reqs)
+        except ValueError:
+            return None, "stock_bad_bt"
+        if (
+            isinstance(bt_raw, torch.Tensor)
+            and isinstance(ref_raw, torch.Tensor)
+            and int(bt_raw.data_ptr()) == int(ref_raw.data_ptr())
+            and tuple(bt_raw.shape) == tuple(ref_raw.shape)
+            and int(bt_raw.storage_offset()) == int(ref_raw.storage_offset())
+        ):
+            continue
+        if (
+            bt_2d is not None
+            and ref_2d is not None
+            and bt_2d.device.type == "cpu"
+            and ref_2d.device.type == "cpu"
+            and tuple(bt_2d[:num_reqs].shape) == tuple(ref_2d[:num_reqs].shape)
+            and torch.equal(bt_2d[:num_reqs], ref_2d[:num_reqs])
+        ):
+            continue
+        return None, "stock_multi_kv_group"
+
+    return ref_2d, None
+
+
 class ErgoMonoProgram:
     """Stateless per-rank `MonoProgram` sharing KV cache tensors with stock vLLM."""
 
@@ -446,6 +546,8 @@ class ErgoMonoProgram:
         self._layer_kv_pool: tuple[int, ...] = ()
         self._swa_layer_name: str = ""
         self._gl_layer_name: str = ""
+        self._swa_layer_names: tuple[str, ...] = ()
+        self._gl_layer_names: tuple[str, ...] = ()
         self._max_pages: int = 1
         self._warmed_buckets: set[tuple[int, int]] = set()
         self._last_q_lens: tuple[int, ...] = ()
@@ -647,8 +749,8 @@ class ErgoMonoProgram:
         layer_pool: list[int] = []
         pool_by_key: dict[tuple[int, tuple[int, ...], torch.dtype], int] = {}
         seen_storage: dict[int, tuple[int, tuple[int, ...], torch.dtype]] = {}
-        swa_name = ""
-        gl_name = ""
+        swa_names: list[str] = []
+        gl_names: list[str] = []
         for li, layer in enumerate(layers):
             attn_wrap = getattr(layer, "attention", None)
             attn_mod = getattr(attn_wrap, "attn", None)
@@ -750,12 +852,12 @@ class ErgoMonoProgram:
                 pool_by_key[cache_key] = pool_idx
                 unique_pools.append(kv)
             layer_pool.append(pool_idx)
-            if self._cfg.is_local_layer(li) and not swa_name:
-                swa_name = layer_name
-            elif not self._cfg.is_local_layer(li) and not gl_name:
-                gl_name = layer_name
+            if self._cfg.is_local_layer(li):
+                swa_names.append(layer_name)
+            else:
+                gl_names.append(layer_name)
 
-        if not swa_name or not gl_name:
+        if not swa_names or not gl_names:
             raise LayoutDecline(
                 EligibilityResult(
                     False,
@@ -763,10 +865,13 @@ class ErgoMonoProgram:
                     "Ergo megakernel requires both local SWA and global layers",
                 )
             )
+        _check_single_kv_group_per_type(self._runner, swa_names, gl_names)
         self._kv_caches = tuple(unique_pools)
         self._layer_kv_pool = tuple(layer_pool)
-        self._swa_layer_name = swa_name
-        self._gl_layer_name = gl_name
+        self._swa_layer_names = tuple(swa_names)
+        self._gl_layer_names = tuple(gl_names)
+        self._swa_layer_name = swa_names[0]
+        self._gl_layer_name = gl_names[0]
         self._max_pages = max(1, int(view.max_pages_per_seq))
         self._warmed_buckets.clear()
         self._idle_step_cache.clear()
@@ -1004,11 +1109,10 @@ class ErgoMonoProgram:
 
         bt_tables: list[torch.Tensor] = []
         eff_pages = self._max_pages
-        for layer_name in (self._swa_layer_name, self._gl_layer_name):
-            try:
-                bt_2d = _resolve_block_table_2d(attn_md[layer_name], num_reqs)
-            except ValueError:
-                return StepDecision(False, "stock_bad_bt", num_reqs, max(q_lens))
+        for group_layers in (self._swa_layer_names, self._gl_layer_names):
+            bt_2d, err_reason = _uniform_block_table_2d(attn_md, group_layers, num_reqs)
+            if err_reason is not None:
+                return StepDecision(False, err_reason, num_reqs, max(q_lens))
             if bt_2d is not None:
                 bt_tables.append(bt_2d)
                 eff_pages = min(eff_pages, int(bt_2d.shape[1]))
