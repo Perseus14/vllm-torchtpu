@@ -362,11 +362,13 @@ class ErgoAllReduce:
         skip_comm: bool = False,
     ) -> int | None:
         """Return automatic collective chunk row cap for large decode buckets."""
+        resolved = resolve_comm_mode(tp, h, hier, rsag, comm_mode)
         if (
             r_tok > 64
             and not skip_comm
-            and (comm_mode in ("auto", "rsag", "flat") or rsag or hier == 0 or tp <= 1)
-            and (tp <= 1 or h % (tp * 128) == 0 or comm_mode == "flat")
+            and tp > 1
+            and resolved in ("auto", "rsag")
+            and h % (tp * 128) == 0
         ):
             return 128
         return None
@@ -418,10 +420,11 @@ class ErgoAllReduce:
                         f"slot rows {max_r} not divisible by "
                         f"chunk_rows={sp_chk.orig_rows}"
                     )
-                if sp_chk.mode not in ("rsag", "flat"):
+                if sp_chk.mode != "rsag":
                     raise ValueError(
-                        "chunked allreduce requires all-to-all barrier mode "
-                        f"('rsag' or 'flat'), got {sp_chk.mode!r}"
+                        "chunked allreduce requires 'rsag' mode "
+                        "(strict all-to-all barrier across chunks), "
+                        f"got {sp_chk.mode!r}"
                     )
         self.slot_specs: dict[int, SlotCommSpec] = {0: s0, 1: s1}
         self._scr_specs = [
@@ -440,27 +443,6 @@ class ErgoAllReduce:
 
 class _BoundErgoAllReduce:
     """In-kernel bound collective runner."""
-
-    @staticmethod
-    def default_chunk_rows(
-        *,
-        tp: int,
-        h: int,
-        r_tok: int,
-        comm_mode: str = "auto",
-        hier: int | None = None,
-        rsag: bool = False,
-        skip_comm: bool = False,
-    ) -> int | None:
-        """Return automatic collective chunk row cap for large decode buckets."""
-        if (
-            r_tok > 64
-            and not skip_comm
-            and (comm_mode in ("auto", "rsag", "flat") or rsag or hier == 0 or tp <= 1)
-            and (tp <= 1 or h % (tp * 128) == 0 or comm_mode == "flat")
-        ):
-            return 128
-        return None
 
     def __init__(self, *, parent: ErgoAllReduce, scr: dict[str, Any], me: Any):
         self.parent = parent

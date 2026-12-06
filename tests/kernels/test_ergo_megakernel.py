@@ -671,33 +671,71 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
         n_tile=128,
     )
     pt_mp = jax.device_put(
-        jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (6, 4)),
+        jnp.broadcast_to(jnp.arange(6, dtype=jnp.int32)[:, None], (6, 4)),
         sp_rep,
     )
     kv_mp = jax.device_put(
         jnp.zeros(
-            (4, cfg.num_hidden_layers, 4, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            (4, cfg.num_hidden_layers, 6, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
         ),
         sp_tp,
     )
     ctrl_mp = np.full((3, 24), -1, np.int32)
-    ctrl_mp[0, :20] = seqs[0][0]
-    ctrl_mp[1, :20] = 0
+    for b_i in range(5):
+        ctrl_mp[0, b_i * 4 : (b_i + 1) * 4] = seqs[b_i % 4]
+        ctrl_mp[1, b_i * 4 : (b_i + 1) * 4] = [0, 1, 2, 3]
     nxt_mp, _, aux_mp, lg_mp = step_r4_mp(
         jax.device_put(jnp.array(ctrl_mp), sp_rep), pt_mp, w_jax, kv_mp
     )
-    lg_mp_full = np.concatenate([np.asarray(lg_mp[r, :20]) for r in range(4)], axis=-1)
+    jax.block_until_ready((nxt_mp, aux_mp, lg_mp))
     assert ipc.races is not None and not ipc.races.races_found
+    lg_mp_full = np.concatenate([np.asarray(lg_mp[r, :20]) for r in range(4)], axis=-1)
     for r_i in range(20):
-        assert float(np.max(np.abs(lg_mp_full[r_i] - refs[0][1][0]))) < 0.25
+        src_b, src_p = (r_i // 4) % 4, r_i % 4
+        assert float(np.max(np.abs(lg_mp_full[r_i] - refs[src_b][1][src_p]))) < 0.25
         rel_mp = float(
             np.linalg.norm(
-                np.asarray(aux_mp[0, -1, r_i]) - refs[0][0][cfg.aux_layers[-1]][0]
+                np.asarray(aux_mp[0, -1, r_i])
+                - refs[src_b][0][cfg.aux_layers[-1]][src_p]
             )
-            / (np.linalg.norm(refs[0][0][cfg.aux_layers[-1]][0]) + 1e-8)
+            / (np.linalg.norm(refs[src_b][0][cfg.aux_layers[-1]][src_p]) + 1e-8)
         )
         assert rel_mp < 0.03, f"r4_multipass row={r_i} aux rel={rel_mp:.5f}"
-    assert np.all(np.asarray(nxt_mp[0, :20]) == np.asarray(nxt_b[0, 0]))
+        assert int(nxt_mp[0, r_i]) == int(nxt_b[0, src_b * 4 + src_p])
+
+    # Cross-block c_act=2 (rows 0 & 16) and c_act=1 (row 16) at mr=24 (> row_chunk=8)
+    # to cover _run_compact_r5(1|2)'s pl.ds(blk, row_chunk) branches.
+    for rows_spec in (
+        ((0, seqs[0][0], 0), (16, seqs[1][0], 1)),
+        ((16, seqs[2][0], 2),),
+    ):
+        ctrl_sp = np.full((3, 24), -1, np.int32)
+        for r_idx, tok_val, _ in rows_spec:
+            ctrl_sp[0, r_idx] = tok_val
+            ctrl_sp[1, r_idx] = 0
+        kv_sp = jax.device_put(
+            jnp.zeros(
+                (4, cfg.num_hidden_layers, 6, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_tp,
+        )
+        nxt_sp, _, aux_sp, lg_sp = step_r4_mp(
+            jax.device_put(jnp.array(ctrl_sp), sp_rep), pt_mp, w_jax, kv_sp
+        )
+        jax.block_until_ready((nxt_sp, aux_sp, lg_sp))
+        assert ipc.races is not None and not ipc.races.races_found
+        lg_sp_full = np.concatenate([np.asarray(lg_sp[r]) for r in range(4)], axis=-1)
+        for r_idx, _, ref_idx in rows_spec:
+            assert float(np.max(np.abs(lg_sp_full[r_idx] - refs[ref_idx][1][0]))) < 0.25
+            rel_sp = float(
+                np.linalg.norm(
+                    np.asarray(aux_sp[0, -1, r_idx])
+                    - refs[ref_idx][0][cfg.aux_layers[-1]][0]
+                )
+                / (np.linalg.norm(refs[ref_idx][0][cfg.aux_layers[-1]][0]) + 1e-8)
+            )
+            assert rel_sp < 0.03, f"r5_cross_blk row={r_idx} aux rel={rel_sp:.5f}"
+            assert int(nxt_sp[0, r_idx]) == int(nxt_b[0, ref_idx * 4])
 
 
 def _inproc_tp2_safetensors_and_single_tok() -> None:
@@ -990,6 +1028,30 @@ def _inproc_tp16_collectives_modes_and_races() -> None:
     assert ar_r128.slot_specs[0].orig_rows == 128
     assert ar_r128.slot_specs[1].mode == "rsag"
     assert ar_r128.slot_specs[1].orig_rows == 128
+    assert (
+        ErgoAllReduce.default_chunk_rows(
+            tp=32, h=8192, r_tok=128, comm_mode="auto", hier=6
+        )
+        is None
+    )
+    assert (
+        ErgoAllReduce.default_chunk_rows(
+            tp=32, h=8192, r_tok=128, comm_mode="auto", hier=0, rsag=False
+        )
+        is None
+    )
+    assert (
+        ErgoAllReduce.default_chunk_rows(tp=32, h=8192, r_tok=128, comm_mode="flat")
+        is None
+    )
+    assert (
+        ErgoAllReduce.default_chunk_rows(tp=32, h=8192, r_tok=128, comm_mode="auto")
+        == 128
+    )
+    with pytest.raises(ValueError, match="rsag"):
+        ErgoAllReduce(
+            tp=4, comm_mode="flat", slot0_rows=16, slot1_rows=4, h=256, chunk_rows=8
+        )
 
     _run_collective_suite(
         16,
