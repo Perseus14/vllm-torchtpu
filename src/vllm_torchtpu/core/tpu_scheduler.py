@@ -11,26 +11,133 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from bisect import bisect_left
+
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.outputs import ModelRunnerOutput
 
 logger = init_logger(__name__)
+
+# Maximum consecutive steps to hold a waiting head at a bucket boundary while
+# another DP rank has spare slots, bounding tail latency under skewed arrivals.
+_MAX_BUCKET_HOLD_STEPS = 64
+
+
+def _bucket_for_tokens(compile_sizes: tuple[int, ...], num_tokens: int) -> int | None:
+    """Return the smallest compiled bucket >= ``num_tokens``, or None."""
+    idx = bisect_left(compile_sizes, num_tokens)
+    if idx >= len(compile_sizes):
+        return None
+    return compile_sizes[idx]
 
 
 class TpuDpScheduler(AsyncScheduler):
     """Scheduler that aligns prefill admission across DP ranks.
 
     vLLM passes a DP-synchronized scheduling signal through ``throttle_prefills``.
-    This scheduler uses that signal only to decide when to admit new prefill
-    requests until all pending prefills are drained.
+    This scheduler uses that signal to drain new prefill requests on aligned
+    cadence steps while holding admissions that would spill the DP-wide decode
+    bucket when another DP rank still has room in that bucket.
     """
+
+    _drain_prefill: bool = False
+    _dp_min_running_reqs: int | None = None
+    _dp_max_running_reqs: int | None = None
+    _bucket_held_req_id: object = None
+    _bucket_hold_steps: int = 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._drain_prefill = False
+        self._dp_min_running_reqs = None
+        self._dp_max_running_reqs = None
+        self._bucket_held_req_id = None
+        self._bucket_hold_steps = 0
         logger.info("TpuDpScheduler active")
+
+    def update_from_output(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
+        bounds = getattr(model_runner_output, "dp_running_reqs_bounds", None)
+        if bounds is not None:
+            dp_min, dp_max = bounds
+            self._dp_min_running_reqs = int(dp_min)
+            self._dp_max_running_reqs = int(dp_max)
+        return super().update_from_output(scheduler_output, model_runner_output)
+
+    def _compile_sizes(self) -> tuple[int, ...]:
+        vllm_config = getattr(self, "vllm_config", None)
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        sizes = getattr(compilation_config, "compile_sizes", None)
+        if not sizes:
+            return ()
+        return tuple(sorted(int(s) for s in sizes if int(s) > 0))
+
+    def _num_active_reqs(self) -> int:
+        return len(getattr(self, "running", ())) + int(
+            getattr(self, "num_waiting_for_streaming_input", 0)
+        )
+
+    def _has_pending_waiting(self) -> bool:
+        return bool(self.waiting or getattr(self, "kv_holding_waiting", None))
+
+    def _waiting_head_key(self) -> object:
+        for queue in (getattr(self, "kv_holding_waiting", None), self.waiting):
+            if not queue:
+                continue
+            req = queue.peek_request() if hasattr(queue, "peek_request") else queue[0]
+            return getattr(req, "request_id", req)
+        return None
+
+    def _clear_bucket_hold(self) -> None:
+        self._bucket_held_req_id = None
+        self._bucket_hold_steps = 0
+
+    def _advance_bucket_hold(self) -> None:
+        head_key = self._waiting_head_key()
+        if head_key is None or head_key != self._bucket_held_req_id:
+            self._clear_bucket_hold()
+            return
+        self._bucket_hold_steps += 1
+
+    def _bucket_admission_cap(self) -> int | None:
+        if self._dp_max_running_reqs is None or self._dp_min_running_reqs is None:
+            return None
+        compile_sizes = self._compile_sizes()
+        if not compile_sizes:
+            return None
+        n_active = self._num_active_reqs()
+        if n_active <= 0:
+            return None
+        decode_tokens = 1 + max(0, int(getattr(self, "num_spec_tokens", 0)))
+        effective_max = max(self._dp_max_running_reqs, n_active)
+        dp_bucket = _bucket_for_tokens(compile_sizes, effective_max * decode_tokens)
+        if dp_bucket is None:
+            return None
+        dp_cap = max(1, dp_bucket // decode_tokens)
+        # No peer has spare capacity below dp_cap: allow admitting into the next
+        # bucket rather than queuing requests for a seat.
+        if self._dp_min_running_reqs >= dp_cap:
+            next_bucket = _bucket_for_tokens(
+                compile_sizes, (dp_cap + 1) * decode_tokens
+            )
+            if next_bucket is None:
+                return None
+            return max(dp_cap + 1, next_bucket // decode_tokens)
+        head_key = self._waiting_head_key()
+        if (
+            head_key is not None
+            and head_key == self._bucket_held_req_id
+            and self._bucket_hold_steps >= _MAX_BUCKET_HOLD_STEPS
+        ):
+            return None
+        return dp_cap
 
     def _schedule_paused_new(self) -> SchedulerOutput:
         """Run one step while keeping newly prefills buffered."""
@@ -44,14 +151,39 @@ class TpuDpScheduler(AsyncScheduler):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.prefill_capacity_bound = True
+        self._advance_bucket_hold()
         if not throttle_prefills:
             # Open window for draining accumulated prefills.
             self._drain_prefill = True
-        if self._drain_prefill and not (
-            self.waiting or getattr(self, "kv_holding_waiting", None)
-        ):
+        if self._drain_prefill and not self._has_pending_waiting():
             # In drain mode until all accumulated prefills are scheduled.
             self._drain_prefill = False
-        if self._drain_prefill:
+        if not self._drain_prefill:
+            return self._schedule_paused_new()
+
+        cap = self._bucket_admission_cap()
+        if cap is None:
+            self._clear_bucket_hold()
             return super().schedule(False)
-        return self._schedule_paused_new()
+
+        prev_max_active = self.max_num_active_reqs
+        effective_cap = min(prev_max_active, cap)
+        self.max_num_active_reqs = effective_cap
+        try:
+            output = super().schedule(False)
+        finally:
+            self.max_num_active_reqs = prev_max_active
+
+        if (
+            effective_cap < prev_max_active
+            and self._has_pending_waiting()
+            and self._num_active_reqs() >= effective_cap
+        ):
+            head_key = self._waiting_head_key()
+            if head_key != self._bucket_held_req_id:
+                self._bucket_held_req_id = head_key
+                self._bucket_hold_steps = 1
+            self._drain_prefill = False
+        else:
+            self._clear_bucket_hold()
+        return output
