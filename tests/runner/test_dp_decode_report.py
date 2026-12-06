@@ -84,14 +84,12 @@ def test_no_decode_report_without_dp_lockstep():
     runner = _runner()
     runner._dp_lockstep_enabled = lambda: False
     runner._dp_step_other_decode = True
-    runner._dp_step_min_running_reqs = 3
-    runner._dp_step_max_running_reqs = 4
+    runner._dp_step_running_reqs_bounds = (3, 4)
     assert runner._dp_coordinated_step(
         16, 1, local_any_decode=True, local_running_reqs=4
     ) == (None, 1)
     assert runner._dp_step_other_decode is False
-    assert runner._dp_step_min_running_reqs == 0
-    assert runner._dp_step_max_running_reqs == 0
+    assert runner._dp_step_running_reqs_bounds is None
 
 
 def _step_running(monkeypatch, runner, rank, running_reqs, all_reduce):
@@ -132,9 +130,9 @@ def test_each_rank_learns_dp_running_req_bounds(
             count,
             lambda t, op=None, group=None: t.copy_(reduced),
         )
-    assert [
-        (r._dp_step_min_running_reqs, r._dp_step_max_running_reqs) for r in runners
-    ] == [expected_bounds] * DP_SIZE
+    assert [r._dp_step_running_reqs_bounds for r in runners] == [
+        expected_bounds
+    ] * DP_SIZE
 
 
 @pytest.mark.parametrize(

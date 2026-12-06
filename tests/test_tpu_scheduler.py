@@ -262,6 +262,24 @@ def test_bucket_admission_noop_cases_and_exception_restore():
         ar_only.schedule(throttle_prefills=False)
     assert seen["max_num_active_reqs"] == 16
 
+    # Explicit None from non-lockstep runner disables clamping even after a
+    # prior lockstep report; empty runner output missing the attribute keeps it.
+    with patch.object(AsyncScheduler, "update_from_output", return_value={}):
+        ar_only.update_from_output(
+            SimpleNamespace(),
+            SimpleNamespace(dp_running_reqs_bounds=None),
+        )
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture(ar_only)):
+        ar_only.schedule(throttle_prefills=False)
+    assert seen["max_num_active_reqs"] == 32
+
+    _report_dp_bounds(ar_only, 15, 16)
+    with patch.object(AsyncScheduler, "update_from_output", return_value={}):
+        ar_only.update_from_output(SimpleNamespace(), SimpleNamespace())
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture(ar_only)):
+        ar_only.schedule(throttle_prefills=False)
+    assert seen["max_num_active_reqs"] == 16
+
     # Exception restores max_num_active_reqs.
     with (
         patch.object(AsyncScheduler, "schedule", side_effect=RuntimeError),
