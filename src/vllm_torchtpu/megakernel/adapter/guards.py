@@ -26,6 +26,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
 from vllm_torchtpu.megakernel.adapter.plugin import RunnerProtocol, RunnerView
 from vllm_torchtpu.megakernel.core.runtime.contract import (
+    DOMAIN_KERNEL_MESH,
     DOMAIN_TP,
     PARALLELISM_UNSUPPORTED,
     REQUIRES_KEYS,
@@ -165,11 +166,10 @@ def check_spec(
         )
         return EligibilityResult(False, UNSUPPORTED_TP_SIZE, msg)
     domain = spec.collective_domain
-    if domain != DOMAIN_TP:
+    if domain not in (DOMAIN_TP, DOMAIN_KERNEL_MESH):
         return _decline(
             f"{PARALLELISM_UNSUPPORTED}:{domain}",
-            f"agrees across the TP group only: collective_domain {domain!r} "
-            "is unsupported",
+            f"collective_domain {domain!r} is unsupported",
         )
     for kind in detect_parallelism(runner, tp_size):
         if kind not in spec.parallelism:

@@ -27,7 +27,11 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.adapter.errors import MegakernelPluginError
 from vllm_torchtpu.megakernel.adapter.hooks import StepContext, is_suppressed
 from vllm_torchtpu.megakernel.core.runtime import stats as _stats
-from vllm_torchtpu.megakernel.core.runtime.contract import DOMAIN_TP, EligibilityResult
+from vllm_torchtpu.megakernel.core.runtime.contract import (
+    DOMAIN_KERNEL_MESH,
+    DOMAIN_TP,
+    EligibilityResult,
+)
 
 logger = init_logger(__name__)
 
@@ -77,14 +81,36 @@ def _tp_cpu_group() -> Any:
     return tp_group.cpu_group
 
 
+def _kernel_mesh_cpu_group() -> Any:
+    """The EP/world CPU (gloo) process group for cross-DP kernel meshes."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return None
+    try:
+        from vllm.distributed import get_ep_group, get_world_group
+    except ImportError:
+        return None
+    try:
+        ep_group = get_ep_group()
+    except (AssertionError, AttributeError, RuntimeError):
+        ep_group = None
+    if ep_group is not None:
+        return None if ep_group.world_size <= 1 else ep_group.cpu_group
+    try:
+        world_group = get_world_group()
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
+    return None if world_group.world_size <= 1 else world_group.cpu_group
+
+
 def agreement_group(domain: str, runner: Any) -> Any:
     """The CPU process group a spec's agreements run over for its
     `collective_domain` (`None` on a single rank): the ranks its kernel
-    communicates with. Only "tp" (the TP group) resolves today;
-    `check_spec` declines the other domains before any collective."""
+    communicates with."""
     del runner
     if domain == DOMAIN_TP:
         return _tp_cpu_group()
+    if domain == DOMAIN_KERNEL_MESH:
+        return _kernel_mesh_cpu_group()
     raise MegakernelPluginError(f"collective_domain {domain!r} has no agreement group")
 
 

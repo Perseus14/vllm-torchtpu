@@ -215,11 +215,13 @@ def test_declined_driver_counts_stock_steps(
 
 def test_agreement_group_resolves_the_tp_group(monkeypatch: pytest.MonkeyPatch) -> None:
     tp = object()
+    km = object()
     monkeypatch.setattr(agreement_mod, "_tp_cpu_group", lambda: tp)
+    monkeypatch.setattr(agreement_mod, "_kernel_mesh_cpu_group", lambda: km)
     assert agreement_mod.agreement_group("tp", None) is tp
-    for domain in ("tp_x_dcp", "kernel_mesh"):
-        with pytest.raises(MegakernelPluginError, match=domain):
-            agreement_mod.agreement_group(domain, None)
+    assert agreement_mod.agreement_group("kernel_mesh", None) is km
+    with pytest.raises(MegakernelPluginError, match="tp_x_dcp"):
+        agreement_mod.agreement_group("tp_x_dcp", None)
 
 
 def _spec(**kw: Any) -> TpuMonoSpec:

@@ -25,11 +25,39 @@ from typing import Any
 import torch
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.adapter.agreement import (
+    agree_on_decline,
+    agreement_group,
+)
 from vllm_torchtpu.megakernel.adapter.guards import _aux_hidden_layers
 from vllm_torchtpu.megakernel.adapter.hooks import StepContext, is_suppressed
 from vllm_torchtpu.megakernel.adapter.plugin import ForwardView
 from vllm_torchtpu.megakernel.core.runtime import stats as _stats
-from vllm_torchtpu.megakernel.core.runtime.contract import Bucket, RunnerShape, StepFn
+from vllm_torchtpu.megakernel.core.runtime.contract import (
+    DOMAIN_KERNEL_MESH,
+    DOMAIN_TP,
+    Bucket,
+    EligibilityResult,
+    RunnerShape,
+    StepFn,
+)
+
+_STEP_VOTE_CODES: tuple[str, ...] = (
+    "stock_early",
+    "stock_unbound",
+    "stock_override",
+    "stock_unsupported",
+    "stock_n0",
+    "stock_no_qsl",
+    "stock_bad_qsl",
+    "stock_prefill",
+    "stock_over_ctx",
+    "stock_noncontig",
+    "stock_over_batch",
+    "stock_bad_bt",
+    "stock_dp_ineligible",
+    "other",
+)
 
 logger = init_logger(__name__)
 
@@ -176,6 +204,7 @@ class StepRouting:
 
     program: Any
     tp_rank: int
+    _domain: str
     _display_name: str
     _backbone: Any
     _supports_aux_hidden_states: bool
@@ -219,9 +248,60 @@ class StepRouting:
         ctx = StepContext(input_ids, positions, inputs_embeds, intermediate_tensors)
         return self._route(ctx, runner)
 
+    def _route_kernel_mesh(self, ctx: StepContext, runner: Any) -> bool:
+        local_decline: EligibilityResult | None = None
+        decision: Any = None
+        fwd: ForwardView | None = None
+        token = 0
+        if not self._bound:
+            local_decline = EligibilityResult(False, "stock_unbound", "")
+        elif (
+            ctx.input_ids is None
+            or ctx.inputs_embeds is not None
+            or ctx.intermediate_tensors is not None
+            or (
+                not getattr(self, "_supports_aux_hidden_states", False)
+                and bool(_aux_hidden_layers(self._backbone))
+            )
+        ):
+            local_decline = EligibilityResult(False, "stock_early", "")
+        else:
+            bctx = getattr(runner, "_attn_metadata_builder_ctx", None)
+            if getattr(bctx, "position_ids_override", None) is not None:
+                local_decline = EligibilityResult(False, "stock_override", "")
+            else:
+                fwd = self._forward_view(runner)
+                decision = self.program.decide(ctx, fwd)
+                if decision is None:
+                    local_decline = EligibilityResult(False, "stock_unsupported", "")
+                elif not decision.eligible:
+                    local_decline = EligibilityResult(False, decision.reason, "")
+                else:
+                    token = int(decision.bucket_t)
+
+        agreed = agree_on_decline(
+            local_decline,
+            token=token,
+            group=agreement_group(self._domain, runner),
+            codes=_STEP_VOTE_CODES,
+        )
+        if agreed is not None:
+            key = (
+                agreed.code
+                if agreed.code.startswith("stock_")
+                else f"stock_{agreed.code}"
+            )
+            return self._note_step(key, False)
+        assert decision is not None and fwd is not None
+        run = self._note_step(decision.reason, True)
+        self._pending = (decision, fwd, ctx) if run else None
+        return run
+
     def _route(self, ctx: StepContext, runner: Any) -> bool:
         self._pending = None
         self.ab_calibrator.last_decision = ("stock_early", "stock")
+        if getattr(self, "_domain", DOMAIN_TP) == DOMAIN_KERNEL_MESH:
+            return self._route_kernel_mesh(ctx, runner)
         if (
             not self._bound
             or ctx.input_ids is None
