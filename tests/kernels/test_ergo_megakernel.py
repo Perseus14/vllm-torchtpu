@@ -1521,12 +1521,13 @@ def _inproc_dp2_tp2_layout_d_parity_and_races() -> None:
         assert rel_da < 0.03, f"step2 b={b} aux_d vs aux_a rel={rel_da:.5f}"
         assert int(nxt_d2[dp_i * 2, req_i * 4]) == int(nxt_a2[0, b * 4])
 
-    # Case 2: mr=16, mr_e=32 with DP host 1 completely idle (all -1) + skip_comm check.
-    step_d16 = make_ergo_decode_step(
+    # Case 2: mr=24, mr_e=48 (chunks_per_dp=3 > 1) covering idle DP + multi-chunk
+    # Z-gather/Z-RS/expert reads (_read_expert_x_chunk, _pack_rs_chunk, _sum_rs_chunk).
+    step_d24 = make_ergo_decode_step(
         mesh_d,
         cfg,
         T=4,
-        max_reqs=4,
+        max_reqs=6,
         page_size=8,
         comm_mode="flat",
         layout="dp4",
@@ -1535,29 +1536,70 @@ def _inproc_dp2_tp2_layout_d_parity_and_races() -> None:
         k_tile=128,
         n_tile=128,
     )
-    pt_d16 = jax.device_put(
-        np.broadcast_to(np.arange(16, dtype=np.int32).reshape(1, 4, 4), (2, 4, 4)),
+    pt_d24 = jax.device_put(
+        np.broadcast_to(np.arange(24, dtype=np.int32).reshape(1, 6, 4), (2, 6, 4)),
         sp_dp,
     )
-    kv_d16 = jax.device_put(
+    kv_d24_a = jax.device_put(
         jnp.zeros(
-            (4, cfg.num_hidden_layers, 16, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            (4, cfg.num_hidden_layers, 24, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
         ),
         sp_ep,
     )
-    ctrl_idle = np.full((2, 3, 16), -1, np.int32)
+    ctrl_idle = np.full((2, 3, 24), -1, np.int32)
     ctrl_idle[0, 0, :4] = seqs[0]
     ctrl_idle[0, 1, :4] = [0, 1, 2, 3]
     ctrl_idle[0, 0, 4:8] = seqs[1]
     ctrl_idle[0, 1, 4:8] = [0, 1, 2, 3]
-    nxt_id, _, aux_id, lg_id = step_d16(
-        jax.device_put(jnp.array(ctrl_idle), sp_dp), pt_d16, w_d, kv_d16
+    nxt_id, _, aux_id, lg_id = step_d24(
+        jax.device_put(jnp.array(ctrl_idle), sp_dp), pt_d24, w_d, kv_d24_a
     )
     jax.block_until_ready((nxt_id, aux_id, lg_id))
     assert ipc.races is not None and not ipc.races.races_found
     lg_id0 = np.concatenate([np.asarray(lg_id[tr]) for tr in range(2)], axis=-1)
     assert float(np.max(np.abs(lg_id0[:4] - refs[0][1]))) < 0.25
     assert float(np.max(np.abs(lg_id0[4:8] - refs[1][1]))) < 0.25
+
+    kv_d24_b = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 24, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_ep,
+    )
+    ctrl_d24 = np.full((2, 3, 24), -1, np.int32)
+    # Active slots across all 3 row_chunk=8 blocks on both DP hosts.
+    d24_map = (
+        (0, 0, 0),
+        (0, 1, 1),
+        (0, 3, 2),
+        (0, 5, 3),
+        (1, 0, 1),
+        (1, 3, 3),
+        (1, 5, 0),
+    )
+    for dp_i, req_i, ref_i in d24_map:
+        r0 = req_i * 4
+        ctrl_d24[dp_i, 0, r0 : r0 + 4] = seqs[ref_i]
+        ctrl_d24[dp_i, 1, r0 : r0 + 4] = [0, 1, 2, 3]
+    nxt_24, _, aux_24, lg_24 = step_d24(
+        jax.device_put(jnp.array(ctrl_d24), sp_dp), pt_d24, w_d, kv_d24_b
+    )
+    jax.block_until_ready((nxt_24, aux_24, lg_24))
+    assert ipc.races is not None and not ipc.races.races_found
+    for dp_i, req_i, ref_i in d24_map:
+        r0 = req_i * 4
+        lg_sl = np.concatenate(
+            [np.asarray(lg_24[dp_i * 2 + tr, r0 : r0 + 4]) for tr in range(2)],
+            axis=-1,
+        )
+        assert float(np.max(np.abs(lg_sl - refs[ref_i][1]))) < 0.25
+        for ai, lidx in enumerate(cfg.aux_layers):
+            mk_aux = np.asarray(aux_24[dp_i * 2, ai, r0 : r0 + 4])
+            ref_aux = refs[ref_i][0][lidx]
+            rel = float(
+                np.linalg.norm(mk_aux - ref_aux) / (np.linalg.norm(ref_aux) + 1e-8)
+            )
+            assert rel < 0.03, f"d24 dp={dp_i} req={req_i} l={lidx} rel={rel:.5f}"
 
     step_d_skip = make_ergo_decode_step(
         mesh_d,
@@ -1588,6 +1630,111 @@ def _inproc_dp2_tp2_layout_d_parity_and_races() -> None:
     assert ipc.races is not None and not ipc.races.races_found
     assert np.all(np.isfinite(np.asarray(aux_sk)))
     assert np.all(np.asarray(hits_sk) == cfg.num_experts // 4)
+
+
+def _inproc_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
+    """Verify uniform_routing hits parity under skip_comm and sharded DP4 loading."""
+    import json
+    import tempfile
+
+    import safetensors.torch as st_torch
+
+    cfg = ErgoMegakernelConfig(
+        vocab_size=512,
+        hidden_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        local_attention_window=128,
+        global_attention_every_n_layers=2,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=512,
+        num_experts=32,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        shared_intermediate_size=256,
+        quantization="mxfp4",
+        aux_layers=(4,),
+    )
+    ckpt = _build_ckpt(cfg, seed=23)
+    mesh_d = make_ergo_dp_tp_mesh(jax.devices("cpu"), dp_size=2)
+    sp_dp = NamedSharding(mesh_d, P("dp"))
+    sp_ep = NamedSharding(mesh_d, P(("dp", "tp")))
+    w_ref_np = prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2, ep_size=4)
+    w_d = shard_weights_on_mesh(w_ref_np, mesh_d)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_json = {
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "local_attention_window": cfg.local_attention_window,
+            "global_attention_every_n_layers": cfg.global_attention_every_n_layers,
+            "global_attention_scale": cfg.global_attention_scale,
+            "num_dense_blocks": cfg.num_dense_blocks,
+            "first_dense_intermediate_size": cfg.first_dense_intermediate_size,
+            "num_experts": cfg.num_experts,
+            "num_experts_per_tok": cfg.num_experts_per_tok,
+            "moe_intermediate_size": cfg.moe_intermediate_size,
+            "shared_intermediate_size": cfg.shared_intermediate_size,
+            "rope_theta": cfg.rope_theta,
+            "rms_norm_eps": cfg.rms_norm_eps,
+            "moe_routed_scaling_factor": cfg.moe_routed_scaling_factor,
+            "quantization_config": {"quant_method": "mxfp4"},
+        }
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg_json, f)
+        st_torch.save_file(ckpt, os.path.join(tmpdir, "model.safetensors"))
+        w_loaded = load_ergo_mxfp4_safetensors_sharded(
+            tmpdir, mesh_d, cfg, num_workers=2
+        )
+        for k, arr_ref in w_d.items():
+            assert np.array_equal(
+                np.asarray(w_loaded[k]).astype(np.float32),
+                np.asarray(arr_ref).astype(np.float32),
+            ), f"dp4 safetensors mismatch on {k}"
+
+    pt_u = jax.device_put(np.zeros((2, 1, 4), dtype=np.int32), sp_dp)
+    ctrl_u = np.full((2, 3, 8), -1, dtype=np.int32)
+    ctrl_u[:, 0, :4] = [10, 20, 30, 40]
+    ctrl_u[:, 1, :4] = [0, 1, 2, 3]
+    ctrl_dev = jax.device_put(jnp.array(ctrl_u), sp_dp)
+
+    hits_pair: list[np.ndarray] = []
+    for sk_flag in (False, True):
+        step_u = make_ergo_decode_step(
+            mesh_d,
+            cfg,
+            T=4,
+            max_reqs=1,
+            page_size=8,
+            comm_mode="flat",
+            layout="dp4",
+            skip_comm=sk_flag,
+            uniform_routing=True,
+            interpret=pltpu.InterpretParams(detect_races=True),
+            return_logits=False,
+            return_expert_hits=True,
+            k_tile=128,
+            n_tile=128,
+        )
+        kv_u = jax.device_put(
+            jnp.zeros(
+                (4, cfg.num_hidden_layers, 4, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+            ),
+            sp_ep,
+        )
+        nxt_u, _, aux_u, _, hits_u = step_u(ctrl_dev, pt_u, w_d, kv_u)
+        jax.block_until_ready((nxt_u, aux_u, hits_u))
+        assert ipc.races is not None and not ipc.races.races_found
+        hits_pair.append(np.asarray(hits_u))
+
+    assert np.array_equal(hits_pair[0], hits_pair[1])
+    assert np.all(hits_pair[0] == 4)
 
 
 def _inproc_tpu7x_mosaic_compile(
@@ -1745,6 +1892,7 @@ _SUBTESTS = {
     "tp2_wide_tile_r1_r5_parity": _inproc_tp2_wide_tile_r1_r5_parity,
     "tp2_sanity_and_margin": _inproc_tp2_sanity_and_margin,
     "dp2_tp2_layout_d": _inproc_dp2_tp2_layout_d_parity_and_races,
+    "dp2_tp2_uniform_hits": _inproc_dp2_tp2_uniform_skip_comm_hits_parity,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
@@ -1801,6 +1949,10 @@ def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
 
 def test_dp2_tp2_layout_d_parity_and_races() -> None:
     _spawn_cpu_subtest(4, "dp2_tp2_layout_d")
+
+
+def test_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
+    _spawn_cpu_subtest(4, "dp2_tp2_uniform_hits")
 
 
 def test_tp2_safetensors_and_single_tok() -> None:

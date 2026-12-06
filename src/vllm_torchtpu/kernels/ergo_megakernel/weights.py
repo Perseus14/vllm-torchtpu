@@ -485,7 +485,7 @@ def load_ergo_mxfp4_safetensors_sharded(
         with safetensors.safe_open(
             os.path.join(weights_dir, single_name), framework="numpy"
         ) as sf:
-            weight_map = {k: single_name for k in sf}
+            weight_map = {k: single_name for k in list(sf.keys())}
 
     h = cfg.hidden_size
     l_tot = cfg.num_hidden_layers

@@ -1469,6 +1469,14 @@ def make_ergo_decode_step(
                 w["router_bias"].at[mi], scr["rbias"].at[slot], scr["fn_sem"].at[4]
             ).wait()
             q_active_f = jnp.where(q_pos_all >= 0, jnp.float32(1.0), jnp.float32(0.0))
+
+            def _make_uniform_ids(row_base: Any) -> jax.Array:
+                g_idx = (
+                    lax.broadcasted_iota(I32, (mr, topk), 0) + row_base
+                ) * topk + lax.broadcasted_iota(I32, (mr, topk), 1)
+                return (g_idx % ep) * er + ((g_idx // ep) % er)
+
+            rtr_live: Any = jnp.bool_(True)
             if uniform_routing:
                 # Keep router GEMM + bias load live while assigning round-robin balanced
                 # experts so ablation isolates routing skew from compute/comm.
@@ -1476,11 +1484,9 @@ def make_ergo_decode_step(
                     jnp.sum(rtr_logits) + jnp.sum(scr["rbias"][slot])
                 ) >= jnp.float32(0.0)
                 row_base = (dp_idx * mr) if dp_idx is not None else 0
-                g_idx = (
-                    lax.broadcasted_iota(I32, (mr, topk), 0) + row_base
-                ) * topk + lax.broadcasted_iota(I32, (mr, topk), 1)
-                uni_ids = (g_idx % ep) * er + ((g_idx // ep) % er)
-                topk_ids = jnp.where(rtr_live, uni_ids, jnp.int32(0))
+                topk_ids = jnp.where(
+                    rtr_live, _make_uniform_ids(row_base), jnp.int32(0)
+                )
                 topk_w = jnp.where(
                     lax.broadcast_in_dim(q_active_f, (mr, topk), (0,)) > 0.0,
                     jnp.float32(routed_scale / topk),
@@ -1516,20 +1522,30 @@ def make_ergo_decode_step(
             # 2b. Layout D Z-gather: exchange [mr, h] hidden states + topk across DP.
             if is_dp_layout:
                 assert dp_idx is not None
-                tk_pad = jnp.concatenate(
-                    [
-                        topk_ids.astype(F32),
-                        jnp.zeros((mr, 64 - topk), F32),
-                        topk_w,
-                        jnp.zeros((mr, 64 - topk), F32),
-                    ],
-                    axis=1,
-                )
+
+                def _pack_tk(ids_arr: jax.Array) -> jax.Array:
+                    return jnp.concatenate(
+                        [
+                            ids_arr.astype(F32),
+                            jnp.zeros((mr, 64 - topk), F32),
+                            topk_w,
+                            jnp.zeros((mr, 64 - topk), F32),
+                        ],
+                        axis=1,
+                    )
+
+                tk_pad = _pack_tk(topk_ids)
                 scr["z_tk_send"][...] = tk_pad
                 if skip_comm or dp_size == 1:
                     for d_i in range(dp_size):
                         scr["z_g_x_recv"][d_i] = scr["x_work"][...]
-                        scr["z_g_tk_recv"][d_i] = tk_pad
+                        if uniform_routing:
+                            uni_d = jnp.where(
+                                rtr_live, _make_uniform_ids(d_i * mr), jnp.int32(0)
+                            )
+                            scr["z_g_tk_recv"][d_i] = _pack_tk(uni_d)
+                        else:
+                            scr["z_g_tk_recv"][d_i] = tk_pad
                 else:
                     scr["z_g_x_recv"][dp_idx] = scr["x_work"][...]
                     scr["z_g_tk_recv"][dp_idx] = tk_pad
