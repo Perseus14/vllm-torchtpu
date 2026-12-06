@@ -1851,75 +1851,99 @@ def test_sequence_parallel_matches_single_rank(
 
 
 def test_sequence_parallel_trace_signatures_match(ergo, monkeypatch):
-    """SP and non-SP buckets share one graph signature and rank-uniform fingerprint."""
+    """Dense + MoE SP and non-SP buckets share one signature and fingerprint."""
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
-    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
     from vllm_torchtpu.models.ergo import moe as moe_module
 
     tp = 2
-    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "0")
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
     monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 4)
     config = _tiny_config(
-        num_hidden_layers=1,
+        num_hidden_layers=2,
         num_dense_blocks=1,
         num_attention_heads=4,
         num_key_value_heads=2,
+        num_experts=4,
+        shared_intermediate_size=24,
     )
     ckpt = _checkpoint(config, torch.bfloat16, seed=92)
     lms = _build_tp_causal_lms(
         ergo, moe_module, monkeypatch, config, ckpt, tp=tp, use_ep=True
     )
-    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", lambda x: x)
-    monkeypatch.setattr(
-        ergo,
-        "tensor_model_parallel_reduce_scatter",
-        lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
-    )
-    monkeypatch.setattr(
-        dense_sequence_parallel,
-        "tensor_model_parallel_all_gather",
-        lambda x, dim=0: x.repeat(tp, 1),
-    )
-    from vllm.distributed import parallel_state
+    for lm in lms:
+        lm.set_aux_hidden_state_layers((0, 1, 2))
+        moe_layer = lm.model.layers[1].feed_forward
+        monkeypatch.setattr(
+            moe_layer, "_cpu_ep_all_to_all", lambda x_shard, _w, _i: x_shard.clone()
+        )
 
+    tp_group = SimpleNamespace(
+        world_size=tp,
+        rank_in_group=0,
+        all_reduce=lambda x: x,
+        all_gather=lambda x, dim=0: x.repeat(tp, 1),
+        reduce_scatter=lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", tp_group.all_reduce)
     monkeypatch.setattr(
-        parallel_state,
-        "_TP",
-        SimpleNamespace(
-            world_size=tp,
-            rank_in_group=0,
-            all_reduce=lambda x: x,
-            all_gather=lambda x, dim=0: x.repeat(tp, 1),
-            reduce_scatter=lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
-        ),
+        ergo, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_all_reduce", tp_group.all_reduce
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(moe_module, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", tp_group.all_gather
     )
 
-    def trace_rank(rank: int):
+    def trace_rank(rank: int, max_len: int, buckets: tuple[int, ...]):
         signatures: list[tuple[object, ...]] = []
         fingerprints: list[str | None] = []
+        state = token_padding.TokenPaddingState.create(max_len, torch.device("cpu"))
+        state.update(3, max_len)
+        token_padding.set_padding_state(state)
 
         def capture_backend(gm: torch.fx.GraphModule, _example_inputs: object):
             signatures.append(shape_variants.graph_signature(gm))
             fingerprints.append(graph_fingerprint._graph_fingerprint(gm))
-            return lambda *_args: torch.zeros(
-                1, config.hidden_size, dtype=torch.bfloat16
+            out_nodes = [n for n in gm.graph.nodes if n.op == "output"]
+            n_out = len(out_nodes[0].args[0])
+            return lambda *_args: tuple(
+                torch.zeros(1, config.hidden_size, dtype=torch.bfloat16)
+                for _ in range(n_out)
             )
 
-        with shape_variants.warmup():
-            for num_tokens in (4, 8, 10):
-                torch._dynamo.reset()
-                compiled = torch.compile(
-                    lms[rank].model, backend=capture_backend, fullgraph=True
-                )
-                input_ids = torch.zeros(num_tokens, dtype=torch.int32)
-                positions = torch.arange(num_tokens, dtype=torch.int32)
-                torch._dynamo.mark_dynamic(input_ids, 0)
-                torch._dynamo.mark_dynamic(positions, 0)
-                compiled(input_ids, positions)
+        try:
+            with shape_variants.warmup():
+                for num_tokens in buckets:
+                    torch._dynamo.reset()
+                    compiled = torch.compile(
+                        lms[rank].model, backend=capture_backend, fullgraph=True
+                    )
+                    input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+                    positions = torch.arange(num_tokens, dtype=torch.int32)
+                    torch._dynamo.mark_dynamic(input_ids, 0)
+                    torch._dynamo.mark_dynamic(positions, 0)
+                    compiled(input_ids, positions)
+        finally:
+            token_padding.set_padding_state(None)
         return signatures, fingerprints
 
-    signatures, fingerprints = trace_rank(0)
+    # Regression: max_len == SP threshold (8) must not collapse s0 to a constant.
+    sigs_exact, fps_exact = trace_rank(0, max_len=8, buckets=(4, 8))
+    assert len(sigs_exact) == 2 and sigs_exact[0] == sigs_exact[1]
+    assert all(fp is not None for fp in fps_exact)
+    assert trace_rank(1, max_len=8, buckets=(4, 8)) == (sigs_exact, fps_exact)
+
+    signatures, fingerprints = trace_rank(0, max_len=10, buckets=(4, 8, 10))
     assert len(signatures) == 3
     assert signatures[0] == signatures[1] == signatures[2]
     assert all(fp is not None for fp in fingerprints)
-    assert trace_rank(1) == (signatures, fingerprints)
+    assert trace_rank(1, max_len=10, buckets=(4, 8, 10)) == (signatures, fingerprints)

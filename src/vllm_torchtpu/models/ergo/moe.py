@@ -830,10 +830,11 @@ class ErgoMoE(nn.Module):
             num_tokens if sequence_parallel and num_tokens is not None else x.shape[0]
         )
         padding_state = token_padding._padding_state
+        # Pad by 1 before slicing so SymPy guards s0 <= max_len + 1 rather than
+        # collapsing s0 == max_len when SP already guards s0 >= max_len.
         is_padding = (
-            padding_state.get_local_padding_mask(tokens)
+            F.pad(padding_state.local_padding_mask, (0, 1))[:tokens]
             if padding_state is not None
-            and padding_state.local_padding_mask.shape[0] >= tokens
             else None
         )
         valid_2d: torch.Tensor | None = None
@@ -980,6 +981,12 @@ class ErgoMoE(nn.Module):
                 )
                 routed, shared_sum = combined.split(tokens, dim=0)
             else:
+                # Keep self.tp_rank_buf lifted across SP and non-SP traces.
+                routed = dense_sequence_parallel.replicated_tokens(
+                    routed,
+                    full_x.shape[0],
+                    cast(torch.Tensor, self.tp_rank_buf),
+                )
                 shared_sum = tensor_model_parallel_all_reduce(
                     shared_partial.contiguous()
                 )
