@@ -1045,8 +1045,11 @@ def _compile_expert_only_case(
                     None if compact_vreg else mid_v,
                     True,
                 )
+                mid_in = (
+                    mid_act if (compact_vreg and mid_act is not None) else mid_v[...]
+                )
                 y_act = _gemm(
-                    mid_act if compact_vreg else mid_v[...],
+                    mid_in,
                     dn_r,
                     dns_r,
                     scrs[10] if use_sep_buf else None,
@@ -1062,9 +1065,8 @@ def _compile_expert_only_case(
                     False,
                 )
                 pltpu.make_async_copy(es_r.at[e_idx], es_v, exps_sem.at[0]).wait()
-                yn = _rmsnorm_f32(
-                    y_act if compact_vreg else y_v[...], es_v[...], cfg.rms_norm_eps
-                )
+                y_in = y_act if (compact_vreg and y_act is not None) else y_v[...]
+                yn = _rmsnorm_f32(y_in, es_v[...], cfg.rms_norm_eps)
                 if compact_vreg and mr > eff_rows:
                     yn = jnp.pad(yn, ((0, mr - eff_rows), (0, 0)))
                 acc_v[...] = acc_v[...] + yn
@@ -1234,7 +1236,10 @@ def _run_expert_only_bench(
             fp4_weights = (wu, wd, su, sd)
         return fp4_weights
 
-    parity_outputs: dict[str, np.ndarray] = {}
+    parity_rows = tuple(
+        dict.fromkeys([row_counts[0], *[r for r in row_counts if r >= 2][:1]])
+    )
+    parity_outputs: dict[tuple[str, int], np.ndarray] = {}
 
     for body in bodies:
         ek_u, en_u, ek_d, en_d, nbe, use_alias, bytes_per_expert = _expert_tile_params(
@@ -1302,10 +1307,10 @@ def _run_expert_only_bench(
                 jax.block_until_ready(out)
                 if (
                     body in ("r1", "r5")
-                    and rows == row_counts[0]
+                    and rows in parity_rows
                     and n_act == occupancies[0]
                 ):
-                    parity_outputs[body] = np.asarray(out[:rows])
+                    parity_outputs[(body, rows)] = np.asarray(out[:rows])
                 times_ms = []
                 for _ in range(5):
                     t_a = time.perf_counter()
@@ -1363,7 +1368,7 @@ def _run_expert_only_bench(
             expert_buffer_count=expert_buffer_count,
             interpret=interpret,
         )
-        if use_alias and "r1" in parity_outputs:
+        if use_alias and ("r1", p_rows) in parity_outputs:
             noalias_fn = _compile_expert_only_case(
                 cfg,
                 body="r1",
@@ -1386,7 +1391,7 @@ def _run_expert_only_bench(
             out_noalias = noalias_c(x_p, w_up, s_up, w_dn, s_dn, exp_s)
             jax.block_until_ready(out_noalias)
             m_alias = _diff_metrics(
-                parity_outputs["r1"], np.asarray(out_noalias[:p_rows])
+                parity_outputs[("r1", p_rows)], np.asarray(out_noalias[:p_rows])
             )
             results["parity"]["r1_alias_vs_noalias"] = m_alias
             _log(
@@ -1394,13 +1399,18 @@ def _run_expert_only_bench(
                 f"(rows={p_rows}, occ={p_occ}): {json.dumps(m_alias)}"
             )
             out_noalias.delete()
-        if "r1" in parity_outputs and "r5" in parity_outputs:
-            m_r5 = _diff_metrics(parity_outputs["r5"], parity_outputs["r1"])
-            results["parity"]["r5_vs_r1"] = m_r5
-            _log(
-                f"[expert-only-parity] r5_vs_r1 (rows={p_rows}, occ={p_occ}): "
-                f"{json.dumps(m_r5)}"
-            )
+        for pr in parity_rows:
+            if ("r1", pr) in parity_outputs and ("r5", pr) in parity_outputs:
+                m_r5 = _diff_metrics(
+                    parity_outputs[("r5", pr)], parity_outputs[("r1", pr)]
+                )
+                if pr == p_rows:
+                    results["parity"]["r5_vs_r1"] = m_r5
+                results["parity"][f"r5_vs_r1_r{pr}"] = m_r5
+                _log(
+                    f"[expert-only-parity] r5_vs_r1 (rows={pr}, occ={p_occ}): "
+                    f"{json.dumps(m_r5)}"
+                )
         x_p.delete()
         for arr in fp4_weights:
             arr.delete()

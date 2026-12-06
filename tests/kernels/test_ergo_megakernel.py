@@ -910,6 +910,37 @@ def test_r1_r5_wide_tile_and_single_k_parity() -> None:
     _spawn_cpu_subtest(2, "tp2_wide_tile_r1_r5_parity")
 
 
+def test_r5_chunked_dot_rows_parity() -> None:
+    """Verify R5 chunked dot matches R1 dequant dot across rows 1, 2, 4, and 8."""
+    from vllm_torchtpu.kernels.ergo_megakernel.kernel import (
+        _dequant_mxfp4_chunked_dot,
+        _r5_mxfp4_chunked_dot,
+    )
+
+    k_tile, n_tile = 512, 1024
+    rng = np.random.default_rng(123)
+    w_u8 = rng.integers(0, 256, size=(k_tile, n_tile // 2), dtype=np.uint8)
+    w_fp4 = jax.lax.bitcast_convert_type(jnp.asarray(w_u8), jnp.float4_e2m1fn).reshape(
+        k_tile, n_tile
+    )
+    sc_3d = jnp.asarray(
+        np.ldexp(
+            np.float32(1.0), rng.integers(-6, 1, size=(k_tile // 32, 1, n_tile))
+        ).astype(np.float32)
+    )
+    sc_bf = jnp.broadcast_to(sc_3d.astype(jnp.bfloat16), (k_tile // 32, 32, n_tile))
+
+    for rows in (1, 2, 4, 8):
+        x = jnp.asarray(
+            rng.normal(0.0, 0.25, size=(rows, k_tile)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        ref = np.asarray(_dequant_mxfp4_chunked_dot(x, w_fp4, sc_bf, k_tile, n_tile))
+        got = np.asarray(_r5_mxfp4_chunked_dot(x, w_fp4, sc_3d, k_tile, n_tile))
+        rel = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-8))
+        assert rel < 1e-4, f"rows={rows} rel={rel:.6e}"
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
 def test_m1b_runner_dry_run_cpu(tmp_path: Any) -> None:
     import json
 
@@ -981,7 +1012,7 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
             "--out-dir",
             out_dir,
             "--expert-only-rows",
-            "1,4,8",
+            "1,2,4,8",
             "--expert-only-occupancy",
             "1,2",
         ],
@@ -997,14 +1028,14 @@ def test_m1b_expert_only_dry_run_cpu(tmp_path: Any) -> None:
     exp = report["expert_only"]
     assert exp["bodies"] == ["baseline", "r1", "r5"]
     for body in ("baseline", "r1", "r5"):
-        for rows in (1, 4, 8):
+        for rows in (1, 2, 4, 8):
             for occ in (1, 2):
                 c = exp["cases"][f"{body}_r{rows}_occ{occ}"]
                 assert c["bytes_per_expert"] > 0
                 assert c["us_per_expert"] > 0.0
                 assert c["eff_hbm_gbs"] > 0.0
-    r5_par = exp["parity"]["r5_vs_r1"]
-    assert r5_par["rel_l2_diff"] < 1e-2
+    for pk in ("r5_vs_r1", "r5_vs_r1_r1", "r5_vs_r1_r2"):
+        assert exp["parity"][pk]["rel_l2_diff"] < 1e-2
 
 
 @pytest.mark.parametrize("max_reqs", [1, 4])

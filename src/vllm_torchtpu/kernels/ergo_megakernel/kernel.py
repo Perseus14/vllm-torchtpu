@@ -172,7 +172,7 @@ def _r5_mxfp4_chunked_dot(
         return val
 
     if rows == 1:
-        dot_tile = _pick_div(256, k_tile, (128, 32))
+        dot_tile = _pick_div(256, k_tile, (128, 64, 32))
         n_sub = _pick_div(512, n_tile, (256, 128))
         w_b = dot_tile // 32
         mask = jnp.arange(w_b, dtype=I32)[:, None] == (
@@ -197,7 +197,7 @@ def _r5_mxfp4_chunked_dot(
         return accs[0] if len(accs) == 1 else jnp.concatenate(accs, axis=1)
 
     target_dt = 512 if rows <= 4 else 256
-    dot_tile = _pick_div(target_dt, k_tile, (256, 128, 32))
+    dot_tile = _pick_div(target_dt, k_tile, (256, 128, 64, 32))
     n_sub = _pick_div(512 if rows == 2 else 256, n_tile, (256, 128))
     w_b = dot_tile // 32
     mask = jnp.arange(w_b, dtype=I32)[:, None] == (
@@ -1357,6 +1357,7 @@ def make_ergo_decode_step(
                         True,
                         use_r5=True,
                     )
+                    assert mid_1 is not None
                     y_1 = _expert_gemm_kn(
                         mid_1,
                         w["e_down"],
@@ -1375,6 +1376,7 @@ def make_ergo_decode_step(
                         False,
                         use_r5=True,
                     )
+                    assert y_1 is not None
                     pltpu.make_async_copy(
                         w["expert_scale"].at[mi, e_loc],
                         scr["exp_s"].at[0],
