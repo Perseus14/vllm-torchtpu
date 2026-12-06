@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     load_host_rank_arrays,
     pack_mxfp4_kmajor,
 )
+from vllm_torchtpu.kernels.ergo_megakernel.kernel import _EXPERT_WT_KEYS
 from vllm_torchtpu.kernels.ergo_megakernel.weights import (
     _BF16_NP,
     _FP4_LUT,
@@ -86,25 +87,31 @@ def load_ergo_rank_torch_weights(
     tp_rank: int,
     tp_size: int,
     device: Any,
+    ep_rank: int | None = None,
+    ep_size: int | None = None,
     num_workers: int = 8,
 ) -> dict[str, torch.Tensor]:
-    """Load `tp_rank`'s weight shards as `torch.Tensor`s on `device`."""
+    """Load `ep_rank`'s (or `tp_rank`'s) weight shards on `device`."""
+    eff_ep_size = tp_size if ep_size is None else ep_size
+    eff_ep_rank = tp_rank if ep_rank is None else ep_rank
+    is_cpu = getattr(device, "type", None) != "tpu"
     local_ranks = (
-        list(range(tp_size))
-        if getattr(device, "type", None) != "tpu" and tp_size > 1
-        else [tp_rank]
+        list(range(eff_ep_size)) if is_cpu and eff_ep_size > 1 else [eff_ep_rank]
     )
     host_arrs = load_host_rank_arrays(
         weights_dir,
         cfg,
         local_ranks=local_ranks,
         tp_size=tp_size,
+        ep_size=eff_ep_size,
         num_workers=num_workers,
     )
     is_mxfp4 = cfg.quantization == "mxfp4"
     out: dict[str, torch.Tensor] = {}
     for k in list(host_arrs.keys()):
         arr = host_arrs.pop(k)
+        if is_cpu and eff_ep_size > tp_size and k not in _EXPERT_WT_KEYS:
+            arr = arr[:tp_size]
         if is_mxfp4 and k in ("e_up", "e_down"):
             out[k] = _u8_kmajor_to_fp4_torch(arr, device)
         else:

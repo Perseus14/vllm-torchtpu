@@ -4658,6 +4658,47 @@ class TestLogitsAtDpVocabRows:
                 runner, torch.zeros(9, 2), torch.arange(9)
             )
 
+    @pytest.mark.parametrize("dp_lockstep", [True, False])
+    def test_dummy_run_megakernel_suppression_and_dp_dummy_active(
+        self, monkeypatch, dp_lockstep
+    ):
+        """`dp_lockstep=True` leaves the megakernel unsuppressed and marks
+        `_dp_dummy_active` during `forward_model`; warmup/profile (`False`)
+        still suppresses it and resets cleanly on error."""
+        from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+        observed: list[tuple[bool, bool]] = []
+
+        def _fwd(**_kw):
+            observed.append(
+                (
+                    megakernel_adapter.is_suppressed(runner),
+                    bool(getattr(runner, "_dp_dummy_active", False)),
+                )
+            )
+            return (torch.zeros((16, 8)), None)
+
+        runner = _dummy_run_stand_in(monkeypatch, _fwd)
+        runner._dp_dummy_active = False
+        TPUModelRunner._dummy_run(
+            runner, num_tokens=16, num_reqs=8, num_blocks=4, dp_lockstep=dp_lockstep
+        )
+        assert observed == [(not dp_lockstep, dp_lockstep)]
+        assert runner._dp_dummy_active is False
+
+        if dp_lockstep:
+
+            def _boom(**_kw):
+                assert runner._dp_dummy_active is True
+                raise RuntimeError("boom")
+
+            runner.forward_model = _boom
+            with pytest.raises(RuntimeError, match="boom"):
+                TPUModelRunner._dummy_run(
+                    runner, num_tokens=16, num_reqs=8, num_blocks=4, dp_lockstep=True
+                )
+            assert runner._dp_dummy_active is False
+
 
 def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
