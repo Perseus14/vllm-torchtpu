@@ -506,4 +506,32 @@ def test_jax_toy_plugin_serves_through_try_forward(
     assert res.step_mix == {"mk_t1_b8": 1}
 
 
+def test_float4_e2m1fn_x2_round_trip_and_fake_shapes(
+    tp2: jax.sharding.Mesh,
+) -> None:
+    """`torch.float4_e2m1fn_x2` maps packed `(..., N // 2)` nibbles to JAX
+    `(..., N)` `float4_e2m1fn` on CPU and doubles `N` across FakeTensor ops."""
+
+    def fn(w_fp4: jax.Array) -> jax.Array:
+        return w_fp4.astype(jnp.float32)
+
+    step = build_jax_step_op(
+        fn, mesh=tp2, in_specs=(P("tp"),), out_specs=P("tp"), name="fp4_test"
+    )
+    raw_u8 = torch.tensor([[0x21, 0x43], [0x65, 0x97]], dtype=torch.uint8)
+    w_x2 = raw_u8.view(torch.float4_e2m1fn_x2)
+    j_arr = torch_cpu_to_jax(w_x2)
+    assert j_arr.dtype == jnp.float4_e2m1fn and j_arr.shape == (2, 4)
+    out = step(w_x2)
+    assert out.shape == (2, 4) and out.dtype == torch.float32
+    expected = torch.tensor([[0.5, 1.0, 1.5, 2.0], [3.0, 4.0, 6.0, -0.5]])
+    assert torch.equal(out, expected)
+
+    with FakeTensorMode():
+        fake_rank = step.op(
+            [torch.empty(2, 4, dtype=torch.float4_e2m1fn_x2, device="meta")]
+        )
+    assert _shapes(fake_rank) == [(2, 8)]
+
+
 mk_fake_runner = testkit.mk_fake_runner
