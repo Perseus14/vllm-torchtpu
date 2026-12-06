@@ -212,6 +212,8 @@ def make_slot_spec(
         if tp in (8, 16, 32):
             if payload_bytes <= _HIER_GROUP8_MAX_BYTES and h % g8_align == 0:
                 eff_mode = "hier_group8"
+            elif payload_bytes > 2 * 1024 * 1024 and h % (tp * 128) == 0:
+                eff_mode = "rsag"
             elif h % hier6_align == 0:
                 eff_mode = "hier6"
             elif h % g8_align == 0:
@@ -348,6 +350,27 @@ class ErgoAllReduce:
     used slots unconditionally before ``drain_sends()`` exits.
     """
 
+    @staticmethod
+    def default_chunk_rows(
+        *,
+        tp: int,
+        h: int,
+        r_tok: int,
+        comm_mode: str = "auto",
+        hier: int | None = None,
+        rsag: bool = False,
+        skip_comm: bool = False,
+    ) -> int | None:
+        """Return automatic collective chunk row cap for large decode buckets."""
+        if (
+            r_tok > 64
+            and not skip_comm
+            and (comm_mode in ("auto", "rsag", "flat") or rsag or hier == 0 or tp <= 1)
+            and (tp <= 1 or h % (tp * 128) == 0 or comm_mode == "flat")
+        ):
+            return 128
+        return None
+
     def __init__(
         self,
         *,
@@ -359,13 +382,47 @@ class ErgoAllReduce:
         slot0_rows: int,
         slot1_rows: int,
         h: int,
+        chunk_rows: int | None = None,
     ):
         self.tp = tp
         self.skip_comm = bool(skip_comm)
         self.mode = resolve_comm_mode(tp, h, hier, rsag, comm_mode)
         self.h = h
-        s0 = make_slot_spec(slot=0, tp=tp, rows=slot0_rows, h=h, mode=self.mode)
-        s1 = make_slot_spec(slot=1, tp=tp, rows=slot1_rows, h=h, mode=self.mode)
+        self.chunk_rows = chunk_rows
+        if chunk_rows is not None and chunk_rows <= 0:
+            raise ValueError(f"chunk_rows={chunk_rows} must be positive")
+        s0_rows = min(slot0_rows, chunk_rows) if chunk_rows is not None else slot0_rows
+        s1_rows = min(slot1_rows, chunk_rows) if chunk_rows is not None else slot1_rows
+        # Keep both slots in rsag when payloads exceed hier6's VMEM budget.
+        s0_mode = (
+            "rsag"
+            if (
+                self.mode == "auto"
+                and tp >= 8
+                and h % (tp * 128) == 0
+                and slot0_rows * h * 2 > 2 * 1024 * 1024
+            )
+            else self.mode
+        )
+        s1_mode = (
+            s0_mode
+            if s0_mode == "rsag" and slot1_rows * h * 2 >= 2 * 1024 * 1024
+            else self.mode
+        )
+        s0 = make_slot_spec(slot=0, tp=tp, rows=s0_rows, h=h, mode=s0_mode)
+        s1 = make_slot_spec(slot=1, tp=tp, rows=s1_rows, h=h, mode=s1_mode)
+        for sp_chk, max_r in ((s0, slot0_rows), (s1, slot1_rows)):
+            if sp_chk.orig_rows < max_r and sp_chk.tp > 1 and not self.skip_comm:
+                if max_r % sp_chk.orig_rows != 0:
+                    raise ValueError(
+                        f"slot rows {max_r} not divisible by "
+                        f"chunk_rows={sp_chk.orig_rows}"
+                    )
+                if sp_chk.mode not in ("rsag", "flat"):
+                    raise ValueError(
+                        "chunked allreduce requires all-to-all barrier mode "
+                        f"('rsag' or 'flat'), got {sp_chk.mode!r}"
+                    )
         self.slot_specs: dict[int, SlotCommSpec] = {0: s0, 1: s1}
         self._scr_specs = [
             *s0.scratch_specs("ar0_"),
@@ -383,6 +440,27 @@ class ErgoAllReduce:
 
 class _BoundErgoAllReduce:
     """In-kernel bound collective runner."""
+
+    @staticmethod
+    def default_chunk_rows(
+        *,
+        tp: int,
+        h: int,
+        r_tok: int,
+        comm_mode: str = "auto",
+        hier: int | None = None,
+        rsag: bool = False,
+        skip_comm: bool = False,
+    ) -> int | None:
+        """Return automatic collective chunk row cap for large decode buckets."""
+        if (
+            r_tok > 64
+            and not skip_comm
+            and (comm_mode in ("auto", "rsag", "flat") or rsag or hier == 0 or tp <= 1)
+            and (tp <= 1 or h % (tp * 128) == 0 or comm_mode == "flat")
+        ):
+            return 128
+        return None
 
     def __init__(self, *, parent: ErgoAllReduce, scr: dict[str, Any], me: Any):
         self.parent = parent
@@ -602,29 +680,23 @@ class _BoundErgoAllReduce:
             return tot[: sp.orig_rows]
         return tot
 
-    def allreduce(
+    def _allreduce_chunk(
         self,
-        slot: int,
+        sp: SlotCommSpec,
         x: jax.Array,
         first: Any,
         *,
         on_r0_start: Callable[[], None] | None = None,
+        out_dtype: Any = F32,
     ) -> jax.Array:
-        """All-reduce `x` on `slot`, invoking `on_r0_start` after Round 0 starts."""
-        self._used_slots.add(slot)
-        sp = self.parent.slot_specs[slot]
+        """All-reduce a single `sp.orig_rows`-tall slice `x` on `sp.slot`."""
         val = self._pack_val(sp, x)
-        if sp.tp <= 1 or self.parent.skip_comm:
-            out = round_bf16(val)
-            if on_r0_start is not None:
-                on_r0_start()
-            return self._unpack_tot(sp, out)
 
         @pl.when(jnp.logical_not(first))
         def _wait_prev():
             self._wait_sends_slot(sp)
 
-        p = f"ar{slot}_"
+        p = f"ar{sp.slot}_"
         scr, me = self.scr, self.me
 
         if sp.mode == "hier_group8":
@@ -794,7 +866,48 @@ class _BoundErgoAllReduce:
             for r in range(1, sp.tp):
                 tot = tot + recv[r].astype(F32)
 
-        return self._unpack_tot(sp, tot)
+        tot_out = self._unpack_tot(sp, tot)
+        return tot_out.astype(BF16) if out_dtype == BF16 else tot_out
+
+    def allreduce(
+        self,
+        slot: int,
+        x: jax.Array,
+        first: Any,
+        *,
+        on_r0_start: Callable[[], None] | None = None,
+        out_dtype: Any = F32,
+    ) -> jax.Array:
+        """All-reduce `x` on `slot`, invoking `on_r0_start` after Round 0 starts."""
+        self._used_slots.add(slot)
+        sp = self.parent.slot_specs[slot]
+        if sp.tp <= 1 or self.parent.skip_comm:
+            out = round_bf16(x) if out_dtype != BF16 else x.astype(BF16)
+            if on_r0_start is not None:
+                on_r0_start()
+            return out
+        n_rows = int(x.shape[0])
+        if n_rows <= sp.orig_rows:
+            return self._allreduce_chunk(
+                sp, x, first, on_r0_start=on_r0_start, out_dtype=out_dtype
+            )
+        if n_rows % sp.orig_rows != 0:
+            raise ValueError(
+                f"AR payload rows={n_rows} not divisible by chunk "
+                f"orig_rows={sp.orig_rows}"
+            )
+        n_chunks = n_rows // sp.orig_rows
+        parts = [
+            self._allreduce_chunk(
+                sp,
+                x[ci * sp.orig_rows : (ci + 1) * sp.orig_rows],
+                first if ci == 0 else jnp.bool_(False),
+                on_r0_start=on_r0_start if ci == 0 else None,
+                out_dtype=out_dtype,
+            )
+            for ci in range(n_chunks)
+        ]
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
 
     def drain_sends(self) -> None:
         """Wait for any outstanding remote sends before kernel exit."""

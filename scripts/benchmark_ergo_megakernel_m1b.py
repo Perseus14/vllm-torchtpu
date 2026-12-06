@@ -1898,13 +1898,7 @@ def _tiles_for_mr(
         and args.expert_k_tile is None
         and args.expert_n_tile is None
     ):
-        if mr >= 128:
-            tiles["k_tile"] = min(base_k, 256)
-            tiles["n_tile"] = min(base_n, 256)
-            tiles["expert_k_tile"] = 1024
-            tiles["expert_n_tile"] = 256
-            tiles["expert_buffer_count"] = min(args.expert_buffer_count, 1)
-        elif mr >= 64:
+        if mr >= 64:
             tiles["expert_k_tile"] = 4096
             tiles["expert_n_tile"] = 512
             tiles["expert_buffer_count"] = min(args.expert_buffer_count, 2)
@@ -2075,6 +2069,15 @@ def main(argv: list[str] | None = None) -> int:
                 slot0_rows=2 * r_tok,
                 slot1_rows=r_tok,
                 h=cfg.hidden_size,
+                chunk_rows=ErgoAllReduce.default_chunk_rows(
+                    tp=mesh.size,
+                    h=cfg.hidden_size,
+                    r_tok=r_tok,
+                    comm_mode=comm_mode,
+                    hier=hier,
+                    rsag=rsag,
+                    skip_comm=use_skip_comm,
+                ),
             )
             c_info["comm_slots"] = [
                 {

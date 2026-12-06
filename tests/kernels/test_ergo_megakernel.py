@@ -578,6 +578,7 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
     nxt_c, _, aux_c, lg_c, hits_c = step_diag(
         jax.device_put(jnp.array(ctrl_b), sp_rep), pt, w_jax, kv_c
     )
+    jax.block_until_ready((nxt_c, aux_c, lg_c, hits_c))
     assert ipc.races is not None and not ipc.races.races_found
     assert np.all(np.isfinite(np.asarray(aux_c)))
     assert np.all(np.isfinite(np.asarray(lg_c)))
@@ -655,6 +656,48 @@ def _inproc_tp4_r4_sparse_and_r16() -> None:
     assert np.all(hits_a_np.sum(axis=0) <= 4 * cfg.num_experts_per_tok)
     assert np.any(hits_a_np < er)
     assert np.any(hits_a_np[:, :-1] != hits_a_np[:, -1:])
+
+    # Subtest E: R4 multi-pass dispatch (`mr=24, c_tile=8, c_act=20 -> 3 passes`).
+    step_r4_mp = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=6,
+        page_size=8,
+        comm_mode="flat",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        k_tile=128,
+        n_tile=128,
+    )
+    pt_mp = jax.device_put(
+        jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (6, 4)),
+        sp_rep,
+    )
+    kv_mp = jax.device_put(
+        jnp.zeros(
+            (4, cfg.num_hidden_layers, 4, 8, 1, 4, cfg.head_dim), jnp.float8_e4m3fn
+        ),
+        sp_tp,
+    )
+    ctrl_mp = np.full((3, 24), -1, np.int32)
+    ctrl_mp[0, :20] = seqs[0][0]
+    ctrl_mp[1, :20] = 0
+    nxt_mp, _, aux_mp, lg_mp = step_r4_mp(
+        jax.device_put(jnp.array(ctrl_mp), sp_rep), pt_mp, w_jax, kv_mp
+    )
+    lg_mp_full = np.concatenate([np.asarray(lg_mp[r, :20]) for r in range(4)], axis=-1)
+    assert ipc.races is not None and not ipc.races.races_found
+    for r_i in range(20):
+        assert float(np.max(np.abs(lg_mp_full[r_i] - refs[0][1][0]))) < 0.25
+        rel_mp = float(
+            np.linalg.norm(
+                np.asarray(aux_mp[0, -1, r_i]) - refs[0][0][cfg.aux_layers[-1]][0]
+            )
+            / (np.linalg.norm(refs[0][0][cfg.aux_layers[-1]][0]) + 1e-8)
+        )
+        assert rel_mp < 0.03, f"r4_multipass row={r_i} aux rel={rel_mp:.5f}"
+    assert np.all(np.asarray(nxt_mp[0, :20]) == np.asarray(nxt_b[0, 0]))
 
 
 def _inproc_tp2_safetensors_and_single_tok() -> None:
@@ -796,9 +839,7 @@ def _inproc_tp2_safetensors_and_single_tok() -> None:
         assert float(np.max(np.abs(mk_logits_tail[idx] - ref_logits[pos]))) < 0.25
 
 
-def _run_collective_suite(
-    tp: int, cases: list[tuple[str, int, int, int, int, bool]]
-) -> None:
+def _run_collective_suite(tp: int, cases: list[tuple[Any, ...]]) -> None:
     """Verify collective modes (`hier_group8`, `hier6`, `rsag`, `skip_comm`) on `tp`."""
     from jax import lax
     from jax.experimental import pallas as pl
@@ -816,6 +857,7 @@ def _run_collective_suite(
         fold1: int,
         cols: int,
         skip_comm: bool,
+        chunk_rows: int | None = None,
     ) -> None:
         x0_np = rng.standard_normal((tp, s0_rows, cols)).astype(np.float32) * 0.25
         x1_np = rng.standard_normal((tp, s1_rows, cols)).astype(np.float32) * 0.25
@@ -837,6 +879,7 @@ def _run_collective_suite(
             slot0_rows=s0_rows,
             slot1_rows=s1_rows,
             h=cols,
+            chunk_rows=chunk_rows,
         )
         assert ar_engine.slot_specs[1].fold_factor == fold1
         scr_specs = ar_engine.scratch_specs()
@@ -912,6 +955,7 @@ def _run_collective_suite(
             jax.device_put(jnp.asarray(x0_np), sp_tp),
             jax.device_put(jnp.asarray(x1_np), sp_tp),
         )
+        jax.block_until_ready((o0, o1, cb_out))
         assert ipc.races is not None and not ipc.races.races_found
         np.testing.assert_allclose(np.asarray(cb_out), 4.0, atol=0.0)
         for r in range(tp):
@@ -939,12 +983,20 @@ def _inproc_tp16_collectives_modes_and_races() -> None:
     assert ar_r16.slot_specs[0].mode == "hier6"
     assert ar_r16.slot_specs[1].mode == "hier_group8"
 
+    ar_r128 = ErgoAllReduce(
+        tp=32, comm_mode="auto", slot0_rows=256, slot1_rows=128, h=8192, chunk_rows=128
+    )
+    assert ar_r128.slot_specs[0].mode == "rsag"
+    assert ar_r128.slot_specs[0].orig_rows == 128
+    assert ar_r128.slot_specs[1].mode == "rsag"
+    assert ar_r128.slot_specs[1].orig_rows == 128
+
     _run_collective_suite(
         16,
         [
             ("hier_group8", 8, 4, 2, 2048, False),
             ("hier6", 8, 4, 2, 2048, False),
-            ("rsag", 8, 4, 1, 2048, False),
+            ("rsag", 16, 4, 1, 2048, False, 8),
             ("rsag", 8, 4, 2, 4096, False),
         ],
     )
@@ -1025,6 +1077,8 @@ def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
         ctrl0[0, :4] = seq_tokens[:4]
         ctrl0[1, :4] = [0, 1, 2, 3]
         nxt0, kv, aux0, lg0 = step(jax.device_put(ctrl0, sp_rep), pt, w_jax, kv)
+        jax.block_until_ready((nxt0, kv, aux0, lg0))
+        assert ipc.races is not None and not ipc.races.races_found
         # Step 2: 2 active tokens.
         ctrl1 = np.full((3, 8), -1, dtype=np.int32)
         ctrl1[2, :] = 0
@@ -1032,6 +1086,7 @@ def _inproc_tp2_wide_tile_r1_r5_parity() -> None:
         ctrl1[1, :2] = [4, 5]
         nxt1, kv, aux1, lg1 = step(jax.device_put(ctrl1, sp_rep), pt, w_jax, kv)
 
+        jax.block_until_ready((nxt1, kv, aux1, lg1))
         assert ipc.races is not None and not ipc.races.races_found
         mk_aux = np.concatenate(
             [np.asarray(aux0[0, 1, :4]), np.asarray(aux1[0, 1, :2])], axis=0
@@ -1248,13 +1303,7 @@ def _inproc_tpu7x_mosaic_compile(
     nbe = 3
     k_tile = 1024
     n_tile = 1024
-    if mr >= 128:
-        k_tile = 256
-        n_tile = 256
-        ek_tile = 1024
-        en_tile = 256
-        nbe = 1
-    elif mr >= 64:
+    if mr >= 64:
         ek_tile = 4096
         en_tile = 512
         nbe = 2
@@ -1372,6 +1421,7 @@ _SUBTESTS = {
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
     "tpu7x_mosaic_r64": lambda: _inproc_tpu7x_mosaic_compile(16),
+    "tpu7x_mosaic_r128": lambda: _inproc_tpu7x_mosaic_compile(32),
     "tpu7x_mosaic_r128_skip": lambda: _inproc_tpu7x_mosaic_compile(32, skip_comm=True),
 }
 
@@ -1584,7 +1634,7 @@ def test_m1b_greedy_sanity_and_divergence_margin() -> None:
     _spawn_cpu_subtest(2, "tp2_sanity_and_margin")
 
 
-@pytest.mark.parametrize("max_reqs", [1, 4, 8, 16])
+@pytest.mark.parametrize("max_reqs", [1, 4, 8, 16, 32])
 def test_tpu7x_2x2x4_full_mosaic_compile(max_reqs: int) -> None:
     tag = f"tpu7x_mosaic_r{max_reqs * 4}"
     out = subprocess.run(
