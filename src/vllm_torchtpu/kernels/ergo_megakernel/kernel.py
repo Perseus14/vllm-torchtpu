@@ -29,6 +29,7 @@ Milestone 1a supports greedy decode/verify (`T` tokens per request, up to
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -40,7 +41,15 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.megakernel.core.dma import pool_alias
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, round_bf16, round_up
+from vllm_torchtpu.megakernel.core.ops import (
+    BF16,
+    F32,
+    FP8,
+    I32,
+    bswitch,
+    round_bf16,
+    round_up,
+)
 
 from .collectives import ErgoAllReduce
 from .config import ErgoMegakernelConfig
@@ -234,6 +243,47 @@ def _r5_mxfp4_chunked_dot(
     return accs[0] if len(accs) == 1 else jnp.concatenate(accs, axis=1)
 
 
+def _kv_dma(
+    ref: Any,
+    idx: Any,
+    vmem_ref: Any,
+    sem: Any,
+    *,
+    read: bool,
+    wait: bool,
+) -> None:
+    op = (
+        pltpu.make_async_copy(ref.at[idx], vmem_ref, sem)
+        if read
+        else pltpu.make_async_copy(vmem_ref, ref.at[idx], sem)
+    )
+    if wait:
+        op.wait()
+    else:
+        op.start()
+
+
+def _kv_wr_sub_dma(
+    dst_ref: Any,
+    pt_w: Any,
+    off: Any,
+    sz: Any,
+    src_vmem: Any,
+    sem: Any,
+    *,
+    interpret_wait: bool,
+) -> None:
+    dst = (
+        dst_ref.at[pt_w, pl.ds(off, sz)]
+        if interpret_wait
+        else dst_ref.at[pl.ds(off, sz)]
+    )
+    op = pltpu.make_async_copy(src_vmem, dst, sem)
+    op.start()
+    if interpret_wait:
+        op.wait()
+
+
 def make_ergo_decode_step(
     mesh: jax.sharding.Mesh,
     cfg: ErgoMegakernelConfig,
@@ -247,6 +297,9 @@ def make_ergo_decode_step(
     interpret: bool = False,
     return_logits: bool = False,
     return_expert_hits: bool = False,
+    return_hidden: bool = False,
+    per_layer_kv: bool = False,
+    two_page_tables: bool = False,
     k_tile: int = 1024,
     n_tile: int = 1024,
     expert_k_tile: int | None = None,
@@ -457,6 +510,8 @@ def make_ergo_decode_step(
     row_chunk = 16 if mr % 16 == 0 else 8
     chunks_per_dp = mr // row_chunk
     c_tile = 16 if mr_e % 16 == 0 else 8
+    hidden_out_shape = (mr, h) if return_hidden else (8, 128)
+    n_kv = l_tot if per_layer_kv else 1
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
@@ -584,15 +639,22 @@ def make_ergo_decode_step(
 
     def kernel_body(*all_args: Any) -> None:
         ctrl_ref = all_args[0]
-        pt_ref = all_args[1]
+        pt_swa_ref = all_args[1]
+        pt_gl_ref = all_args[2]
         n_w = len(_WT_KEYS)
-        w = dict(zip(_WT_KEYS, all_args[2 : 2 + n_w]))
-        kv_in_ref = all_args[2 + n_w]
-        n_out = 5 if return_expert_hits else 4
-        out_refs = all_args[3 + n_w : 3 + n_w + n_out]
-        next_tok_out, kv_new_out, aux_out_ref, logits_out_ref = out_refs[:4]
-        hits_out_ref = out_refs[4] if return_expert_hits else None
-        scr = dict(zip(scr_names, all_args[3 + n_w + n_out :]))
+        w = dict(zip(_WT_KEYS, all_args[3 : 3 + n_w]))
+        kv_in_refs = all_args[3 + n_w : 3 + n_w + n_kv]
+        n_out = 6 if return_expert_hits else 5
+        out_refs = all_args[3 + n_w + n_kv : 3 + n_w + n_kv + n_out]
+        (
+            next_tok_out,
+            kv_new_out,
+            aux_out_ref,
+            logits_out_ref,
+            hidden_out_ref,
+        ) = out_refs[:5]
+        hits_out_ref = out_refs[5] if return_expert_hits else None
+        scr = dict(zip(scr_names, all_args[3 + n_w + n_kv + n_out :]))
         if hits_out_ref is not None:
             hits_out_ref[...] = jnp.zeros((l_moe_pad, 128), I32)
 
@@ -1124,8 +1186,62 @@ def make_ergo_decode_step(
 
             # Process each sequence `b` over `[b*T : (b+1)*T]`.
             scr["att_out"][...] = jnp.zeros((mr, nh * hd), BF16)
-            kv_hbm_l = kv_in_ref.at[0, li]
-            max_seq_pages = pt_ref.shape[1]
+            pt_active = pt_swa_ref if is_local else pt_gl_ref
+            max_seq_pages = pt_active.shape[1]
+
+            def _kv_rd_start(pg_idx: Any, dst_ref: Any, sem_ref: Any) -> None:
+                if not per_layer_kv:
+                    pltpu.make_async_copy(
+                        kv_in_refs[0].at[0, li, pg_idx], dst_ref, sem_ref
+                    ).start()
+                elif isinstance(li, int):
+                    pltpu.make_async_copy(
+                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                    ).start()
+                else:
+                    bswitch(
+                        li,
+                        [
+                            functools.partial(
+                                _kv_dma,
+                                ref,
+                                pg_idx,
+                                dst_ref,
+                                sem_ref,
+                                read=True,
+                                wait=False,
+                            )
+                            for ref in kv_in_refs
+                        ],
+                    )
+
+            def _kv_rd_wait(pg_idx: Any, dst_ref: Any, sem_ref: Any) -> None:
+                if not per_layer_kv:
+                    pltpu.make_async_copy(
+                        kv_in_refs[0].at[0, li, pg_idx], dst_ref, sem_ref
+                    ).wait()
+                elif isinstance(li, int):
+                    pltpu.make_async_copy(
+                        kv_in_refs[li].at[pg_idx], dst_ref, sem_ref
+                    ).wait()
+                elif interpret:
+                    bswitch(
+                        li,
+                        [
+                            functools.partial(
+                                _kv_dma,
+                                ref,
+                                pg_idx,
+                                dst_ref,
+                                sem_ref,
+                                read=True,
+                                wait=True,
+                            )
+                            for ref in kv_in_refs
+                        ],
+                    )
+                else:
+                    pltpu.make_async_copy(dst_ref, dst_ref, sem_ref).wait()
 
             for b in range(max_reqs):
                 r0 = b * T
@@ -1173,22 +1289,20 @@ def make_ergo_decode_step(
                         m_c, l_c, acc_c = st
                         s_buf = pi % 2
                         pg = start_pg + pi
-                        pt_id = pt_ref[b, jnp.clip(pg, 0, max_seq_pages - 1)]
-                        pltpu.make_async_copy(
-                            kv_hbm_l.at[pt_id],
-                            scr["kv_ring"].at[s_buf],
-                            scr["kv_sem"].at[s_buf],
-                        ).wait()
+                        pt_id = pt_active[b, jnp.clip(pg, 0, max_seq_pages - 1)]
+                        _kv_rd_wait(
+                            pt_id, scr["kv_ring"].at[s_buf], scr["kv_sem"].at[s_buf]
+                        )
 
                         @pl.when(pi + 1 < n_hist)
                         def _prefetch_pg():
                             n_pg = pg + 1
-                            n_pt = pt_ref[b, jnp.clip(n_pg, 0, max_seq_pages - 1)]
-                            pltpu.make_async_copy(
-                                kv_hbm_l.at[n_pt],
+                            n_pt = pt_active[b, jnp.clip(n_pg, 0, max_seq_pages - 1)]
+                            _kv_rd_start(
+                                n_pt,
                                 scr["kv_ring"].at[1 - s_buf],
                                 scr["kv_sem"].at[1 - s_buf],
-                            ).start()
+                            )
 
                         kv_pg = scr["kv_ring"][s_buf]
                         kp = kv_pg[:, 0, 0, :].astype(BF16)
@@ -1222,12 +1336,8 @@ def make_ergo_decode_step(
                         return m_n, l_new, acc_c * alpha + pv
 
                     def _run_hist():
-                        p_id0 = pt_ref[b, jnp.clip(start_pg, 0, max_seq_pages - 1)]
-                        pltpu.make_async_copy(
-                            kv_hbm_l.at[p_id0],
-                            scr["kv_ring"].at[0],
-                            scr["kv_sem"].at[0],
-                        ).start()
+                        p_id0 = pt_active[b, jnp.clip(start_pg, 0, max_seq_pages - 1)]
+                        _kv_rd_start(p_id0, scr["kv_ring"].at[0], scr["kv_sem"].at[0])
                         return lax.fori_loop(
                             0, n_hist, _page_step, (m_st, l_st, acc_st)
                         )
@@ -2614,6 +2724,10 @@ def make_ergo_decode_step(
         # Final RMSNorm + LM Head + greedy argmax across vocab shards.
         pltpu.make_async_copy(w["fnorm"], scr["fnorm_b"], scr["fn_sem"].at[3]).wait()
         _rmsnorm_to_ref(scr["stream"], scr["fnorm_b"][...], scr["x_work"])
+        if return_hidden:
+            hidden_out_ref[...] = scr["x_work"][...]
+        else:
+            hidden_out_ref[...] = jnp.zeros((8, 128), BF16)
 
         n_lm_chunks = v_r // cn_lm
         k_lm_chunks = h // ck_lm
@@ -2706,18 +2820,16 @@ def make_ergo_decode_step(
         else:
             next_tok_out[...] = (me * v_r + loc_idx[:, 0]).astype(I32)
 
-    def _scatter_kv_body(
-        ctrl_ref: Any,
-        pt_ref: Any,
-        kv_new_ref: Any,
-        kv_in_ref: Any,
-        kv_out_ref: Any,
-        kv_buf: Any,
-        kv_sem: Any,
-        wr_sem: Any,
-    ) -> None:
-        del kv_in_ref
-        max_seq_pages = pt_ref.shape[1]
+    def _scatter_kv_body(*s_args: Any) -> None:
+        ctrl_ref = s_args[0]
+        pt_swa_ref = s_args[1]
+        pt_gl_ref = s_args[2]
+        kv_new_ref = s_args[3]
+        kv_in_refs = s_args[4 : 4 + n_kv]
+        kv_out_refs = s_args[4 + n_kv : 4 + 2 * n_kv]
+        kv_buf, kv_sem, wr_sem = s_args[4 + 2 * n_kv :]
+        del kv_in_refs
+        max_seq_pages = pt_swa_ref.shape[1]
 
         def _count_req(b: Any, acc: Any) -> Any:
             r0 = b * T
@@ -2731,10 +2843,17 @@ def make_ergo_decode_step(
 
         total_wr_rows = lax.fori_loop(0, max_reqs, _count_req, jnp.int32(0))
         if not interpret:
-            kv_out_flat = kv_out_ref.reshape(l_tot, -1, 1, 4, hd)
-            flat_out_dummy = kv_out_flat.at[0, pl.ds(0, total_wr_rows)]
+            if per_layer_kv:
+                kv_out_flats = [r.reshape(-1, 1, 4, hd) for r in kv_out_refs]
+                flat_out_dummy = kv_out_flats[0].at[pl.ds(0, total_wr_rows)]
+                kv_out_flat = None
+            else:
+                kv_out_flat = kv_out_refs[0].reshape(l_tot, -1, 1, 4, hd)
+                kv_out_flats = []
+                flat_out_dummy = kv_out_flat.at[0, pl.ds(0, total_wr_rows)]
         else:
             kv_out_flat = None
+            kv_out_flats = []
             flat_out_dummy = None
 
         def _scatter_layer(li: Any, _: Any) -> None:
@@ -2757,9 +2876,65 @@ def make_ergo_decode_step(
                     kv_new_ref.at[li + 1], kv_buf.at[nxt], kv_sem.at[nxt]
                 ).start()
 
+            is_local = lax.rem(li + 1, global_every) != 0
             flat_kv_l = (
-                kv_out_flat.at[li] if kv_out_flat is not None else kv_out_ref.at[0, li]
+                None
+                if per_layer_kv
+                else (
+                    kv_out_flat.at[li]
+                    if kv_out_flat is not None
+                    else kv_out_refs[0].at[0, li]
+                )
             )
+
+            def _wr_segment(pt_w: Any, off: Any, sz: Any, src_off: Any) -> None:
+                src_vmem = kv_buf.at[s, pl.ds(src_off, sz)]
+                if not per_layer_kv:
+                    assert flat_kv_l is not None
+                    dst = (
+                        flat_kv_l.at[pt_w, pl.ds(off, sz)]
+                        if interpret
+                        else flat_kv_l.at[pl.ds(pt_w * page_size + off, sz)]
+                    )
+                    op = pltpu.make_async_copy(src_vmem, dst, wr_sem.at[s])
+                    op.start()
+                    if interpret:
+                        op.wait()
+                elif interpret:
+                    bswitch(
+                        li,
+                        [
+                            functools.partial(
+                                _kv_wr_sub_dma,
+                                r,
+                                pt_w,
+                                off,
+                                sz,
+                                src_vmem,
+                                wr_sem.at[s],
+                                interpret_wait=True,
+                            )
+                            for r in kv_out_refs
+                        ],
+                    )
+                else:
+                    row_start = pt_w * page_size + off
+                    bswitch(
+                        li,
+                        [
+                            functools.partial(
+                                _kv_wr_sub_dma,
+                                fp,
+                                pt_w,
+                                row_start,
+                                sz,
+                                src_vmem,
+                                wr_sem.at[s],
+                                interpret_wait=False,
+                            )
+                            for fp in kv_out_flats
+                        ],
+                    )
 
             def _scatter_req(b: Any, _: Any) -> None:
                 r0 = b * T
@@ -2780,40 +2955,20 @@ def make_ergo_decode_step(
                     pg0 = p0 // page_size
                     pg0_clip = jnp.clip(pg0, 0, max_seq_pages - 1)
                     pg1_clip = jnp.clip(pg0 + 1, 0, max_seq_pages - 1)
-                    pt_w0 = pt_ref[b, pg0_clip]
-                    pt_w1 = pt_ref[b, pg1_clip]
+                    pt_w0 = jnp.where(
+                        is_local, pt_swa_ref[b, pg0_clip], pt_gl_ref[b, pg0_clip]
+                    )
+                    pt_w1 = jnp.where(
+                        is_local, pt_swa_ref[b, pg1_clip], pt_gl_ref[b, pg1_clip]
+                    )
 
                     @pl.when(sz0 > 0)
                     def _wr0():
-                        dst0 = (
-                            flat_kv_l.at[pt_w0, pl.ds(off0, sz0)]
-                            if interpret
-                            else flat_kv_l.at[pl.ds(pt_w0 * page_size + off0, sz0)]
-                        )
-                        op0 = pltpu.make_async_copy(
-                            kv_buf.at[s, pl.ds(r0, sz0)],
-                            dst0,
-                            wr_sem.at[s],
-                        )
-                        op0.start()
-                        if interpret:
-                            op0.wait()
+                        _wr_segment(pt_w0, off0, sz0, r0)
 
                     @pl.when(sz1 > 0)
                     def _wr1():
-                        dst1 = (
-                            flat_kv_l.at[pt_w1, pl.ds(0, sz1)]
-                            if interpret
-                            else flat_kv_l.at[pl.ds(pt_w1 * page_size, sz1)]
-                        )
-                        op1 = pltpu.make_async_copy(
-                            kv_buf.at[s, pl.ds(r0 + sz0, sz1)],
-                            dst1,
-                            wr_sem.at[s],
-                        )
-                        op1.start()
-                        if interpret:
-                            op1.wait()
+                        _wr_segment(pt_w1, 0, sz1, r0 + sz0)
 
             lax.fori_loop(0, max_reqs, _scatter_req, None)
 
@@ -2832,18 +2987,21 @@ def make_ergo_decode_step(
     in_specs_pallas = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
-    ] + [pl.BlockSpec(memory_space=pltpu.HBM)] * (len(_WT_KEYS) + 1)
+        pl.BlockSpec(memory_space=pltpu.SMEM),
+    ] + [pl.BlockSpec(memory_space=pltpu.HBM)] * (len(_WT_KEYS) + n_kv)
     out_specs_pallas = [
         pl.BlockSpec(memory_space=pltpu.VMEM),
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM if return_logits else pltpu.VMEM),
+        pl.BlockSpec(memory_space=pltpu.VMEM),
     ]
     out_shapes_pallas: list[Any] = [
         jax.ShapeDtypeStruct((mr,), I32),
         jax.ShapeDtypeStruct((l_tot, mr, 1, 4, hd), FP8),
         jax.ShapeDtypeStruct((n_aux_out, mr, h), F32),
         jax.ShapeDtypeStruct(logits_out_shape, F32),
+        jax.ShapeDtypeStruct(hidden_out_shape, BF16),
     ]
     if return_expert_hits:
         out_specs_pallas.append(pl.BlockSpec(memory_space=pltpu.VMEM))
@@ -2852,24 +3010,39 @@ def make_ergo_decode_step(
     scatter_in_specs = [
         pl.BlockSpec(memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.SMEM),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
         pl.BlockSpec(memory_space=pltpu.HBM),
-        pl.BlockSpec(memory_space=pltpu.HBM),
-    ]
+    ] + [pl.BlockSpec(memory_space=pltpu.HBM)] * n_kv
+    scatter_out_specs: Any = (
+        [pl.BlockSpec(memory_space=pltpu.HBM)] * n_kv
+        if per_layer_kv
+        else pl.BlockSpec(memory_space=pltpu.HBM)
+    )
     scatter_scr_specs = [
         pltpu.VMEM((2, mr, 1, 4, hd), FP8),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
     ]
 
-    def _run_per_rank(
+    def _run_step_rank(
         ctrl: jax.Array,
-        page_table: jax.Array,
+        pt_swa: jax.Array,
+        pt_gl: jax.Array,
         weights: Mapping[str, jax.Array],
-        kv_caches: jax.Array,
-    ) -> tuple[jax.Array, ...]:
+        kv_caches: Any,
+    ) -> tuple[Any, ...]:
         w_list = [weights[k][0] for k in _WT_KEYS]
         ctrl_l = ctrl[0] if ctrl.ndim == 3 else ctrl
-        pt_l = page_table[0] if page_table.ndim == 3 else page_table
+        pt_swa_l = pt_swa[0] if pt_swa.ndim == 3 else pt_swa
+        pt_gl_l = pt_gl[0] if pt_gl.ndim == 3 else pt_gl
+        if pt_swa_l.shape != pt_gl_l.shape:
+            raise ValueError(
+                f"pt_swa shape {pt_swa_l.shape} != pt_global shape {pt_gl_l.shape}"
+            )
+        kv_tuple = tuple(kv_caches) if per_layer_kv else (kv_caches,)
+        if len(kv_tuple) != n_kv:
+            raise ValueError(f"Expected {n_kv} KV tensors, got {len(kv_tuple)}")
+
         call = pl.pallas_call(
             kernel_body,
             out_shape=out_shape_tuple,
@@ -2885,14 +3058,19 @@ def make_ergo_decode_step(
             interpret=interpret,
             name="ergo_decode_megakernel",
         )
-        call_res = call(ctrl_l, pt_l, *w_list, kv_caches)
-        tok, kv_new_all, aux_out, lg = call_res[:4]
+        call_res = call(ctrl_l, pt_swa_l, pt_gl_l, *w_list, *kv_tuple)
+        tok, kv_new_all, aux_out, lg, hid = call_res[:5]
+        scatter_out_shape: Any = (
+            tuple(jax.ShapeDtypeStruct(kv.shape, kv.dtype) for kv in kv_tuple)
+            if per_layer_kv
+            else jax.ShapeDtypeStruct(kv_caches.shape, kv_caches.dtype)
+        )
         scatter_call = pl.pallas_call(
             _scatter_kv_body,
-            out_shape=jax.ShapeDtypeStruct(kv_caches.shape, kv_caches.dtype),
+            out_shape=scatter_out_shape,
             in_specs=scatter_in_specs,
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-            input_output_aliases={3: 0},
+            out_specs=scatter_out_specs,
+            input_output_aliases={4 + li: li for li in range(n_kv)},
             scratch_shapes=scatter_scr_specs,
             compiler_params=pltpu.CompilerParams(
                 collective_id=None,
@@ -2903,41 +3081,81 @@ def make_ergo_decode_step(
             interpret=interpret,
             name="ergo_scatter_kv",
         )
-        kv_updated = scatter_call(ctrl_l, pt_l, kv_new_all, kv_caches)
+        kv_updated = scatter_call(ctrl_l, pt_swa_l, pt_gl_l, kv_new_all, *kv_tuple)
+        out_items: list[Any] = [tok[None], kv_updated, aux_out[None], lg[None]]
+        if return_hidden:
+            out_items.append(hid[None])
         if return_expert_hits:
-            hits_vmem = call_res[4]
-            return (
-                tok[None],
-                kv_updated,
-                aux_out[None],
-                lg[None],
-                hits_vmem[None, :l_moe, 0],
-            )
-        return tok[None], kv_updated, aux_out[None], lg[None]
+            hits_vmem = call_res[5]
+            out_items.append(hits_vmem[None, :l_moe, 0])
+        return tuple(out_items)
 
     if is_dp_layout:
-        in_shard_specs: tuple[Any, ...] = (
-            P("dp"),
-            P("dp"),
-            {k: P(("dp", "tp")) if k in _EXPERT_WT_KEYS else P("tp") for k in _WT_KEYS},
-            P(("dp", "tp")),
+        base_kv_spec = P("dp", None, "tp", None, None)
+        kv_shard_spec: Any = (
+            tuple([base_kv_spec] * n_kv) if per_layer_kv else base_kv_spec
         )
-        dp_tp_spec = P(("dp", "tp"))
-        out_shard_specs: tuple[Any, ...] = (dp_tp_spec,) * (
-            5 if return_expert_hits else 4
-        )
+        ctrl_pt_spec: Any = P("dp")
+        w_shard_spec = {
+            k: P(("dp", "tp")) if k in _EXPERT_WT_KEYS else P("tp") for k in _WT_KEYS
+        }
+        scalar_out_spec: Any = P(("dp", "tp"))
     else:
+        kv_shard_spec = (
+            tuple([P(None, None, "tp", None, None)] * n_kv) if per_layer_kv else P("tp")
+        )
+        ctrl_pt_spec = P()
+        w_shard_spec = {k: P("tp") for k in _WT_KEYS}
+        scalar_out_spec = P("tp")
+
+    out_shard_items: list[Any] = [
+        scalar_out_spec,
+        kv_shard_spec,
+        scalar_out_spec,
+        scalar_out_spec,
+    ]
+    if return_hidden:
+        out_shard_items.append(scalar_out_spec)
+    if return_expert_hits:
+        out_shard_items.append(scalar_out_spec)
+    out_shard_specs: tuple[Any, ...] = tuple(out_shard_items)
+
+    if two_page_tables:
+
+        def _run_per_rank(
+            ctrl: jax.Array,
+            pt_swa: jax.Array,
+            pt_gl: jax.Array,
+            weights: Mapping[str, jax.Array],
+            kv_caches: Any,
+        ) -> tuple[Any, ...]:
+            return _run_step_rank(ctrl, pt_swa, pt_gl, weights, kv_caches)
+
+        in_shard_specs: tuple[Any, ...] = (
+            ctrl_pt_spec,
+            ctrl_pt_spec,
+            ctrl_pt_spec,
+            w_shard_spec,
+            kv_shard_spec,
+        )
+        donate_idx = 4
+    else:
+
+        def _run_per_rank(  # type: ignore[misc]
+            ctrl: jax.Array,
+            page_table: jax.Array,
+            weights: Mapping[str, jax.Array],
+            kv_caches: Any,
+        ) -> tuple[Any, ...]:
+            return _run_step_rank(ctrl, page_table, page_table, weights, kv_caches)
+
         in_shard_specs = (
-            P(),
-            P(),
-            {k: P("tp") for k in _WT_KEYS},
-            P("tp"),
+            ctrl_pt_spec,
+            ctrl_pt_spec,
+            w_shard_spec,
+            kv_shard_spec,
         )
-        out_shard_specs = (
-            (P("tp"), P("tp"), P("tp"), P("tp"), P("tp"))
-            if return_expert_hits
-            else (P("tp"), P("tp"), P("tp"), P("tp"))
-        )
+        donate_idx = 3
     step_sharded = jax.shard_map(
         _run_per_rank,
         mesh=mesh,
@@ -2945,4 +3163,4 @@ def make_ergo_decode_step(
         out_specs=out_shard_specs,
         check_vma=False,
     )
-    return jax.jit(step_sharded, donate_argnums=(3,))
+    return jax.jit(step_sharded, donate_argnums=(donate_idx,))
