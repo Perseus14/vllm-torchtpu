@@ -1262,6 +1262,10 @@ def test_dp4_lockstep_equal_buckets_idle_peer_and_agreement(
         runner._megakernel = drv
         drv.bind_and_warmup(runner)
         drv.on_warmup_done(runner)
+        assert drv.pool_layout_facts["kv_pool_blocks"] == tuple(
+            _NUM_BLOCKS for _ in drv.program._kv_caches
+        )
+        assert drv.pool_layout_facts["max_pages_per_seq"] == 4
 
         # Force _is_dp=True for bucket sizing + idle dummy step unit checks.
         drv.program._is_dp = True
@@ -1285,25 +1289,46 @@ def test_dp4_lockstep_equal_buckets_idle_peer_and_agreement(
         )
         assert dec_eq == StepDecision(True, "mk_t4_b16", 1, 1, 16)
 
-        # Idle DP host (_dp_dummy_active=True, _dp_step_max_reqs=3) picks bucket_t=16
-        # and returns zeroed hidden/aux via forward().
-        runner._dp_dummy_active = True
-        kv_before = [kv.clone() for kv in drv.program._kv_caches]
-        hit_idle, out_idle = drv.try_forward(
+        # Normal step with non-None position_ids_override declines as stock_override.
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=0,
+            start_index=0,
+            position_ids_override=torch.zeros((16,), dtype=torch.int32),
+        )
+        assert drv.try_forward(
             runner,
             StepContext(
                 torch.zeros((16,), dtype=torch.int32),
                 torch.zeros((16,), dtype=torch.int32),
             ),
-        )
-        assert hit_idle
-        idle_h, idle_aux = out_idle
-        assert idle_h.shape == (16, cfg.hidden_size)
-        assert torch.equal(idle_h, torch.zeros_like(idle_h))
-        assert all(torch.equal(a, torch.zeros_like(a)) for a in idle_aux)
+        ) == (False, None)
+        assert drv.step_mix_tracker.counts["stock_override"] == 1
+
+        # Idle DP host (_dp_dummy_active=True matching TPUModelRunner._dummy_run,
+        # which sets position_ids_override) participates cleanly via mk_dp_idle_b16,
+        # caches its zero inputs across repeated steps, and leaves KV untouched.
+        runner._dp_dummy_active = True
+        kv_before = [kv.clone() for kv in drv.program._kv_caches]
+        for _ in range(2):
+            hit_idle, out_idle = drv.try_forward(
+                runner,
+                StepContext(
+                    torch.zeros((16,), dtype=torch.int32),
+                    torch.zeros((16,), dtype=torch.int32),
+                ),
+            )
+            assert hit_idle
+            idle_h, idle_aux = out_idle
+            assert idle_h.shape == (16, cfg.hidden_size)
+            assert torch.equal(idle_h, torch.zeros_like(idle_h))
+            assert all(torch.equal(a, torch.zeros_like(a)) for a in idle_aux)
+        assert len(drv.program._idle_step_cache) == 1
         for kv_now, kv_prev in zip(drv.program._kv_caches, kv_before, strict=True):
             assert torch.equal(kv_now, kv_prev)
         runner._dp_dummy_active = False
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
 
         # Cross-DP prefill peer forces decoding rank back to stock.
         grp.peer_votes = [stepping._STEP_VOTE_CODES.index("stock_prefill") + 1]
@@ -1315,7 +1340,7 @@ def test_dp4_lockstep_equal_buckets_idle_peer_and_agreement(
             ),
         ) == (False, None)
         assert drv.step_mix_tracker.counts["stock_peer_declined:stock_prefill"] == 1
-        assert drv.step_mix_tracker.counts["mk_dp_idle_b16"] == 1
+        assert drv.step_mix_tracker.counts["mk_dp_idle_b16"] == 2
 
 
 def test_dp4_multidevice_program_cpu_parity_subprocess() -> None:

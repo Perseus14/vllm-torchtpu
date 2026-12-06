@@ -305,6 +305,14 @@ class ProgramDriver(StepRouting):
         self._inspect_runner: Any = None
         self.pool_layout_facts: Any = None
         self.step_mix_tracker = _stats.StepMixTracker(period_s=stats_period_s)
+        if domain == DOMAIN_KERNEL_MESH and ab:
+            logger.warning(
+                "%s megakernel uses collective_domain=%s: disabling rank-local "
+                "AB calibrator to preserve cross-rank collective lockstep.",
+                self._display_name,
+                domain,
+            )
+            ab = False
         self.ab_calibrator = _stats.MKABCalibrator(enabled=ab, period_s=stats_period_s)
 
     # --- startup (steps 1-8) ------------------------------------------------
@@ -527,11 +535,19 @@ class ProgramDriver(StepRouting):
             token = None
             if decline is None:
                 kv_salt = ""
-                if (
-                    isinstance(self.pool_layout_facts, Mapping)
-                    and "num_kv_blocks" in self.pool_layout_facts
-                ):
-                    kv_salt = f":kv={self.pool_layout_facts['num_kv_blocks']}"
+                if isinstance(self.pool_layout_facts, Mapping):
+                    parts: list[str] = []
+                    if "kv_pool_blocks" in self.pool_layout_facts:
+                        pools = tuple(self.pool_layout_facts["kv_pool_blocks"])
+                        parts.append(f"kv_pools={pools}")
+                    elif "num_kv_blocks" in self.pool_layout_facts:
+                        parts.append(f"kv={self.pool_layout_facts['num_kv_blocks']}")
+                    if "max_pages_per_seq" in self.pool_layout_facts:
+                        parts.append(
+                            f"pages={self.pool_layout_facts['max_pages_per_seq']}"
+                        )
+                    if parts:
+                        kv_salt = ":" + ":".join(parts)
                 token = buckets_token(self._steps, salt=self.fingerprint + kv_salt)
             group = agreement_group(self._domain, runner)
             decline = agree_on_decline(
