@@ -370,13 +370,15 @@ def _format_group_block_tables(
     g_count = len(rep_layers)
     slices: list[torch.Tensor] = []
     widths: set[int] = set()
+    rows_set: set[int] = set()
     for rep in rep_layers:
         bt_2d = _resolve_block_table_2d(attn_md[rep], max_reqs)
         if bt_2d is None:
             slices.append(
-                torch.zeros((num_reqs, max_pages), dtype=torch.int32, device=device)
+                torch.zeros((max_reqs, max_pages), dtype=torch.int32, device=device)
             )
             widths.add(max_pages)
+            rows_set.add(max_reqs)
             continue
         r, c = int(bt_2d.shape[0]), int(bt_2d.shape[1])
         if r < num_reqs:
@@ -385,22 +387,31 @@ def _format_group_block_tables(
             raise ValueError(
                 f"block_tables width {c} exceeds max_pages_per_seq={max_pages}"
             )
-        bt_slice = bt_2d[:num_reqs, :]
+        # Slice to the bucketed `r_use = min(r, max_reqs)` rather than dynamic
+        # `num_reqs` so TPU eager mode compiles only per bucket shape; rows >= num_reqs
+        # are masked by `valid_mask` -> `ctrl_pos = -1`.
+        r_use = min(r, max_reqs)
+        bt_slice = bt_2d if r == r_use else bt_2d[:r_use, :]
         if bt_slice.dtype != torch.int32:
             bt_slice = bt_slice.to(dtype=torch.int32)
         slices.append(bt_slice)
         widths.add(c)
+        rows_set.add(r_use)
 
-    if len(widths) == 1:
+    if len(widths) == 1 and len(rows_set) == 1:
         w = next(iter(widths))
+        r_u = next(iter(rows_set))
         stacked = torch.stack(slices, dim=0)
-        if num_reqs < max_reqs or w < max_pages:
-            stacked = F.pad(stacked, (0, max_pages - w, 0, max_reqs - num_reqs))
+        if r_u < max_reqs or w < max_pages:
+            stacked = F.pad(stacked, (0, max_pages - w, 0, max_reqs - r_u))
         return stacked.reshape(g_count * max_reqs, max_pages)
 
     padded = [
-        F.pad(s, (0, max_pages - int(s.shape[1]), 0, max_reqs - num_reqs))
-        if (int(s.shape[1]) < max_pages or num_reqs < max_reqs)
+        F.pad(
+            s,
+            (0, max_pages - int(s.shape[1]), 0, max_reqs - int(s.shape[0])),
+        )
+        if (int(s.shape[0]) < max_reqs or int(s.shape[1]) < max_pages)
         else s
         for s in slices
     ]

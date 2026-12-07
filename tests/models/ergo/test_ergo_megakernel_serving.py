@@ -2081,3 +2081,38 @@ def test_decide_declines_when_block_tables_differ_across_same_type(
         )
         assert reason_ok is None
         assert resolved_ok is bt_a
+
+        # Bucketed packer keeps all `min(r, max_reqs)` rows even when `num_reqs=1`
+        # (avoiding per-num_reqs eager recompiles on TPU), and handles mixed widths.
+        bt_bucket_0 = torch.arange(16, dtype=torch.int32).reshape(4, 4)
+        bt_bucket_1 = torch.arange(100, 108, dtype=torch.int32).reshape(4, 2)
+        packed_same = ergo_adapter_mod._format_group_block_tables(
+            {
+                "g0": SimpleNamespace(block_tables=bt_bucket_0),
+                "g1": SimpleNamespace(block_tables=bt_bucket_0 + 1),
+            },
+            ("g0", "g1"),
+            4,
+            4,
+            torch.device("cpu"),
+            num_reqs=1,
+        )
+        assert packed_same.shape == (8, 4)
+        assert torch.equal(packed_same[:4], bt_bucket_0)
+        assert torch.equal(packed_same[4:], bt_bucket_0 + 1)
+
+        packed_mixed = ergo_adapter_mod._format_group_block_tables(
+            {
+                "g0": SimpleNamespace(block_tables=bt_bucket_0),
+                "g1": SimpleNamespace(block_tables=bt_bucket_1),
+            },
+            ("g0", "g1"),
+            4,
+            4,
+            torch.device("cpu"),
+            num_reqs=1,
+        )
+        assert packed_mixed.shape == (8, 4)
+        assert torch.equal(packed_mixed[:4], bt_bucket_0)
+        assert torch.equal(packed_mixed[4:, :2], bt_bucket_1)
+        assert torch.equal(packed_mixed[4:, 2:], torch.zeros((4, 2), dtype=torch.int32))
