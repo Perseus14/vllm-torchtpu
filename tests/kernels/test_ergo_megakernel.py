@@ -1445,6 +1445,148 @@ def _inproc_tp2_per_layer_kv_and_hidden() -> None:
             )
 
 
+def _inproc_tp2_layer_pt_group_parity() -> None:
+    """Verify `layer_pt_group` maps each layer to its HMA group rows in a single
+    `(G * max_reqs, max_pages)` SMEM page table without aliasing."""
+    mesh = Mesh(np.array(jax.devices()), ("tp",))
+    sp_rep = NamedSharding(mesh, P())
+    sp_kv = NamedSharding(mesh, P(None, None, "tp", None, None))
+    cfg = _tiny_cfg(quantization="mxfp4")
+    ckpt = _build_ckpt(cfg, seed=77)
+    # SWA layers (0, 2) share group 2; SWA layer 1 -> group 0; GL layer 3 -> group 1.
+    pt_group = (2, 0, 2, 1)
+    seqs = [
+        [12, 45, 78, 199, 3, 210, 88, 5, 17, 63],
+        [9, 102, 44, 15, 221, 7],
+    ]
+    refs = _run_ergo_stack_cpu(cfg, ckpt, seqs)
+    fnorm_w = ckpt["norm.weight"].float().numpy()
+
+    def _ref_hid(last_s: np.ndarray) -> np.ndarray:
+        rms = last_s / np.sqrt(
+            np.mean(last_s * last_s, axis=-1, keepdims=True) + cfg.rms_norm_eps
+        )
+        return (
+            torch.from_numpy((rms * fnorm_w).astype(np.float32))
+            .to(torch.bfloat16)
+            .float()
+            .numpy()
+        )
+
+    w_jax = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2), mesh
+    )
+    step = make_ergo_decode_step(
+        mesh,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        hier=0,
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=True,
+        return_hidden=True,
+        per_layer_kv=True,
+        layer_pt_group=pt_group,
+        k_tile=128,
+        n_tile=128,
+    )
+    kv_tuple = tuple(
+        jax.device_put(jnp.zeros((8, 8, 2, 4, cfg.head_dim), jnp.float8_e4m3fn), sp_kv)
+        for _ in range(cfg.num_hidden_layers)
+    )
+    # Row layout: [g0_b0, g0_b1, g1_b0, g1_b1, g2_b0, g2_b1].
+    # Assigned physical pages per layer (all disjoint across groups on seq0/seq1):
+    # - group 0 (layer 1): b0=[1, 4], b1=[6]
+    # - group 1 (layer 3): b0=[2, 7], b1=[5]
+    # - group 2 (layers 0, 2): b0=[3, 5], b1=[1]
+    pt_np = np.array(
+        [
+            [1, 4, 0, 0],
+            [6, 0, 0, 0],
+            [2, 7, 0, 0],
+            [5, 0, 0, 0],
+            [3, 5, 0, 0],
+            [1, 0, 0, 0],
+        ],
+        dtype=np.int32,
+    )
+    pt_dev = jax.device_put(jnp.array(pt_np), sp_rep)
+
+    # Step 1: b0=[0..3], b1=[0..3]; Step 2: b0=[4..5], b1=[4..5]; Step 3: b0=[6..9].
+    b0_hids, b0_auxs, b0_lgs, b0_nexts = [], [], [], []
+    b1_hids, b1_auxs, b1_lgs = [], [], []
+    for s0, s1 in (((0, 4), (0, 4)), ((4, 6), (4, 6)), ((6, 10), None)):
+        ctrl = np.full((3, 8), -1, np.int32)
+        n0 = s0[1] - s0[0]
+        ctrl[0, :n0] = seqs[0][s0[0] : s0[1]]
+        ctrl[1, :n0] = list(range(s0[0], s0[1]))
+        if s1 is not None:
+            n1 = s1[1] - s1[0]
+            ctrl[0, 4 : 4 + n1] = seqs[1][s1[0] : s1[1]]
+            ctrl[1, 4 : 4 + n1] = list(range(s1[0], s1[1]))
+        nxt, kv_tuple, aux, lg, hid = step(
+            jax.device_put(jnp.array(ctrl), sp_rep), pt_dev, w_jax, kv_tuple
+        )
+        b0_nexts.append(np.asarray(nxt[0, :n0]))
+        b0_auxs.append(np.asarray(aux[0, :, :n0]))
+        b0_lgs.append(
+            np.concatenate([np.asarray(lg[r, :n0]) for r in range(2)], axis=-1)
+        )
+        b0_hids.append(np.asarray(hid[0, :n0], dtype=np.float32))
+        if s1 is not None:
+            n1 = s1[1] - s1[0]
+            b1_auxs.append(np.asarray(aux[0, :, 4 : 4 + n1]))
+            b1_lgs.append(
+                np.concatenate(
+                    [np.asarray(lg[r, 4 : 4 + n1]) for r in range(2)], axis=-1
+                )
+            )
+            b1_hids.append(np.asarray(hid[0, 4 : 4 + n1], dtype=np.float32))
+
+    assert ipc.races is not None and not ipc.races.races_found
+
+    for b_idx, hids, auxs, lgs in (
+        (0, b0_hids, b0_auxs, b0_lgs),
+        (1, b1_hids, b1_auxs, b1_lgs),
+    ):
+        mk_h = np.concatenate(hids, axis=0)
+        ref_h = _ref_hid(refs[b_idx][0][-1])
+        h_rel = float(np.linalg.norm(mk_h - ref_h) / (np.linalg.norm(ref_h) + 1e-8))
+        assert h_rel < 0.03, f"b={b_idx} hidden rel={h_rel:.5f}"
+        for ai, lidx in enumerate(cfg.aux_layers):
+            mk_a = np.concatenate([ax[ai] for ax in auxs], axis=0)
+            ref_a = refs[b_idx][0][lidx]
+            rel = float(np.linalg.norm(mk_a - ref_a) / (np.linalg.norm(ref_a) + 1e-8))
+            assert rel < 0.03, f"b={b_idx} aux {lidx}: rel={rel:.5f}"
+        mk_lg = np.concatenate(lgs, axis=0)
+        max_lg_err = float(np.max(np.abs(mk_lg - refs[b_idx][1])))
+        assert max_lg_err < 0.35, f"b={b_idx} logits max_err={max_lg_err:.4f}"
+
+    ref0_logits = refs[0][1]
+    mk_next = np.concatenate(b0_nexts, axis=0)
+    sorted_ref = np.sort(ref0_logits, axis=-1)
+    clear = (sorted_ref[:, -1] - sorted_ref[:, -2]) > 0.05
+    assert np.any(clear)
+    assert np.array_equal(mk_next[clear], np.argmax(ref0_logits, axis=-1)[clear])
+
+    expected_used = {
+        0: {1, 3, 5},
+        1: {1, 4, 6},
+        2: {1, 3, 5},
+        3: {2, 5, 7},
+    }
+    for li, used in expected_used.items():
+        kv_np = np.asarray(kv_tuple[li])
+        for pg in range(8):
+            if pg in used:
+                assert np.any(kv_np[pg] != 0), (
+                    f"layer {li} page {pg} unexpectedly empty"
+                )
+            else:
+                assert np.all(kv_np[pg] == 0), f"layer {li} page {pg} corrupted"
+
+
 def _inproc_tp2_sanity_and_margin() -> None:
     """Verify 32-prompt prompt loading, top-2 divergence margin, and aux compare."""
     import json
@@ -2152,6 +2294,128 @@ def _inproc_dp2_tp2_per_layer_kv_and_hidden() -> None:
     assert np.any(kv_g[8 + 0, :4] != 0)  # DP1 req 0 global page 0
 
 
+def _inproc_dp2_tp2_layer_pt_group_parity() -> None:
+    """Verify `layout='dp4'` + `per_layer_kv=True` + `layer_pt_group` with idle DP
+    host, disjoint per-group physical pages, and zero races."""
+    cfg = _tiny_cfg(
+        hidden_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        quantization="mxfp4",
+        aux_layers=(0, 1, 4),
+    )
+    ckpt = _build_ckpt(cfg, seed=19)
+    mesh_d = make_ergo_dp_tp_mesh(jax.devices("cpu"), dp_size=2)
+    sp_dp = NamedSharding(mesh_d, P("dp"))
+    sp_kv = NamedSharding(mesh_d, P("dp", None, "tp", None, None))
+    w_d = shard_weights_on_mesh(
+        prepare_ergo_weights_from_state(ckpt, cfg, tp_size=2, ep_size=4),
+        mesh_d,
+    )
+    seqs = [
+        [10, 20, 30, 40, 50, 60],
+        [50, 60, 70, 80, 90, 100],
+    ]
+    refs = _run_ergo_stack_cpu(cfg, ckpt, seqs)
+    step = make_ergo_decode_step(
+        mesh_d,
+        cfg,
+        T=4,
+        max_reqs=2,
+        page_size=8,
+        comm_mode="flat",
+        layout="dp4",
+        interpret=pltpu.InterpretParams(detect_races=True),
+        return_logits=False,
+        return_hidden=True,
+        per_layer_kv=True,
+        layer_kv_pool=(0, 1, 2, 3),
+        layer_pt_group=(2, 0, 2, 1),
+        k_tile=128,
+        n_tile=128,
+    )
+    kv_tuple = tuple(
+        jax.device_put(jnp.zeros((16, 8, 2, 4, cfg.head_dim), jnp.float8_e4m3fn), sp_kv)
+        for _ in range(cfg.num_hidden_layers)
+    )
+    # Shape: (dp_size=2, G * max_reqs = 6, max_pages=4).
+    pt_dp = jax.device_put(
+        np.array(
+            [
+                [
+                    [2, 0, 0, 0],
+                    [1, 0, 0, 0],
+                    [5, 0, 0, 0],
+                    [3, 0, 0, 0],
+                    [4, 0, 0, 0],
+                    [7, 0, 0, 0],
+                ],
+                [
+                    [1, 0, 0, 0],
+                    [2, 0, 0, 0],
+                    [3, 0, 0, 0],
+                    [4, 0, 0, 0],
+                    [6, 0, 0, 0],
+                    [5, 0, 0, 0],
+                ],
+            ],
+            np.int32,
+        ),
+        sp_dp,
+    )
+    ctrl1 = np.full((2, 3, 8), -1, np.int32)
+    ctrl1[0, 0, :4] = seqs[0][:4]
+    ctrl1[0, 1, :4] = [0, 1, 2, 3]
+    nxt1, kv_tuple, aux1, _, hid1 = step(
+        jax.device_put(jnp.array(ctrl1), sp_dp), pt_dp, w_d, kv_tuple
+    )
+    jax.block_until_ready((nxt1, aux1, hid1))
+    assert ipc.races is not None and not ipc.races.races_found
+    for kv_p in kv_tuple:
+        assert np.all(np.asarray(kv_p)[8:] == 0)
+
+    ctrl2 = np.full((2, 3, 8), -1, np.int32)
+    ctrl2[0, 0, :2] = seqs[0][4:6]
+    ctrl2[0, 1, :2] = [4, 5]
+    ctrl2[1, 0, :4] = seqs[1][:4]
+    ctrl2[1, 1, :4] = [0, 1, 2, 3]
+    nxt2, kv_tuple, aux2, _, hid2 = step(
+        jax.device_put(jnp.array(ctrl2), sp_dp), pt_dp, w_d, kv_tuple
+    )
+    jax.block_until_ready((nxt2, aux2, hid2))
+    assert ipc.races is not None and not ipc.races.races_found
+
+    for ai, lidx in enumerate(cfg.aux_layers):
+        mk_a0 = np.concatenate(
+            [np.asarray(aux1[0, ai, :4]), np.asarray(aux2[0, ai, :2])], axis=0
+        )
+        rel_a0 = float(
+            np.linalg.norm(mk_a0 - refs[0][0][lidx])
+            / (np.linalg.norm(refs[0][0][lidx]) + 1e-8)
+        )
+        assert rel_a0 < 0.03, f"dp0 aux l={lidx} rel={rel_a0:.5f}"
+        mk_a1 = np.asarray(aux2[2, ai, :4])
+        rel_a1 = float(
+            np.linalg.norm(mk_a1 - refs[1][0][lidx][:4])
+            / (np.linalg.norm(refs[1][0][lidx][:4]) + 1e-8)
+        )
+        assert rel_a1 < 0.03, f"dp1 aux l={lidx} rel={rel_a1:.5f}"
+
+    # Verify DP0/DP1 wrote strictly to each layer's assigned group page.
+    dp_used = {0: (4, 6), 1: (2, 1), 2: (4, 6), 3: (5, 3)}
+    for li, (p0, p1) in dp_used.items():
+        kv_np = np.asarray(kv_tuple[li])
+        for pg in range(8):
+            if pg == p0:
+                assert np.any(kv_np[pg, :4] != 0)
+            else:
+                assert np.all(kv_np[pg] == 0)
+            if pg == p1:
+                assert np.any(kv_np[8 + pg, :4] != 0)
+            else:
+                assert np.all(kv_np[8 + pg] == 0)
+
+
 def _inproc_tpu7x_mosaic_compile(
     max_reqs: int,
     *,
@@ -2159,6 +2423,7 @@ def _inproc_tpu7x_mosaic_compile(
     skip_comm: bool = False,
     layout: str = "tp",
     per_layer_kv: bool = False,
+    pt_group_count: int = 0,
 ) -> None:
     from jax.experimental import topologies
 
@@ -2197,6 +2462,12 @@ def _inproc_tpu7x_mosaic_compile(
         nbe = 2
     elif mr_e >= 32:
         nbe = 2
+    use_pt_groups = pt_group_count > 0
+    layer_pt_group = (
+        tuple(i % pt_group_count for i in range(cfg.num_hidden_layers))
+        if use_pt_groups
+        else None
+    )
     step_fn = make_ergo_decode_step(
         mesh,
         cfg,
@@ -2210,7 +2481,8 @@ def _inproc_tpu7x_mosaic_compile(
         return_expert_hits=not per_layer_kv,
         return_hidden=per_layer_kv,
         per_layer_kv=per_layer_kv,
-        two_page_tables=per_layer_kv,
+        two_page_tables=per_layer_kv and not use_pt_groups,
+        layer_pt_group=layer_pt_group,
         k_tile=k_tile,
         n_tile=n_tile,
         expert_k_tile=ek_tile,
@@ -2230,8 +2502,9 @@ def _inproc_tpu7x_mosaic_compile(
     ctrl_s = jax.ShapeDtypeStruct(
         (dp_size, 3, mr) if is_dp else (3, mr), jnp.int32, sharding=sp_in
     )
+    pt_rows = (pt_group_count * max_reqs) if use_pt_groups else max_reqs
     pt_s = jax.ShapeDtypeStruct(
-        (dp_size, max_reqs, 72) if is_dp else (max_reqs, 72),
+        (dp_size, pt_rows, 72) if is_dp else (pt_rows, 72),
         jnp.int32,
         sharding=sp_in,
     )
@@ -2304,7 +2577,11 @@ def _inproc_tpu7x_mosaic_compile(
             )
             for _ in range(l_tot)
         )
-        compiled = step_fn.lower(ctrl_s, pt_s, pt_s, w_s, kv_s).compile()
+        compiled = (
+            step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+            if use_pt_groups
+            else step_fn.lower(ctrl_s, pt_s, pt_s, w_s, kv_s).compile()
+        )
         kv_bytes = int(l_tot * kv_pages * 128 * 1 * 4 * cfg.head_dim)
     else:
         kv_s = jax.ShapeDtypeStruct(
@@ -2331,6 +2608,7 @@ def _inproc_tpu7x_mosaic_compile(
 _SUBTESTS = {
     "tp2_multistep_parity": _inproc_tp2_multistep_parity,
     "tp2_per_layer_kv_and_hidden": _inproc_tp2_per_layer_kv_and_hidden,
+    "tp2_layer_pt_group_parity": _inproc_tp2_layer_pt_group_parity,
     "tp4_r4_and_r16": _inproc_tp4_r4_sparse_and_r16,
     "tp2_safetensors_and_single_tok": _inproc_tp2_safetensors_and_single_tok,
     "tp8_collectives_and_skip_comm": _inproc_tp8_collectives_and_skip_comm,
@@ -2341,6 +2619,7 @@ _SUBTESTS = {
     "dp2_tp2_layout_d": _inproc_dp2_tp2_layout_d_parity_and_races,
     "dp2_tp2_uniform_hits": _inproc_dp2_tp2_uniform_skip_comm_hits_parity,
     "dp2_tp2_per_layer_kv_and_hidden": _inproc_dp2_tp2_per_layer_kv_and_hidden,
+    "dp2_tp2_layer_pt_group_parity": _inproc_dp2_tp2_layer_pt_group_parity,
     "tpu7x_mosaic_r4": lambda: _inproc_tpu7x_mosaic_compile(1),
     "tpu7x_mosaic_r16": lambda: _inproc_tpu7x_mosaic_compile(4),
     "tpu7x_mosaic_r32": lambda: _inproc_tpu7x_mosaic_compile(8),
@@ -2367,6 +2646,12 @@ _SUBTESTS = {
     ),
     "tpu7x_mosaic_dp4_per_layer_rh32": lambda: _inproc_tpu7x_mosaic_compile(
         8, layout="dp4", per_layer_kv=True
+    ),
+    "tpu7x_mosaic_pt_group_r4": lambda: _inproc_tpu7x_mosaic_compile(
+        1, per_layer_kv=True, pt_group_count=14
+    ),
+    "tpu7x_mosaic_dp4_pt_group_rh4": lambda: _inproc_tpu7x_mosaic_compile(
+        1, layout="dp4", per_layer_kv=True, pt_group_count=14
     ),
 }
 
@@ -2413,6 +2698,10 @@ def test_tp2_per_layer_kv_two_page_tables_and_hidden() -> None:
     _spawn_cpu_subtest(2, "tp2_per_layer_kv_and_hidden")
 
 
+def test_tp2_layer_pt_group_parity_and_isolation() -> None:
+    _spawn_cpu_subtest(2, "tp2_layer_pt_group_parity")
+
+
 def test_tp4_r4_sparse_and_r16_kv_replication() -> None:
     _spawn_cpu_subtest(4, "tp4_r4_and_r16")
 
@@ -2427,6 +2716,52 @@ def test_dp2_tp2_uniform_skip_comm_hits_parity() -> None:
 
 def test_dp2_tp2_per_layer_kv_and_hidden() -> None:
     _spawn_cpu_subtest(4, "dp2_tp2_per_layer_kv_and_hidden")
+
+
+def test_dp2_tp2_layer_pt_group_parity() -> None:
+    _spawn_cpu_subtest(4, "dp2_tp2_layer_pt_group_parity")
+
+
+def test_layer_pt_group_validation() -> None:
+    cfg = _tiny_cfg(quantization="mxfp4")
+    mesh = AbstractMesh(
+        (2,), ("tp",), abstract_device=AbstractDevice("TPU7x", 2, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        with pytest.raises(ValueError, match="two_page_tables"):
+            make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=4,
+                max_reqs=2,
+                page_size=8,
+                two_page_tables=True,
+                layer_pt_group=(0, 1, 0, 1),
+                k_tile=128,
+                n_tile=128,
+            )
+        with pytest.raises(ValueError, match="map all 4 layers"):
+            make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=4,
+                max_reqs=2,
+                page_size=8,
+                layer_pt_group=(0, 1, 0),
+                k_tile=128,
+                n_tile=128,
+            )
+        with pytest.raises(ValueError, match="cover 0\\.\\.2 densely"):
+            make_ergo_decode_step(
+                mesh,
+                cfg,
+                T=4,
+                max_reqs=2,
+                page_size=8,
+                layer_pt_group=(0, 2, 0, 2),
+                k_tile=128,
+                n_tile=128,
+            )
 
 
 def test_tp2_safetensors_and_single_tok() -> None:
@@ -2713,6 +3048,20 @@ def test_tpu7x_2x2x4_dp4_per_layer_kv_mosaic_compile(max_reqs: int) -> None:
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
 
 
+@pytest.mark.parametrize(
+    "tag",
+    ["tpu7x_mosaic_pt_group_r4", "tpu7x_mosaic_dp4_pt_group_rh4"],
+)
+def test_tpu7x_2x2x4_layer_pt_group_mosaic_compile(tag: str) -> None:
+    out = subprocess.run(
+        [sys.executable or "python3", __file__, tag],
+        capture_output=True,
+        text=True,
+        timeout=_TIMEOUT_S,
+    )
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+
+
 @pytest.mark.parametrize("tp", [2, 32])
 def test_tpu7x_abstract_mesh_lowering(tp: int) -> None:
     cfg = (
@@ -2934,6 +3283,139 @@ def test_tpu7x_abstract_mesh_lowering_per_layer_kv(max_reqs: int) -> None:
             for _ in range(l_tot)
         )
         exp = jax.export.export(step, platforms=["tpu"])(ctrl_s, pt_s, pt_s, w_s, kv_s)
+        mlir = exp.mlir_module()
+        assert "tpu_custom_call" in mlir
+
+
+@pytest.mark.parametrize(("layout", "max_reqs"), [("tp", 1), ("tp", 16), ("dp4", 8)])
+def test_tpu7x_abstract_mesh_lowering_layer_pt_group(
+    layout: str, max_reqs: int
+) -> None:
+    cfg = ErgoMegakernelConfig(quantization="mxfp4", aux_layers=(2, 17, 32, 47, 62))
+    is_dp = layout == "dp4"
+    dp_size = 4 if is_dp else 1
+    tp = 8 if is_dp else 32
+    ep = 32
+    mr = max(8, max_reqs * 4)
+    h = cfg.hidden_size
+    nh = cfg.num_attention_heads // tp
+    qkv_w = (nh + 2) * cfg.head_dim
+    l_tot = cfg.num_hidden_layers
+    l_dense = cfg.num_dense_blocks
+    l_moe = cfg.num_moe_layers
+    er = cfg.num_experts // ep
+    i_moe = cfg.moe_intermediate_size
+    is_r = cfg.shared_intermediate_size // tp
+    i_dense_r = cfg.first_dense_intermediate_size // tp
+    v_r = cfg.vocab_size // tp
+    # 10 SWA groups (size 5, except 48 SWA + 16 GL interleaved -> 14 dense groups).
+    n_groups = 14
+    layer_pt_group = tuple(i % n_groups for i in range(l_tot))
+
+    mesh = (
+        AbstractMesh(
+            (4, 8), ("dp", "tp"), abstract_device=AbstractDevice("TPU7x", 2, "tpu")
+        )
+        if is_dp
+        else AbstractMesh(
+            (tp,), ("tp",), abstract_device=AbstractDevice("TPU7x", 2, "tpu")
+        )
+    )
+    with use_abstract_mesh(mesh):
+        step = make_ergo_decode_step(
+            mesh,
+            cfg,
+            T=4,
+            max_reqs=max_reqs,
+            page_size=128,
+            hier=None if is_dp else 6,
+            layout=layout,
+            interpret=False,
+            return_logits=False,
+            return_hidden=True,
+            per_layer_kv=True,
+            layer_pt_group=layer_pt_group,
+            k_tile=1024,
+            n_tile=1024,
+            expert_n_tile=512 if (is_dp and mr >= 32) else None,
+            expert_buffer_count=2 if (is_dp and mr >= 32) else None,
+        )
+        sp_in = NamedSharding(mesh, P("dp") if is_dp else P())
+        sp_nr = NamedSharding(mesh, P("tp"))
+        sp_ep = NamedSharding(mesh, P(("dp", "tp")) if is_dp else P("tp"))
+        sp_kv = NamedSharding(
+            mesh,
+            P("dp", None, "tp", None, None)
+            if is_dp
+            else P(None, None, "tp", None, None),
+        )
+        ctrl_s = jax.ShapeDtypeStruct(
+            (dp_size, 3, mr) if is_dp else (3, mr), jnp.int32, sharding=sp_in
+        )
+        pt_s = jax.ShapeDtypeStruct(
+            (dp_size, n_groups * max_reqs, 32) if is_dp else (n_groups * max_reqs, 32),
+            jnp.int32,
+            sharding=sp_in,
+        )
+        w_s = {
+            "emb": jax.ShapeDtypeStruct((tp, v_r, h), jnp.float32, sharding=sp_nr),
+            "lmw": jax.ShapeDtypeStruct((tp, h, v_r), jnp.bfloat16, sharding=sp_nr),
+            "fnorm": jax.ShapeDtypeStruct((tp, h), jnp.float32, sharding=sp_nr),
+            "wqkv": jax.ShapeDtypeStruct(
+                (tp, l_tot, h, qkv_w), jnp.bfloat16, sharding=sp_nr
+            ),
+            "wo": jax.ShapeDtypeStruct(
+                (tp, l_tot, nh * cfg.head_dim, h), jnp.bfloat16, sharding=sp_nr
+            ),
+            "smalls": jax.ShapeDtypeStruct(
+                (tp, l_tot, 9, h), jnp.float32, sharding=sp_nr
+            ),
+            "qk_norms": jax.ShapeDtypeStruct(
+                (tp, l_tot, 2, cfg.head_dim), jnp.float32, sharding=sp_nr
+            ),
+            "dense_up": jax.ShapeDtypeStruct(
+                (tp, l_dense, h, i_dense_r), jnp.bfloat16, sharding=sp_nr
+            ),
+            "dense_down": jax.ShapeDtypeStruct(
+                (tp, l_dense, i_dense_r, h), jnp.bfloat16, sharding=sp_nr
+            ),
+            "sh_up": jax.ShapeDtypeStruct(
+                (tp, l_moe, h, is_r), jnp.bfloat16, sharding=sp_nr
+            ),
+            "sh_down": jax.ShapeDtypeStruct(
+                (tp, l_moe, is_r, h), jnp.bfloat16, sharding=sp_nr
+            ),
+            "router_w": jax.ShapeDtypeStruct(
+                (tp, l_moe, h, cfg.num_experts), jnp.float32, sharding=sp_nr
+            ),
+            "router_bias": jax.ShapeDtypeStruct(
+                (tp, l_moe, cfg.num_experts), jnp.float32, sharding=sp_nr
+            ),
+            "expert_scale": jax.ShapeDtypeStruct(
+                (ep, l_moe, er, h), jnp.float32, sharding=sp_ep
+            ),
+            "e_up": jax.ShapeDtypeStruct(
+                (ep, l_moe, er, h, i_moe), jnp.float4_e2m1fn, sharding=sp_ep
+            ),
+            "e_down": jax.ShapeDtypeStruct(
+                (ep, l_moe, er, i_moe, h), jnp.float4_e2m1fn, sharding=sp_ep
+            ),
+            "e_up_s": jax.ShapeDtypeStruct(
+                (ep, l_moe, er, h // 32, 1, i_moe), jnp.float32, sharding=sp_ep
+            ),
+            "e_down_s": jax.ShapeDtypeStruct(
+                (ep, l_moe, er, i_moe // 32, 1, h), jnp.float32, sharding=sp_ep
+            ),
+        }
+        kv_s = tuple(
+            jax.ShapeDtypeStruct(
+                (dp_size * 64, 128, tp, 4, cfg.head_dim),
+                jnp.float8_e4m3fn,
+                sharding=sp_kv,
+            )
+            for _ in range(l_tot)
+        )
+        exp = jax.export.export(step, platforms=["tpu"])(ctrl_s, pt_s, w_s, kv_s)
         mlir = exp.mlir_module()
         assert "tpu_custom_call" in mlir
 
