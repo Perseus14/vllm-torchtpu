@@ -2120,10 +2120,11 @@ def test_bind_normalizes_device_index_none_to_zero() -> None:
     assert exc_info.value.result.code == "cache_layout_incompatible"
 
 
-def test_bind_declines_on_multiple_kv_groups_per_layer_type(
+def test_bind_hma_multi_group_mapping_and_unassigned_layer_decline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`bind()` must fail closed when SWA or global layers span >1 KV group."""
+    """`bind()` maps dense per-group HMA splits cleanly (ignoring draft groups)
+    and fails closed when target layers are missing or duplicated across groups."""
     cfg = _tiny_serving_cfg()
     ckpt = _build_ckpt(cfg, seed=41)
     stack, lm, vllm_cfg, _kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
@@ -2141,33 +2142,199 @@ def test_bind_declines_on_multiple_kv_groups_per_layer_type(
         )
         swa_all = [n for li, n in enumerate(layer_names) if cfg.is_local_layer(li)]
         gl_all = [n for li, n in enumerate(layer_names) if not cfg.is_local_layer(li)]
+
+        # Missing target layer or duplicate target layer fails closed at bind().
+        for bad_groups in (
+            [
+                SimpleNamespace(layer_names=[swa_all[0]]),
+                SimpleNamespace(layer_names=gl_all),
+            ],
+            [
+                SimpleNamespace(layer_names=swa_all),
+                SimpleNamespace(layer_names=[swa_all[0], *gl_all]),
+            ],
+        ):
+            runner_bad = _make_serving_runner(lm, vllm_cfg, cfg)
+            runner_bad.kv_cache_config = SimpleNamespace(kv_cache_groups=bad_groups)
+            drv_bad = driver_mod.ProgramDriver.maybe_create(runner_bad)
+            assert isinstance(drv_bad, driver_mod.ProgramDriver)
+            runner_bad._megakernel = drv_bad
+            drv_bad.bind_and_warmup(runner_bad)
+            assert isinstance(runner_bad._megakernel, driver_mod.DeclinedDriver)
+            assert runner_bad._megakernel.decline.code == "cache_layout_incompatible"
+
+        # Multi-group HMA split (with extra draft group) and 1 uniform group bind.
+        split_groups = [
+            SimpleNamespace(layer_names=[swa_all[0]]),
+            SimpleNamespace(layer_names=[gl_all[0]]),
+            SimpleNamespace(layer_names=swa_all[1:]),
+            SimpleNamespace(layer_names=gl_all[1:]),
+            SimpleNamespace(layer_names=["draft.layers.0.attention.attn"]),
+        ]
+        runner_split = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner_split.kv_cache_config = SimpleNamespace(kv_cache_groups=split_groups)
+        drv_split = _bind_driver(runner_split, monkeypatch)
+        assert drv_split._bound
+        assert drv_split.pool_layout_facts["num_pt_groups"] == len(layer_names)
+        assert drv_split.pool_layout_facts["layer_pt_group"] == (0, 1, 2, 3)
+
+        runner_uni = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner_uni.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=list(layer_names))]
+        )
+        drv_uni = _bind_driver(runner_uni, monkeypatch)
+        assert drv_uni._bound
+        assert drv_uni.pool_layout_facts["num_pt_groups"] == 1
+        assert drv_uni.pool_layout_facts["layer_pt_group"] == (0, 0, 0, 0)
+
+
+@torch.no_grad()
+def test_hma_multi_group_shared_pool_serving_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end stock-prefill -> kernel-decode parity when HMA splits SWA
+    layers across independent groups sharing one backing KV pool with distinct
+    per-group `block_tables` and mixed widths."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=53)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        # Share ONE backing KV pool across all 4 layers (mirroring HMA pool sharing)
+        # with enough disjoint physical pages for 3 KV groups.
+        shared_pool = torch.zeros(
+            (12, _PAGE_SIZE, 1, 4, cfg.head_dim), dtype=torch.float8_e4m3fn
+        )
+        for layer in lm.model.layers:
+            layer.attention.attn.kv_cache = [shared_pool]
+        kv_list[:] = [shared_pool]
+
+        swa_all = [n for li, n in enumerate(layer_names) if cfg.is_local_layer(li)]
+        gl_all = [n for li, n in enumerate(layer_names) if not cfg.is_local_layer(li)]
         runner = _make_serving_runner(lm, vllm_cfg, cfg)
         runner.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[
                 SimpleNamespace(layer_names=[swa_all[0]]),
-                SimpleNamespace(layer_names=swa_all[1:]),
+                SimpleNamespace(layer_names=[swa_all[1]]),
                 SimpleNamespace(layer_names=gl_all),
+                SimpleNamespace(layer_names=["draft.attn"]),
             ]
         )
-        drv = driver_mod.ProgramDriver.maybe_create(runner)
-        assert isinstance(drv, driver_mod.ProgramDriver)
-        runner._megakernel = drv
-        drv.bind_and_warmup(runner)
-        assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
-        assert runner._megakernel.decline.code == "multi_kv_group_unsupported"
+        drv = _bind_driver(runner, monkeypatch)
+        assert drv.pool_layout_facts["num_pt_groups"] == 3
+        assert drv.pool_layout_facts["num_kv_pools"] == 1
 
-        # 1 group for SWA + 1 group for GL binds cleanly; same via 1 uniform group.
-        for groups in (
-            [
-                SimpleNamespace(layer_names=swa_all),
-                SimpleNamespace(layer_names=gl_all),
-            ],
-            [SimpleNamespace(layer_names=list(layer_names))],
-        ):
-            runner2 = _make_serving_runner(lm, vllm_cfg, cfg)
-            runner2.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
-            drv2 = _bind_driver(runner2, monkeypatch)
-            assert drv2._bound
+        # Group 0 (l0 SWA): pages [1, 2] (width 2)
+        # Group 1 (l2 SWA): pages [5, 6] (width 2)
+        # Group 2 (l1, l3 GL): pages [3, 4, 0, 0] (width 4 — mixed width check!)
+        bt_swa_g0 = torch.tensor([[1, 2]], dtype=torch.int32)
+        bt_swa_g1 = torch.tensor([[5, 6]], dtype=torch.int32)
+        bt_gl_g2 = torch.tensor([[3, 4, 0, 0]], dtype=torch.int32)
+
+        def _hma_step_md(q_lens: list[int], pos: list[int]) -> dict[str, Any]:
+            return _make_step_md(
+                cfg,
+                layer_names,
+                q_lens,
+                pos,
+                bt_swa_g0,
+                bt_gl_g2,
+                per_layer_bt={swa_all[1]: bt_swa_g1},
+            )
+
+        # 1. Stock prefill 5 tokens.
+        _ACTIVE_FWD.attn_metadata = _hma_step_md([5], list(range(5)))
+        runner.input_batch.num_computed_tokens_cpu[0] = 0
+        runner.input_batch.num_prompt_tokens[0] = 5
+        runner.query_start_loc_np[:2] = [0, 5]
+        runner.positions_np[:5] = list(range(5))
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        lm(
+            torch.tensor([12, 45, 78, 199, 3], dtype=torch.long),
+            torch.arange(5, dtype=torch.int32),
+        )
+        kv_prefill = shared_pool.clone()
+
+        # 2. Stock reference decode for pos=5..6 (note page 0 holds pos=0..4,
+        # pos=5..6 write slots 5, 6 of physical pages 1 (l0), 5 (l2), 3 (gl)).
+        next_toks = [210, 88]
+        refs: list[tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]] = []
+        for step_i, tok in enumerate(next_toks):
+            p = 5 + step_i
+            _ACTIVE_FWD.attn_metadata = _hma_step_md([1], [p])
+            h_ref, aux_ref = lm(
+                torch.tensor([tok], dtype=torch.long),
+                torch.tensor([p], dtype=torch.int32),
+            )
+            refs.append(
+                (h_ref.clone(), [a.clone() for a in aux_ref], lm.compute_logits(h_ref))
+            )
+
+        shared_pool.copy_(kv_prefill)
+        pool_ptr = shared_pool.data_ptr()
+
+        # 3. Kernel decode on the exact same shared pool & disjoint per-group tables.
+        runner.input_batch.num_computed_tokens_cpu[0] = 5
+        for step_i, tok in enumerate(next_toks):
+            p = 5 + step_i
+            _ACTIVE_FWD.attn_metadata = _hma_step_md([1], [p])
+            runner.query_start_loc_np[:2] = [0, 1]
+            runner.positions_np[0] = p
+            hit, out = drv.try_forward(
+                runner,
+                StepContext(
+                    torch.tensor([tok], dtype=torch.int32),
+                    torch.tensor([p], dtype=torch.int32),
+                ),
+            )
+            assert hit
+            assert shared_pool.data_ptr() == pool_ptr
+            mk_h, mk_aux = out
+            ref_h, ref_aux, ref_lg = refs[step_i]
+            rel_h = float(
+                torch.norm(mk_h.float() - ref_h.float())
+                / (torch.norm(ref_h.float()) + 1e-8)
+            )
+            assert rel_h < 0.03, f"hma pos={p} hidden rel={rel_h:.5f}"
+            for ai, (ma, ra) in enumerate(zip(mk_aux, ref_aux, strict=True)):
+                rel_a = float(
+                    torch.norm(ma.float() - ra.float())
+                    / (torch.norm(ra.float()) + 1e-8)
+                )
+                assert rel_a < 0.03, f"hma pos={p} aux[{ai}] rel={rel_a:.5f}"
+            mk_lg = lm.compute_logits(mk_h)
+            assert int(torch.argmax(mk_lg[0])) == int(torch.argmax(ref_lg[0]))
+
+        # Unused page 0 must remain untouched while group pages 1, 3, 5 were updated.
+        assert torch.equal(shared_pool[0], torch.zeros_like(shared_pool[0]))
+        for pg in (1, 3, 5):
+            assert bool(torch.any(shared_pool[pg, 5:7] != 0))
+
+        # 4. Intra-group disagreement (gl_all[1] mismatched) still fails closed.
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg,
+            layer_names,
+            [1],
+            [7],
+            bt_swa_g0,
+            bt_gl_g2,
+            per_layer_bt={
+                swa_all[1]: bt_swa_g1,
+                gl_all[1]: torch.tensor([[9, 10, 0, 0]], dtype=torch.int32),
+            },
+        )
+        runner.query_start_loc_np[:2] = [0, 1]
+        runner.positions_np[0] = 7
+        hit_bad, _ = drv.try_forward(
+            runner,
+            StepContext(
+                torch.tensor([17], dtype=torch.int32),
+                torch.tensor([7], dtype=torch.int32),
+            ),
+        )
+        assert not hit_bad
+        assert drv.step_mix_tracker.counts.get("stock_multi_kv_group", 0) == 1
 
 
 @torch.no_grad()
