@@ -1083,6 +1083,12 @@ class _BoundErgoAllReduce:
         n_sh_chunks = mr // row_chunk
         chunks_per_dp = mr // rt_chunk
         sub_per_blk = rt_chunk // mr if rt_chunk > mr else 1
+        unaligned_mr = mr > rt_chunk and mr % rt_chunk != 0
+        if unaligned_mr and (rt_chunk % row_chunk != 0 or mr % row_chunk != 0):
+            raise ValueError(
+                f"unaligned mr={mr} requires rt_chunk={rt_chunk} and mr divisible by "
+                f"row_chunk={row_chunk}"
+            )
         n_tot_chunks = n_rt_chunks + (n_sh_chunks if has_sh else 0)
 
         def _write_z_blk(ci: Any, blk_z: jax.Array) -> None:
@@ -1090,6 +1096,14 @@ class _BoundErgoAllReduce:
                 d_base = ci * sub_per_blk
                 for s_i in range(sub_per_blk):
                     z_out_ref.at[d_base + s_i][...] = blk_z[s_i * mr : (s_i + 1) * mr]
+            elif unaligned_mr:
+                for h_i in range(rt_chunk // row_chunk):
+                    g_row = ci * rt_chunk + h_i * row_chunk
+                    d_i = g_row // mr
+                    sub_off = pl.multiple_of(g_row % mr, row_chunk)
+                    z_out_ref.at[d_i, pl.ds(sub_off, row_chunk)][...] = blk_z[
+                        h_i * row_chunk : (h_i + 1) * row_chunk
+                    ]
             elif chunks_per_dp == 1:
                 z_out_ref.at[ci][...] = blk_z
             else:
@@ -1299,15 +1313,18 @@ class _BoundErgoAllReduce:
                 f"reduce_scatter rows={orig_r} exceeds slot orig_rows={sp.orig_rows}"
             )
         col_perm: tuple[int, ...] | None = None
-        if (
-            match_slot is not None
-            and sp.mode == "hier_group8"
-            and sp.group_size == 8
-            and self.parent.slot_specs[match_slot].mode == "hier6"
-        ):
-            # Align rank-to-column ownership with slot `match_slot`'s `hier6`
-            # `all_gather`: rank `me` owns `(me % 2) * 4 + (me // 2)`.
-            col_perm = tuple((j % 2) * 4 + (j // 2) for j in range(8))
+        if match_slot is not None:
+            match_mode = self.parent.slot_specs[match_slot].mode
+            if match_mode == "hier6" and sp.mode != "flat":
+                if sp.mode in ("hier_group8", "rsag") and sp.tp == 8:
+                    # Align rank-to-column ownership with slot `match_slot`'s `hier6`
+                    # `all_gather`: rank `me` owns `(me % 2) * 4 + (me // 2)`.
+                    col_perm = tuple((j % 2) * 4 + (j // 2) for j in range(8))
+                elif sp.mode != "hier6":
+                    raise ValueError(
+                        f"reduce_scatter on slot {slot} mode={sp.mode!r} "
+                        f"(tp={sp.tp}) cannot match hier6 layout on slot {match_slot}"
+                    )
         val = self._pack_val(sp, x)
         self._wait_prev_slot_sends(sp, first, prev_rs_only=prev_rs_only)
         rs_loc = self._reduce_scatter_stage(

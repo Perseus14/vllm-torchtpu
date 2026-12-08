@@ -1220,7 +1220,7 @@ def _inproc_tp8_collectives_and_skip_comm() -> None:
 
 
 def _inproc_tp8_split_rs_zrs_ag_races() -> None:
-    """Verify TP8 split `hier6` routed-RS + `hier_group8` `slot=1` RS."""
+    """Verify TP8 split `hier6` routed-RS + `slot=1` RS across aligned & `mr=24`."""
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -1228,148 +1228,176 @@ def _inproc_tp8_split_rs_zrs_ag_races() -> None:
 
     from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 
-    tp, dp_size, r_tok, mr, row_chunk, h = 8, 4, 4, 8, 8, 1024
-    rs_rows = dp_size * mr
-    ar_engine = ErgoAllReduce(
-        tp=tp,
-        comm_mode="auto",
-        slot0_rows=2 * r_tok,
-        slot1_rows=r_tok,
-        h=h,
-        slot0_rs_rows=rs_rows,
-        slot1_allow_fold=False,
-    )
-    sp0 = ar_engine.slot_specs[0]
-    sp1 = ar_engine.slot_specs[1]
-    assert sp0.mode == "hier6"
-    assert sp0.rs_rows == rs_rows
-    assert sp1.mode == "hier_group8"
-    assert sp1.fold_factor == 1
-    assert sp1.cw == sp0.zw == h // tp
     mesh = make_ergo_tp_mesh(jax.devices("cpu"))
     sp_tp = jax.sharding.NamedSharding(mesh, P("tp"))
-    rng = np.random.default_rng(79)
-    emb_np = rng.normal(0.0, 0.25, (tp, 2 * r_tok, h)).astype(np.float32)
-    attn_np = rng.normal(0.0, 0.25, (tp, r_tok, h)).astype(np.float32)
-    rt_np = rng.normal(0.0, 0.25, (tp, dp_size * mr, h)).astype(np.float32)
-    sh_np = rng.normal(0.0, 0.25, (tp, r_tok, h)).astype(np.float32)
 
-    scr_specs = [
-        ("z_out", pltpu.VMEM((dp_size, mr, sp0.zw), jnp.bfloat16)),
-        *ar_engine.scratch_specs(),
-    ]
-    scr_names = [n for n, _ in scr_specs]
-    scr_shapes = [s for _, s in scr_specs]
-    interp = pltpu.InterpretParams(detect_races=True)
+    def _run_split_case(r_tok: int, mr: int, row_chunk: int, seed: int) -> None:
+        tp, dp_size, h = 8, 4, 1024
+        rs_rows = dp_size * mr
+        ar_engine = ErgoAllReduce(
+            tp=tp,
+            comm_mode="auto",
+            slot0_rows=2 * r_tok,
+            slot1_rows=r_tok,
+            h=h,
+            slot0_rs_rows=rs_rows,
+            slot1_allow_fold=False,
+        )
+        sp0 = ar_engine.slot_specs[0]
+        sp1 = ar_engine.slot_specs[1]
+        assert sp0.mode == "hier6"
+        assert sp0.rs_rows == rs_rows
+        assert sp1.mode == "hier_group8"
+        assert sp1.fold_factor == 1
+        assert sp1.cw == sp0.zw == h // tp
+        rng = np.random.default_rng(seed)
+        emb_np = rng.normal(0.0, 0.25, (tp, 2 * r_tok, h)).astype(np.float32)
+        attn_np = rng.normal(0.0, 0.25, (tp, r_tok, h)).astype(np.float32)
+        rt_np = rng.normal(0.0, 0.25, (tp, dp_size * mr, h)).astype(np.float32)
+        sh_np = rng.normal(0.0, 0.25, (tp, r_tok, h)).astype(np.float32)
 
-    def _body(emb_ref, att_ref, rt_ref, sh_ref, o_emb, o_ag0, o_ag1, *scr_refs):
-        scr = dict(zip(scr_names, scr_refs))
-        me = lax.axis_index("tp")
-        barrier = pltpu.get_barrier_semaphore()
-        for off in range(1, tp):
-            pl.semaphore_signal(
-                barrier,
-                1,
-                device_id=(me ^ off,),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        pl.semaphore_wait(barrier, tp - 1)
-        ar = ar_engine.bind(scr, me)
-        o_emb[...] = ar.allreduce(0, emb_ref[...], jnp.bool_(True))
+        scr_specs = [
+            ("z_out", pltpu.VMEM((dp_size, mr, sp0.zw), jnp.bfloat16)),
+            *ar_engine.scratch_specs(),
+        ]
+        scr_names = [n for n, _ in scr_specs]
+        scr_shapes = [s for _, s in scr_specs]
+        interp = pltpu.InterpretParams(detect_races=True)
 
-        def _step(si: Any, carry: tuple[Any, Any]) -> tuple[Any, Any]:
-            _ = ar.allreduce(1, att_ref[...], si == 0, prev_rs_only=(si > 0))
-            sh_half0 = jnp.zeros((r_tok, h // 2), jnp.bfloat16)
-            sh_half1 = jnp.zeros((r_tok, h // 2), jnp.bfloat16)
+        def _body(emb_ref, att_ref, rt_ref, sh_ref, o_emb, o_ag0, o_ag1, *scr_refs):
+            scr = dict(zip(scr_names, scr_refs))
+            me = lax.axis_index("tp")
+            barrier = pltpu.get_barrier_semaphore()
+            for off in range(1, tp):
+                pl.semaphore_signal(
+                    barrier,
+                    1,
+                    device_id=(me ^ off,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, tp - 1)
+            ar = ar_engine.bind(scr, me)
+            o_emb[...] = ar.allreduce(0, emb_ref[...], jnp.bool_(True))
 
-            def _cb0() -> None:
-                nonlocal sh_half0
-                sh_half0 = sh_ref[:, : h // 2].astype(jnp.bfloat16)
+            def _step(si: Any, carry: tuple[Any, Any]) -> tuple[Any, Any]:
+                _ = ar.allreduce(1, att_ref[...], si == 0, prev_rs_only=(si > 0))
+                sh_half0 = jnp.zeros((r_tok, h // 2), jnp.bfloat16)
+                sh_half1 = jnp.zeros((r_tok, h // 2), jnp.bfloat16)
 
-            def _cb1() -> None:
-                nonlocal sh_half1
-                sh_half1 = sh_ref[:, h // 2 :].astype(jnp.bfloat16)
+                def _cb0() -> None:
+                    nonlocal sh_half0
+                    sh_half0 = sh_ref[:, : h // 2].astype(jnp.bfloat16)
 
-            out_none = ar.reduce_scatter_to_zrs(
+                def _cb1() -> None:
+                    nonlocal sh_half1
+                    sh_half1 = sh_ref[:, h // 2 :].astype(jnp.bfloat16)
+
+                out_none = ar.reduce_scatter_to_zrs(
+                    0,
+                    rt_ref,
+                    None,
+                    scr["z_out"],
+                    dp_size=dp_size,
+                    mr=mr,
+                    row_chunk=row_chunk,
+                    prev_rs_full=(si > 0),
+                    on_r0_start=_cb0,
+                    on_r1_start=_cb1,
+                )
+                assert out_none is None
+                sh_in = jnp.concatenate([sh_half0, sh_half1], axis=1)
+                sh_loc = ar.reduce_scatter(
+                    1, sh_in, match_slot=0, out_dtype=jnp.bfloat16
+                )
+                # Sample dp=1 on si=0 and dp=3 (last DP slice) on si=1.
+                rt_d = lax.cond(
+                    si == 0,
+                    lambda: scr["z_out"][1][:r_tok],
+                    lambda: scr["z_out"][3][:r_tok],
+                )
+                ag = ar.all_gather(
+                    0, jnp.concatenate([rt_d, sh_loc], axis=0), out_dtype=jnp.bfloat16
+                ).astype(jnp.float32)
+                return (
+                    jnp.where(si == 0, ag, carry[0]),
+                    jnp.where(si == 1, ag, carry[1]),
+                )
+
+            ag0, ag1 = lax.fori_loop(
                 0,
-                rt_ref,
-                None,
-                scr["z_out"],
-                dp_size=dp_size,
-                mr=mr,
-                row_chunk=row_chunk,
-                prev_rs_full=(si > 0),
-                on_r0_start=_cb0,
-                on_r1_start=_cb1,
+                2,
+                _step,
+                (
+                    jnp.zeros((2 * r_tok, h), jnp.float32),
+                    jnp.zeros((2 * r_tok, h), jnp.float32),
+                ),
             )
-            assert out_none is None
-            sh_in = jnp.concatenate([sh_half0, sh_half1], axis=1)
-            sh_loc = ar.reduce_scatter(1, sh_in, match_slot=0, out_dtype=jnp.bfloat16)
-            rt_d1 = scr["z_out"][1][:r_tok]
-            ag = ar.all_gather(
-                0, jnp.concatenate([rt_d1, sh_loc], axis=0), out_dtype=jnp.bfloat16
-            ).astype(jnp.float32)
-            return jnp.where(si == 0, ag, carry[0]), jnp.where(si == 1, ag, carry[1])
+            o_ag0[...] = ag0
+            o_ag1[...] = ag1
+            ar.drain_sends(rs_full_slots={0}, rs_only_slots={1})
 
-        ag0, ag1 = lax.fori_loop(
-            0,
-            2,
-            _step,
-            (
-                jnp.zeros((2 * r_tok, h), jnp.float32),
-                jnp.zeros((2 * r_tok, h), jnp.float32),
-            ),
-        )
-        o_ag0[...] = ag0
-        o_ag1[...] = ag1
-        ar.drain_sends(rs_full_slots={0}, rs_only_slots={1})
+        def _per_rank(a_e, a_a, a_r, a_s):
+            call = pl.pallas_call(
+                _body,
+                out_shape=(
+                    jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
+                    jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
+                    jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
+                ),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(4)],
+                out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(3)],
+                scratch_shapes=scr_shapes,
+                compiler_params=pltpu.CompilerParams(collective_id=0),
+                interpret=interp,
+            )
+            r0, r1, r2 = call(a_e[0], a_a[0], a_r[0], a_s[0])
+            return r0[None], r1[None], r2[None]
 
-    def _per_rank(a_e, a_a, a_r, a_s):
-        call = pl.pallas_call(
-            _body,
-            out_shape=(
-                jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
-                jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
-                jax.ShapeDtypeStruct((2 * r_tok, h), jnp.float32),
-            ),
-            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(4)],
-            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(3)],
-            scratch_shapes=scr_shapes,
-            compiler_params=pltpu.CompilerParams(collective_id=0),
-            interpret=interp,
+        fn = jax.jit(
+            jax.shard_map(
+                _per_rank,
+                mesh=mesh,
+                in_specs=(P("tp"), P("tp"), P("tp"), P("tp")),
+                out_specs=(P("tp"), P("tp"), P("tp")),
+                check_vma=False,
+            )
         )
-        r0, r1, r2 = call(a_e[0], a_a[0], a_r[0], a_s[0])
-        return r0[None], r1[None], r2[None]
+        o_e, o_0, o_1 = fn(
+            jax.device_put(jnp.asarray(emb_np), sp_tp),
+            jax.device_put(jnp.asarray(attn_np), sp_tp),
+            jax.device_put(jnp.asarray(rt_np), sp_tp),
+            jax.device_put(jnp.asarray(sh_np), sp_tp),
+        )
+        jax.block_until_ready((o_e, o_0, o_1))
+        assert ipc.races is not None and not ipc.races.races_found
+        ref_emb = np.sum(emb_np.astype(np.float32), axis=0)
+        ref_ag0 = np.concatenate(
+            [
+                np.sum(rt_np[:, mr : mr + r_tok, :], axis=0),
+                np.sum(sh_np, axis=0),
+            ],
+            axis=0,
+        )
+        ref_ag1 = np.concatenate(
+            [
+                np.sum(rt_np[:, 3 * mr : 3 * mr + r_tok, :], axis=0),
+                np.sum(sh_np, axis=0),
+            ],
+            axis=0,
+        )
+        for r in range(tp):
+            np.testing.assert_allclose(
+                np.asarray(o_e[r]), ref_emb, atol=0.05, rtol=0.02
+            )
+            np.testing.assert_allclose(
+                np.asarray(o_0[r]), ref_ag0, atol=0.05, rtol=0.02
+            )
+            np.testing.assert_allclose(
+                np.asarray(o_1[r]), ref_ag1, atol=0.05, rtol=0.02
+            )
 
-    fn = jax.jit(
-        jax.shard_map(
-            _per_rank,
-            mesh=mesh,
-            in_specs=(P("tp"), P("tp"), P("tp"), P("tp")),
-            out_specs=(P("tp"), P("tp"), P("tp")),
-            check_vma=False,
-        )
-    )
-    o_e, o_0, o_1 = fn(
-        jax.device_put(jnp.asarray(emb_np), sp_tp),
-        jax.device_put(jnp.asarray(attn_np), sp_tp),
-        jax.device_put(jnp.asarray(rt_np), sp_tp),
-        jax.device_put(jnp.asarray(sh_np), sp_tp),
-    )
-    jax.block_until_ready((o_e, o_0, o_1))
-    assert ipc.races is not None and not ipc.races.races_found
-    ref_emb = np.sum(emb_np.astype(np.float32), axis=0)
-    ref_ag = np.concatenate(
-        [
-            np.sum(rt_np[:, mr : mr + r_tok, :], axis=0),
-            np.sum(sh_np, axis=0),
-        ],
-        axis=0,
-    )
-    for r in range(tp):
-        np.testing.assert_allclose(np.asarray(o_e[r]), ref_emb, atol=0.05, rtol=0.02)
-        np.testing.assert_allclose(np.asarray(o_0[r]), ref_ag, atol=0.05, rtol=0.02)
-        np.testing.assert_allclose(np.asarray(o_1[r]), ref_ag, atol=0.05, rtol=0.02)
+    _run_split_case(4, 8, 8, 79)
+    _run_split_case(24, 24, 8, 83)
 
 
 def _inproc_tp32_collectives_z_rsag_and_races() -> None:
