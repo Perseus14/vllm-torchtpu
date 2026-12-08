@@ -423,8 +423,23 @@ def make_ergo_decode_step(
         is_dp_layout and dp_size > 1 and tp >= 2 and tp % 2 == 0 and h % 256 == 0
     )
     h2 = (h // 2) if use_half_zg else h
+    use_split_sh_rs = (
+        is_dp_layout
+        and l_moe > 0
+        and not skip_comm
+        and tp > 1
+        and not ErgoAllReduce.is_flat_mode(
+            tp=tp, h=h, hier=hier, rsag=rsag, comm_mode=comm_mode
+        )
+    )
     slot0_rs_rows = (
-        ((dp_size + 1) * mr) if (is_dp_layout and not skip_comm and tp > 1) else None
+        (dp_size * mr)
+        if use_split_sh_rs
+        else (
+            ((dp_size + 1) * mr)
+            if (is_dp_layout and not skip_comm and tp > 1)
+            else None
+        )
     )
 
     ar_chunk_rows = ErgoAllReduce.default_chunk_rows(
@@ -447,8 +462,10 @@ def make_ergo_decode_step(
         h=h,
         chunk_rows=ar_chunk_rows,
         slot0_rs_rows=slot0_rs_rows,
+        slot1_allow_fold=not use_split_sh_rs,
     )
     s0_spec = ar_engine.slot_specs[0]
+    assert (not use_split_sh_rs) or (s0_spec.mode != "flat")
     zw = h if (skip_comm or s0_spec.mode == "flat") else s0_spec.zw
 
     # Tile dimensions dividing their respective matrices.
@@ -1290,6 +1307,7 @@ def make_ergo_decode_step(
             is_local: bool,
             first_attn: Any,
             on_ar_start: Callable[[], None] | None = None,
+            prev_ar_rs_only: Any = False,
         ) -> None:
             sm_slot = scr["smalls"][slot]
             qk_slot = scr["qkn"][slot]
@@ -1666,6 +1684,7 @@ def make_ergo_decode_step(
                 1,
                 scr["x_work"][:r_tok],
                 first_attn,
+                prev_rs_only=prev_ar_rs_only,
                 on_r0_start=on_ar_start,
                 out_dtype=BF16,
             )
@@ -1913,7 +1932,57 @@ def make_ergo_decode_step(
                 )
                 topk_w = round_bf16(topk_w)
 
-            # 1b. Layout D topk Z-gather (Wait only 8 KiB topk before hits_2d/priming).
+            def _run_sh_up() -> None:
+                sh_h = _tiled_gemm_k(
+                    scr["x_work"],
+                    w["sh_up"],
+                    mi,
+                    shu_w_ref,
+                    h,
+                    is_r,
+                    ck_shu,
+                    scr["shu_sem"],
+                    preloaded=min(2, h // ck_shu),
+                )
+                scr["mid_sh"][...] = _relu2_bf16(sh_h)
+
+            n_shd_chunks = h // cn_shd
+            n_shd_mid = max(1, n_shd_chunks // 2)
+
+            def _run_sh_down_range(nc_lo: int, nc_hi: int) -> None:
+                # `ck_shd == is_r` always (`k_chunks == 1`), so `step_idx == nc`.
+                for nc in range(nc_lo, nc_hi):
+                    s = nc % 2
+                    pltpu.make_async_copy(
+                        w["sh_down"].at[
+                            mi, pl.ds(0, ck_shd), pl.ds(nc * cn_shd, cn_shd)
+                        ],
+                        shd_w_ref.at[s],
+                        scr["shd_sem"].at[s],
+                    ).wait()
+                    acc_n = jnp.dot(
+                        scr["mid_sh"][...],
+                        shd_w_ref[s],
+                        preferred_element_type=F32,
+                    )
+                    nxt = nc + 2
+                    if nxt < n_shd_chunks:
+                        pltpu.make_async_copy(
+                            w["sh_down"].at[
+                                mi, pl.ds(0, ck_shd), pl.ds(nxt * cn_shd, cn_shd)
+                            ],
+                            shd_w_ref.at[s],
+                            scr["shd_sem"].at[s],
+                        ).start()
+                    if n_shd_chunks == 1:
+                        scr["sh_part"][...] = acc_n.astype(BF16)
+                    else:
+                        scr["sh_part"][:, nc * cn_shd : (nc + 1) * cn_shd] = (
+                            acc_n.astype(BF16)
+                        )
+
+            # 1b. Layout D topk Z-gather overlapped with sh_up (+ remaining zg_x);
+            #     wait zg_tk + zg_x before hits_2d so zg_d2d hides behind priming.
             if is_dp_layout:
                 assert dp_idx is not None
 
@@ -1942,13 +2011,20 @@ def make_ergo_decode_step(
                         for d_i in range(dp_size):
                             scr["z_g_tk_recv"][d_i] = zero_tk
                         scr["z_g_tk_recv"][dp_idx] = tk_pad
+                    _run_sh_up()
                 else:
                     scr["z_g_tk_recv"][dp_idx] = tk_pad
                     zg_tk = _zg_tk_descs()
                     for d in zg_tk:
                         d.start()
+                    _run_sh_up()
                     for d in zg_tk:
                         d.wait_recv()
+                    for d in _zg_x_descs():
+                        d.wait_recv()
+                    if use_half_zg:
+                        for d in _zg_d2d_descs():
+                            d.start()
                 tk_all = jnp.concatenate(
                     [scr["z_g_tk_recv"][d_i] for d_i in range(dp_size)], axis=0
                 )
@@ -2162,44 +2238,16 @@ def make_ergo_decode_step(
 
                 lax.fori_loop(0, nbe, _prime_step, None)
 
-            # 3. Shared expert (TP-sharded).
-            sh_h = _tiled_gemm_k(
-                scr["x_work"],
-                w["sh_up"],
-                mi,
-                shu_w_ref,
-                h,
-                is_r,
-                ck_shu,
-                scr["shu_sem"],
-                preloaded=min(2, h // ck_shu),
-            )
-            scr["mid_sh"][...] = _relu2_bf16(sh_h)
-            _tiled_gemm_kn(
-                scr["mid_sh"][...],
-                w["sh_down"],
-                mi,
-                shd_w_ref,
-                is_r,
-                h,
-                ck_shd,
-                cn_shd,
-                scr["shd_sem"],
-                preloaded=min(2, h // cn_shd),
-                out_ref=scr["sh_part"],
-                out_dtype=BF16,
-            )
-
-            # Finish Z-gather of x_work and D2D half-swap right before routed experts.
-            if is_dp_layout and dp_size > 1 and not skip_comm:
-                for d in _zg_x_descs():
-                    d.wait_recv()
-                if use_half_zg:
-                    d2d_descs = _zg_d2d_descs()
-                    for d in d2d_descs:
-                        d.start()
-                    for d in d2d_descs:
+            # 3. For layout='tp', run shared expert before routed experts to hide
+            #    e0 priming. For layout='dp4', sh_up already overlapped zg_tk/zg_x
+            #    and sh_down runs inside Host-RS; only drain zg_d2d here.
+            if is_dp_layout:
+                if dp_size > 1 and not skip_comm and use_half_zg:
+                    for d in _zg_d2d_descs():
                         d.wait_recv()
+            else:
+                _run_sh_up()
+                _run_sh_down_range(0, n_shd_chunks)
 
             # 4. Active EP-local routed experts with continuous ring prefetch.
             scr["routed_acc"][...] = jnp.zeros((mr_e, h), F32)
@@ -2896,30 +2944,68 @@ def make_ergo_decode_step(
                         for d in _zrs_descs():
                             d.wait_send()
 
-                sh_loc = ar.reduce_scatter_to_zrs(
-                    0,
-                    scr["routed_acc"],
-                    scr["sh_part"],
-                    scr["z_rs_send"],
-                    dp_size=dp_size,
-                    mr=mr,
-                    row_chunk=row_chunk,
-                    prev_rs_full=(mi > 0),
-                    on_r0_start=_on_moe_ar,
-                )
-                if dp_size == 1:
-                    routed_loc = scr["z_rs_send"][dp_idx]
-                else:
+                def _zrs_start() -> list[Any]:
+                    if dp_size == 1:
+                        return []
                     scr["z_rs_recv"][dp_idx] = scr["z_rs_send"][dp_idx]
-                    zrs_descs = _zrs_descs()
-                    for d in zrs_descs:
+                    descs = _zrs_descs()
+                    for d in descs:
                         d.start()
-                    for d in zrs_descs:
+                    return descs
+
+                def _zrs_finish(descs: list[Any]) -> jax.Array:
+                    if dp_size == 1:
+                        return scr["z_rs_send"][dp_idx]
+                    for d in descs:
                         d.wait_recv()
                     acc_rt = scr["z_rs_recv"][0].astype(F32)
                     for d_i in range(1, dp_size):
                         acc_rt = acc_rt + scr["z_rs_recv"][d_i].astype(F32)
-                    routed_loc = acc_rt.astype(BF16)
+                    return acc_rt.astype(BF16)
+
+                if use_split_sh_rs:
+                    ar.reduce_scatter_to_zrs(
+                        0,
+                        scr["routed_acc"],
+                        None,
+                        scr["z_rs_send"],
+                        dp_size=dp_size,
+                        mr=mr,
+                        row_chunk=row_chunk,
+                        prev_rs_full=(mi > 0),
+                        on_r0_start=lambda: _run_sh_down_range(0, n_shd_mid),
+                        on_r1_start=(
+                            (lambda: _run_sh_down_range(n_shd_mid, n_shd_chunks))
+                            if n_shd_mid < n_shd_chunks
+                            else None
+                        ),
+                    )
+                    zrs_descs = _zrs_start()
+                    sh_loc = ar.reduce_scatter(
+                        1,
+                        scr["sh_part"][:r_tok],
+                        match_slot=0,
+                        on_r0_start=_on_moe_ar,
+                        out_dtype=BF16,
+                    )
+                    routed_loc = _zrs_finish(zrs_descs)
+                else:
+                    # flat (or tp<=1) has no all_gather(0) barrier, so pack
+                    # sh_part with routed_acc on slot 0 instead of using slot 1.
+                    _run_sh_down_range(0, n_shd_chunks)
+                    sh_loc = ar.reduce_scatter_to_zrs(
+                        0,
+                        scr["routed_acc"],
+                        scr["sh_part"],
+                        scr["z_rs_send"],
+                        dp_size=dp_size,
+                        mr=mr,
+                        row_chunk=row_chunk,
+                        prev_rs_full=(mi > 0),
+                        on_r0_start=_on_moe_ar,
+                    )
+                    assert sh_loc is not None
+                    routed_loc = _zrs_finish(_zrs_start())
                 comb_sum = ar.all_gather(
                     0,
                     jnp.concatenate([routed_loc[:r_tok], sh_loc[:r_tok]], axis=0),
@@ -2928,6 +3014,7 @@ def make_ergo_decode_step(
             else:
                 if is_dp_layout:
                     assert dp_idx is not None
+                    _run_sh_down_range(0, n_shd_chunks)
 
                     def _copy_dp_routed(ci: Any, _: Any) -> None:
                         r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
@@ -3034,14 +3121,19 @@ def make_ergo_decode_step(
 
             is_gl = lax.rem(li + 1, global_every) == 0
             first_att = (li == 0) if l_dense == 0 else jnp.bool_(False)
+            prev_s1_rs_only = (li > l_dense) if use_split_sh_rs else False
 
             def _on_att_ar() -> None:
                 _prefetch_moe_entry(li - l_dense, slot)
 
             jax.lax.cond(
                 is_gl,
-                lambda: _run_attention(li, slot, False, first_att, _on_att_ar),
-                lambda: _run_attention(li, slot, True, first_att, _on_att_ar),
+                lambda: _run_attention(
+                    li, slot, False, first_att, _on_att_ar, prev_s1_rs_only
+                ),
+                lambda: _run_attention(
+                    li, slot, True, first_att, _on_att_ar, prev_s1_rs_only
+                ),
             )
             _run_moe_ffn(li - l_dense, slot)
             for ai, target_l in enumerate(cfg.aux_layers):
@@ -3078,7 +3170,8 @@ def make_ergo_decode_step(
         ar.drain_sends(
             rs_full_slots={0}
             if (is_dp_layout and l_moe > 0 and not skip_comm and tp > 1)
-            else None
+            else None,
+            rs_only_slots={1} if use_split_sh_rs else None,
         )
 
         # Final RMSNorm + LM Head + greedy argmax across vocab shards.

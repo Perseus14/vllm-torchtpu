@@ -182,6 +182,7 @@ def make_slot_spec(
     h: int,
     mode: str,
     rs_rows: int = 0,
+    allow_fold: bool = True,
 ) -> SlotCommSpec:
     """Build `SlotCommSpec` with per-slot mode selection and live-row packing."""
     if rs_rows < 0:
@@ -239,7 +240,7 @@ def make_slot_spec(
         eff_mode = mode
 
     def _shape_for_mode(align: int) -> tuple[int, int, int, bool]:
-        if rs_rows > 0:
+        if rs_rows > 0 or not allow_fold:
             er_val = round_up(rows, 8)
             return er_val, h, 1, er_val != rows
         return _choose_fold_shape(rows, h, align)
@@ -374,6 +375,29 @@ class ErgoAllReduce:
     """
 
     @staticmethod
+    def is_flat_mode(
+        *,
+        tp: int,
+        h: int,
+        hier: int | None = None,
+        rsag: bool = False,
+        comm_mode: str = "auto",
+    ) -> bool:
+        """Return True if slot 0 resolves to `flat` (no `all_gather` barrier)."""
+        if tp <= 1:
+            return True
+        resolved = resolve_comm_mode(tp, h, hier, rsag, comm_mode)
+        if resolved == "flat":
+            return True
+        if resolved == "auto":
+            if tp in (8, 16, 32):
+                group_align = min(8, tp) * 128
+                hier6_align = (8 if tp <= 16 else tp) * 128
+                return h % group_align != 0 and h % hier6_align != 0
+            return h % (tp * 128) != 0
+        return False
+
+    @staticmethod
     def default_chunk_rows(
         *,
         tp: int,
@@ -409,6 +433,7 @@ class ErgoAllReduce:
         h: int,
         chunk_rows: int | None = None,
         slot0_rs_rows: int | None = None,
+        slot1_allow_fold: bool = True,
     ):
         self.tp = tp
         self.skip_comm = bool(skip_comm)
@@ -451,7 +476,14 @@ class ErgoAllReduce:
             mode=s0_mode,
             rs_rows=slot0_rs_rows or 0,
         )
-        s1 = make_slot_spec(slot=1, tp=tp, rows=s1_rows, h=h, mode=s1_mode)
+        s1 = make_slot_spec(
+            slot=1,
+            tp=tp,
+            rows=s1_rows,
+            h=h,
+            mode=s1_mode,
+            allow_fold=slot1_allow_fold,
+        )
         for sp_chk, max_r in ((s0, slot0_rows), (s1, slot1_rows)):
             if sp_chk.orig_rows < max_r and sp_chk.tp > 1 and not self.skip_comm:
                 if max_r % sp_chk.orig_rows != 0:
@@ -730,12 +762,43 @@ class _BoundErgoAllReduce:
             for off in range(1, sp.tp)
         ]
 
-    def _wait_sends_slot(self, sp: SlotCommSpec, *, rs_full: bool = False) -> None:
+    @staticmethod
+    def _rs_end_round(sp: SlotCommSpec) -> int:
+        if sp.n_hosts != 1:
+            raise ValueError(
+                "RS-only collective requires single-host tp<=8, "
+                f"got n_hosts={sp.n_hosts}"
+            )
+        if sp.mode == "hier6":
+            return 2
+        return 1
+
+    def _wait_sends_slot(
+        self, sp: SlotCommSpec, *, rs_full: bool = False, rs_only: bool = False
+    ) -> None:
         if sp.tp <= 1 or self.parent.skip_comm:
             return
-        for rnd_i in range(sp.n_rounds):
+        n_rnds = self._rs_end_round(sp) if rs_only else sp.n_rounds
+        for rnd_i in range(n_rnds):
             for d in self._slot_descs(sp, rnd_i, rs_full=rs_full):
                 d.wait_send()
+
+    def _wait_prev_slot_sends(
+        self, sp: SlotCommSpec, first: Any, *, prev_rs_only: Any = False
+    ) -> None:
+        if sp.tp <= 1 or self.parent.skip_comm:
+            return
+
+        @pl.when(jnp.logical_not(first))
+        def _wait_prev():
+            if isinstance(prev_rs_only, bool):
+                self._wait_sends_slot(sp, rs_only=prev_rs_only)
+            else:
+                lax.cond(
+                    prev_rs_only,
+                    lambda: self._wait_sends_slot(sp, rs_only=True),
+                    lambda: self._wait_sends_slot(sp, rs_only=False),
+                )
 
     def _pack_val(self, sp: SlotCommSpec, x: jax.Array) -> jax.Array:
         if sp.fold_factor > 1:
@@ -759,35 +822,29 @@ class _BoundErgoAllReduce:
             return tot[: sp.orig_rows]
         return tot
 
-    def _allreduce_chunk(
+    def _reduce_scatter_stage(
         self,
         sp: SlotCommSpec,
-        x: jax.Array,
-        first: Any,
+        val: jax.Array,
         *,
         on_r0_start: Callable[[], None] | None = None,
-        out_dtype: Any = F32,
+        on_r1_start: Callable[[], None] | None = None,
+        col_perm: tuple[int, ...] | None = None,
     ) -> jax.Array:
-        """All-reduce a single `sp.orig_rows`-tall slice `x` on `sp.slot`."""
-        val = self._pack_val(sp, x)
-
-        @pl.when(jnp.logical_not(first))
-        def _wait_prev():
-            self._wait_sends_slot(sp)
-
+        """Run the reduce-scatter prefix for `val` (`[sp.rows, sp.cols]`) on `sp`."""
         p = f"ar{sp.slot}_"
         scr, me = self.scr, self.me
         slice_rs = sp.rs_rows > sp.rows
         row_ds = pl.ds(0, sp.rows)
+        send, recv = scr[f"{p}send"], scr[f"{p}recv"]
 
-        if sp.mode == "hier_group8":
-            group_size, n_hosts, cw = sp.group_size, sp.n_hosts, sp.cw
-            local_rank = lax.rem(me, group_size)
-            host_idx = me // group_size
-            send, recv = scr[f"{p}send"], scr[f"{p}recv"]
-            ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
-            for j in range(group_size):
-                blk_j = val[:, j * cw : (j + 1) * cw].astype(BF16)
+        if sp.mode in ("hier_group8", "rsag"):
+            n_peers = sp.group_size if sp.mode == "hier_group8" else sp.tp
+            local_rank = lax.rem(me, n_peers) if sp.mode == "hier_group8" else me
+            cw = sp.cw
+            for j in range(n_peers):
+                src_j = j if col_perm is None else col_perm[j]
+                blk_j = val[:, src_j * cw : (src_j + 1) * cw].astype(BF16)
                 if slice_rs:
                     send.at[j, row_ds][...] = blk_j
                 else:
@@ -801,45 +858,19 @@ class _BoundErgoAllReduce:
                 d.start()
             if on_r0_start is not None:
                 on_r0_start()
+            if on_r1_start is not None:
+                on_r1_start()
             for d in r0:
                 d.wait_recv()
-
             r_acc = recv.at[:, row_ds][...] if slice_rs else recv[...]
-            ag_send[...] = jnp.sum(r_acc.astype(F32), axis=0).astype(BF16)
-            if n_hosts > 1:
-                ih_recv, s2_send = scr[f"{p}ih_recv"], scr[f"{p}s2_send"]
-                ih_recv[host_idx] = ag_send[...]
-                r1 = self._slot_descs(sp, 1)
-                for d in r1:
-                    d.start()
-                for d in r1:
-                    d.wait_recv()
-                s2_send[...] = jnp.sum(ih_recv[...].astype(F32), axis=0).astype(BF16)
-                ag_recv[local_rank] = s2_send[...]
-                ag_rnd = 2
-            else:
-                ag_recv[local_rank] = ag_send[...]
-                ag_rnd = 1
+            return jnp.sum(r_acc.astype(F32), axis=0).astype(BF16)
 
-            r_ag = self._slot_descs(sp, ag_rnd)
-            for d in r_ag:
-                d.start()
-            for d in r_ag:
-                d.wait_recv()
-            tot = jnp.concatenate(
-                [ag_recv[j] for j in range(group_size)], axis=-1
-            ).astype(F32)
-
-        elif sp.mode == "hier6":
-            nh, qw, zw, hc2 = sp.n_hosts, sp.qw, sp.zw, sp.hc2
+        if sp.mode == "hier6":
+            qw, hc2 = sp.qw, sp.hc2
             c_idx = lax.rem(me, 2)
             chip = lax.rem(me // 2, 4)
             c_lo = pl.multiple_of(chip * qw, qw)
-            xy_ag_rnd = 2 if nh == 1 else (3 if nh == 2 else 4)
-            send, recv = scr[f"{p}send"], scr[f"{p}recv"]
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
-            s2_send, s2_recv = scr[f"{p}s2_send"], scr[f"{p}s2_recv"]
-
             if slice_rs:
                 send.at[0, row_ds][...] = val[:, :hc2].astype(BF16)
                 send.at[1, row_ds][...] = val[:, hc2:].astype(BF16)
@@ -868,18 +899,96 @@ class _BoundErgoAllReduce:
             r1 = self._slot_descs(sp, 1)
             for d in r1:
                 d.start()
+            if on_r1_start is not None:
+                on_r1_start()
             for d in r1:
                 d.wait_recv()
-
             ag_r_sl = ag_recv.at[:, row_ds][...] if slice_rs else ag_recv[...]
+            return jnp.sum(ag_r_sl.astype(F32), axis=0).astype(BF16)
+
+        if slice_rs:
+            send.at[row_ds][...] = val.astype(BF16)
+            recv.at[me, row_ds][...] = send.at[row_ds][...]
+        else:
+            send[...] = val.astype(BF16)
+            recv[me] = send[...]
+        r0 = self._slot_descs(sp, 0)
+        for d in r0:
+            d.start()
+        if on_r0_start is not None:
+            on_r0_start()
+        if on_r1_start is not None:
+            on_r1_start()
+        for d in r0:
+            d.wait_recv()
+        tot = (recv.at[0, row_ds][...] if slice_rs else recv[0]).astype(F32)
+        for r in range(1, sp.tp):
+            r_blk = recv.at[r, row_ds][...] if slice_rs else recv[r]
+            tot = tot + r_blk.astype(F32)
+        return tot
+
+    def _allreduce_chunk(
+        self,
+        sp: SlotCommSpec,
+        x: jax.Array,
+        first: Any,
+        *,
+        prev_rs_only: Any = False,
+        on_r0_start: Callable[[], None] | None = None,
+        out_dtype: Any = F32,
+    ) -> jax.Array:
+        """All-reduce a single `sp.orig_rows`-tall slice `x` on `sp.slot`."""
+        val = self._pack_val(sp, x)
+        self._wait_prev_slot_sends(sp, first, prev_rs_only=prev_rs_only)
+
+        p = f"ar{sp.slot}_"
+        scr, me = self.scr, self.me
+        rs_loc = self._reduce_scatter_stage(sp, val, on_r0_start=on_r0_start)
+
+        if sp.mode == "hier_group8":
+            group_size, n_hosts = sp.group_size, sp.n_hosts
+            local_rank = lax.rem(me, group_size)
+            host_idx = me // group_size
+            ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
+            ag_send[...] = rs_loc
+            if n_hosts > 1:
+                ih_recv, s2_send = scr[f"{p}ih_recv"], scr[f"{p}s2_send"]
+                ih_recv[host_idx] = ag_send[...]
+                r1 = self._slot_descs(sp, 1)
+                for d in r1:
+                    d.start()
+                for d in r1:
+                    d.wait_recv()
+                s2_send[...] = jnp.sum(ih_recv[...].astype(F32), axis=0).astype(BF16)
+                ag_recv[local_rank] = s2_send[...]
+                ag_rnd = 2
+            else:
+                ag_recv[local_rank] = ag_send[...]
+                ag_rnd = 1
+
+            r_ag = self._slot_descs(sp, ag_rnd)
+            for d in r_ag:
+                d.start()
+            for d in r_ag:
+                d.wait_recv()
+            tot = jnp.concatenate(
+                [ag_recv[j] for j in range(group_size)], axis=-1
+            ).astype(F32)
+
+        elif sp.mode == "hier6":
+            nh, qw, zw = sp.n_hosts, sp.qw, sp.zw
+            c_idx = lax.rem(me, 2)
+            chip = lax.rem(me // 2, 4)
+            c_lo = pl.multiple_of(chip * qw, qw)
+            xy_ag_rnd = 2 if nh == 1 else (3 if nh == 2 else 4)
+            s2_send, s2_recv = scr[f"{p}s2_send"], scr[f"{p}s2_recv"]
+
             if nh == 1:
-                s2_send[:, pl.ds(c_lo, qw)] = jnp.sum(
-                    ag_r_sl.astype(F32), axis=0
-                ).astype(BF16)
+                s2_send[:, pl.ds(c_lo, qw)] = rs_loc
             elif nh == 2:
                 hi = me // 8
                 z_send, z_recv = scr[f"{p}z_send"], scr[f"{p}z_recv"]
-                z_send[...] = jnp.sum(ag_r_sl.astype(F32), axis=0).astype(BF16)
+                z_send[...] = rs_loc
                 z_recv[hi] = z_send[...]
                 r2 = self._slot_descs(sp, 2)
                 for d in r2:
@@ -897,7 +1006,7 @@ class _BoundErgoAllReduce:
                     scr[f"{p}z_recv"],
                     scr[f"{p}z_out"],
                 )
-                z_send[...] = jnp.sum(ag_r_sl.astype(F32), axis=0).astype(BF16)
+                z_send[...] = rs_loc
                 z_recv[hi] = z_send[:, pl.ds(z_lo, zw)]
                 r2 = self._slot_descs(sp, 2)
                 for d in r2:
@@ -928,29 +1037,8 @@ class _BoundErgoAllReduce:
             tot = jnp.concatenate([s2_recv[0], s2_recv[1]], axis=-1).astype(F32)
 
         elif sp.mode == "rsag":
-            cw = sp.cw
-            send, recv = scr[f"{p}send"], scr[f"{p}recv"]
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
-            for j in range(sp.tp):
-                blk_j = val[:, j * cw : (j + 1) * cw].astype(BF16)
-                if slice_rs:
-                    send.at[j, row_ds][...] = blk_j
-                else:
-                    send[j] = blk_j
-            if slice_rs:
-                recv.at[me, row_ds][...] = send.at[me, row_ds][...]
-            else:
-                recv[me] = send[me]
-            r0 = self._slot_descs(sp, 0)
-            for d in r0:
-                d.start()
-            if on_r0_start is not None:
-                on_r0_start()
-            for d in r0:
-                d.wait_recv()
-
-            r_acc = recv.at[:, row_ds][...] if slice_rs else recv[...]
-            ag_send[...] = jnp.sum(r_acc.astype(F32), axis=0).astype(BF16)
+            ag_send[...] = rs_loc
             ag_recv[me] = ag_send[...]
             r1 = self._slot_descs(sp, 1)
             for d in r1:
@@ -962,24 +1050,7 @@ class _BoundErgoAllReduce:
             )
 
         else:
-            send, recv = scr[f"{p}send"], scr[f"{p}recv"]
-            if slice_rs:
-                send.at[row_ds][...] = val.astype(BF16)
-                recv.at[me, row_ds][...] = send.at[row_ds][...]
-            else:
-                send[...] = val.astype(BF16)
-                recv[me] = send[...]
-            r0 = self._slot_descs(sp, 0)
-            for d in r0:
-                d.start()
-            if on_r0_start is not None:
-                on_r0_start()
-            for d in r0:
-                d.wait_recv()
-            tot = (recv.at[0, row_ds][...] if slice_rs else recv[0]).astype(F32)
-            for r in range(1, sp.tp):
-                r_blk = recv.at[r, row_ds][...] if slice_rs else recv[r]
-                tot = tot + r_blk.astype(F32)
+            tot = rs_loc
 
         tot_out = self._unpack_tot(sp, tot)
         return tot_out.astype(BF16) if out_dtype == BF16 else tot_out
@@ -988,7 +1059,7 @@ class _BoundErgoAllReduce:
         self,
         slot: int,
         routed_ref: Any,
-        sh_ref: Any,
+        sh_ref: Any | None,
         z_out_ref: Any,
         *,
         dp_size: int,
@@ -996,37 +1067,49 @@ class _BoundErgoAllReduce:
         row_chunk: int,
         prev_rs_full: Any,
         on_r0_start: Callable[[], None] | None = None,
-    ) -> jax.Array:
-        """In-host reduce-scatter `[routed_ref, sh_ref]` into `z_out_ref` + `sh_loc`."""
+        on_r1_start: Callable[[], None] | None = None,
+    ) -> jax.Array | None:
+        """Reduce-scatter `routed_ref` (and optional `sh_ref`) into `z_out_ref`."""
         self._used_slots.add(slot)
         sp = self.parent.slot_specs[slot]
+        has_sh = sh_ref is not None
         rt_rows = dp_size * mr
-        n_rt_chunks = rt_rows // row_chunk
+        # BF16 scratch memrefs whose row count is a multiple of 16 receive (16, 128)
+        # Mosaic tiling; use 16-row chunks when routed-only rows are 16-aligned.
+        rt_chunk = (
+            16 if (not has_sh and rt_rows % 16 == 0 and row_chunk < 16) else row_chunk
+        )
+        n_rt_chunks = rt_rows // rt_chunk
         n_sh_chunks = mr // row_chunk
-        chunks_per_dp = mr // row_chunk
-        n_tot_chunks = n_rt_chunks + n_sh_chunks
+        chunks_per_dp = mr // rt_chunk
+        sub_per_blk = rt_chunk // mr if rt_chunk > mr else 1
+        n_tot_chunks = n_rt_chunks + (n_sh_chunks if has_sh else 0)
 
         def _write_z_blk(ci: Any, blk_z: jax.Array) -> None:
-            if chunks_per_dp == 1:
+            if sub_per_blk > 1:
+                d_base = ci * sub_per_blk
+                for s_i in range(sub_per_blk):
+                    z_out_ref.at[d_base + s_i][...] = blk_z[s_i * mr : (s_i + 1) * mr]
+            elif chunks_per_dp == 1:
                 z_out_ref.at[ci][...] = blk_z
             else:
                 d_i = ci // chunks_per_dp
-                sub_off = pl.multiple_of((ci % chunks_per_dp) * row_chunk, row_chunk)
-                z_out_ref.at[d_i, pl.ds(sub_off, row_chunk)][...] = blk_z
+                sub_off = pl.multiple_of((ci % chunks_per_dp) * rt_chunk, rt_chunk)
+                z_out_ref.at[d_i, pl.ds(sub_off, rt_chunk)][...] = blk_z
 
         if sp.tp <= 1 or self.parent.skip_comm:
 
             def _copy_rt(ci: Any, _: Any) -> None:
-                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                _write_z_blk(
-                    ci, routed_ref.at[pl.ds(r0_c, row_chunk)][...].astype(BF16)
-                )
+                r0_c = pl.multiple_of(ci * rt_chunk, rt_chunk)
+                _write_z_blk(ci, routed_ref.at[pl.ds(r0_c, rt_chunk)][...].astype(BF16))
                 return None
 
             lax.fori_loop(0, n_rt_chunks, _copy_rt, None)
             if on_r0_start is not None:
                 on_r0_start()
-            return sh_ref[...].astype(BF16)
+            if on_r1_start is not None:
+                on_r1_start()
+            return sh_ref[...].astype(BF16) if sh_ref is not None else None
 
         if sp.rs_rows > sp.rows:
             lax.cond(
@@ -1041,16 +1124,18 @@ class _BoundErgoAllReduce:
         scr, me = self.scr, self.me
         send, recv = scr[f"{p}send"], scr[f"{p}recv"]
 
-        def _emit_z_and_sh(red_ref: Any, n_axis0: int) -> jax.Array:
+        def _emit_z_and_sh(red_ref: Any, n_axis0: int) -> jax.Array | None:
             def _write_rt_z(ci: Any, _: Any) -> None:
-                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                acc = red_ref.at[0, pl.ds(r0_c, row_chunk)][...].astype(F32)
+                r0_c = pl.multiple_of(ci * rt_chunk, rt_chunk)
+                acc = red_ref.at[0, pl.ds(r0_c, rt_chunk)][...].astype(F32)
                 for k in range(1, n_axis0):
-                    acc = acc + red_ref.at[k, pl.ds(r0_c, row_chunk)][...].astype(F32)
+                    acc = acc + red_ref.at[k, pl.ds(r0_c, rt_chunk)][...].astype(F32)
                 _write_z_blk(ci, acc.astype(BF16))
                 return None
 
             lax.fori_loop(0, n_rt_chunks, _write_rt_z, None)
+            if not has_sh:
+                return None
             sh_ds = pl.ds(rt_rows, mr)
             sh_acc = red_ref.at[0, sh_ds][...].astype(F32)
             for k in range(1, n_axis0):
@@ -1069,23 +1154,24 @@ class _BoundErgoAllReduce:
             c_lo = pl.multiple_of(chip * qw, qw)
             ag_send, ag_recv = scr[f"{p}ag_send"], scr[f"{p}ag_recv"]
 
-            def _pack_h6(src_ref: Any, n_ch: int, dst_base: int) -> None:
+            def _pack_h6(src_ref: Any, n_ch: int, dst_base: int, ch_sz: int) -> None:
                 def _body(ci: Any, _: Any) -> None:
-                    r_src = pl.multiple_of(ci * row_chunk, row_chunk)
-                    r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
-                    blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                    r_src = pl.multiple_of(ci * ch_sz, ch_sz)
+                    r_dst = pl.multiple_of(dst_base + ci * ch_sz, ch_sz)
+                    blk = src_ref.at[pl.ds(r_src, ch_sz)][...]
                     blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
-                    send.at[0, pl.ds(r_dst, row_chunk)][...] = blk_bf[:, :hc2]
-                    send.at[1, pl.ds(r_dst, row_chunk)][...] = blk_bf[:, hc2:]
-                    recv.at[c_idx, pl.ds(r_dst, row_chunk)][...] = send.at[
-                        c_idx, pl.ds(r_dst, row_chunk)
+                    send.at[0, pl.ds(r_dst, ch_sz)][...] = blk_bf[:, :hc2]
+                    send.at[1, pl.ds(r_dst, ch_sz)][...] = blk_bf[:, hc2:]
+                    recv.at[c_idx, pl.ds(r_dst, ch_sz)][...] = send.at[
+                        c_idx, pl.ds(r_dst, ch_sz)
                     ][...]
                     return None
 
                 lax.fori_loop(0, n_ch, _body, None)
 
-            _pack_h6(routed_ref, n_rt_chunks, 0)
-            _pack_h6(sh_ref, n_sh_chunks, rt_rows)
+            _pack_h6(routed_ref, n_rt_chunks, 0, rt_chunk)
+            if sh_ref is not None:
+                _pack_h6(sh_ref, n_sh_chunks, rt_rows, row_chunk)
 
             r0 = self._slot_descs(sp, 0, rs_full=True)
             for d in r0:
@@ -1096,8 +1182,8 @@ class _BoundErgoAllReduce:
                 d.wait_recv()
 
             def _sum_h6_r0(ci: Any, _: Any) -> None:
-                r0_c = pl.multiple_of(ci * row_chunk, row_chunk)
-                ds_r = pl.ds(r0_c, row_chunk)
+                r0_c = pl.multiple_of(ci * rt_chunk, rt_chunk)
+                ds_r = pl.ds(r0_c, rt_chunk)
                 sum_blk = (
                     recv.at[0, ds_r][...].astype(F32)
                     + recv.at[1, ds_r][...].astype(F32)
@@ -1110,6 +1196,8 @@ class _BoundErgoAllReduce:
             r1 = self._slot_descs(sp, 1, rs_full=True)
             for d in r1:
                 d.start()
+            if on_r1_start is not None:
+                on_r1_start()
             for d in r1:
                 d.wait_recv()
             return _emit_z_and_sh(ag_recv, 4)
@@ -1118,59 +1206,119 @@ class _BoundErgoAllReduce:
             group_size, cw = sp.group_size, sp.cw
             local_rank = lax.rem(me, group_size)
 
-            def _pack_cols(src_ref: Any, n_ch: int, dst_base: int) -> None:
+            def _pack_cols(src_ref: Any, n_ch: int, dst_base: int, ch_sz: int) -> None:
                 def _body(ci: Any, _: Any) -> None:
-                    r_src = pl.multiple_of(ci * row_chunk, row_chunk)
-                    r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
-                    blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                    r_src = pl.multiple_of(ci * ch_sz, ch_sz)
+                    r_dst = pl.multiple_of(dst_base + ci * ch_sz, ch_sz)
+                    blk = src_ref.at[pl.ds(r_src, ch_sz)][...]
                     blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
                     for j in range(group_size):
-                        send.at[j, pl.ds(r_dst, row_chunk)][...] = blk_bf[
+                        send.at[j, pl.ds(r_dst, ch_sz)][...] = blk_bf[
                             :, j * cw : (j + 1) * cw
                         ]
-                    recv.at[local_rank, pl.ds(r_dst, row_chunk)][...] = send.at[
-                        local_rank, pl.ds(r_dst, row_chunk)
+                    recv.at[local_rank, pl.ds(r_dst, ch_sz)][...] = send.at[
+                        local_rank, pl.ds(r_dst, ch_sz)
                     ][...]
                     return None
 
                 lax.fori_loop(0, n_ch, _body, None)
 
-            _pack_cols(routed_ref, n_rt_chunks, 0)
-            _pack_cols(sh_ref, n_sh_chunks, rt_rows)
+            _pack_cols(routed_ref, n_rt_chunks, 0, rt_chunk)
+            if sh_ref is not None:
+                _pack_cols(sh_ref, n_sh_chunks, rt_rows, row_chunk)
 
             r0 = self._slot_descs(sp, 0, rs_full=True)
             for d in r0:
                 d.start()
             if on_r0_start is not None:
                 on_r0_start()
+            if on_r1_start is not None:
+                on_r1_start()
             for d in r0:
                 d.wait_recv()
             return _emit_z_and_sh(recv, group_size)
 
         # flat (tp > 1)
-        def _pack_flat(src_ref: Any, n_ch: int, dst_base: int) -> None:
+        def _pack_flat(src_ref: Any, n_ch: int, dst_base: int, ch_sz: int) -> None:
             def _body(ci: Any, _: Any) -> None:
-                r_src = pl.multiple_of(ci * row_chunk, row_chunk)
-                r_dst = pl.multiple_of(dst_base + ci * row_chunk, row_chunk)
-                blk = src_ref.at[pl.ds(r_src, row_chunk)][...]
+                r_src = pl.multiple_of(ci * ch_sz, ch_sz)
+                r_dst = pl.multiple_of(dst_base + ci * ch_sz, ch_sz)
+                blk = src_ref.at[pl.ds(r_src, ch_sz)][...]
                 blk_bf = blk if blk.dtype == BF16 else blk.astype(BF16)
-                send.at[pl.ds(r_dst, row_chunk)][...] = blk_bf
-                recv.at[me, pl.ds(r_dst, row_chunk)][...] = blk_bf
+                send.at[pl.ds(r_dst, ch_sz)][...] = blk_bf
+                recv.at[me, pl.ds(r_dst, ch_sz)][...] = blk_bf
                 return None
 
             lax.fori_loop(0, n_ch, _body, None)
 
-        _pack_flat(routed_ref, n_rt_chunks, 0)
-        _pack_flat(sh_ref, n_sh_chunks, rt_rows)
+        _pack_flat(routed_ref, n_rt_chunks, 0, rt_chunk)
+        if sh_ref is not None:
+            _pack_flat(sh_ref, n_sh_chunks, rt_rows, row_chunk)
 
         r0 = self._slot_descs(sp, 0, rs_full=True)
         for d in r0:
             d.start()
         if on_r0_start is not None:
             on_r0_start()
+        if on_r1_start is not None:
+            on_r1_start()
         for d in r0:
             d.wait_recv()
         return _emit_z_and_sh(recv, sp.tp)
+
+    def reduce_scatter(
+        self,
+        slot: int,
+        x: jax.Array,
+        first: Any = False,
+        *,
+        prev_rs_only: Any = False,
+        match_slot: int | None = None,
+        on_r0_start: Callable[[], None] | None = None,
+        on_r1_start: Callable[[], None] | None = None,
+        out_dtype: Any = BF16,
+    ) -> jax.Array:
+        """In-host reduce-scatter `x` (`[rows, h]`) -> column shard (`[rows, zw]`)."""
+        self._used_slots.add(slot)
+        sp = self.parent.slot_specs[slot]
+        if sp.n_hosts != 1 or sp.fold_factor != 1:
+            raise ValueError(
+                f"reduce_scatter requires n_hosts=1 and fold_factor=1, "
+                f"got n_hosts={sp.n_hosts}, fold_factor={sp.fold_factor}"
+            )
+        if sp.tp <= 1 or self.parent.skip_comm:
+            out = round_bf16(x) if out_dtype != BF16 else x.astype(BF16)
+            if on_r0_start is not None:
+                on_r0_start()
+            if on_r1_start is not None:
+                on_r1_start()
+            return out
+        orig_r = int(x.shape[0])
+        if orig_r > sp.orig_rows:
+            raise ValueError(
+                f"reduce_scatter rows={orig_r} exceeds slot orig_rows={sp.orig_rows}"
+            )
+        col_perm: tuple[int, ...] | None = None
+        if (
+            match_slot is not None
+            and sp.mode == "hier_group8"
+            and sp.group_size == 8
+            and self.parent.slot_specs[match_slot].mode == "hier6"
+        ):
+            # Align rank-to-column ownership with slot `match_slot`'s `hier6`
+            # `all_gather`: rank `me` owns `(me % 2) * 4 + (me // 2)`.
+            col_perm = tuple((j % 2) * 4 + (j // 2) for j in range(8))
+        val = self._pack_val(sp, x)
+        self._wait_prev_slot_sends(sp, first, prev_rs_only=prev_rs_only)
+        rs_loc = self._reduce_scatter_stage(
+            sp,
+            val,
+            on_r0_start=on_r0_start,
+            on_r1_start=on_r1_start,
+            col_perm=col_perm,
+        )
+        rs_out = rs_loc[:orig_r] if orig_r < sp.rows else rs_loc
+        return rs_out.astype(BF16) if out_dtype == BF16 else rs_out.astype(F32)
 
     def all_gather(
         self,
@@ -1242,6 +1390,7 @@ class _BoundErgoAllReduce:
         x: jax.Array,
         first: Any,
         *,
+        prev_rs_only: Any = False,
         on_r0_start: Callable[[], None] | None = None,
         out_dtype: Any = F32,
     ) -> jax.Array:
@@ -1256,7 +1405,12 @@ class _BoundErgoAllReduce:
         n_rows = int(x.shape[0])
         if n_rows <= sp.orig_rows:
             return self._allreduce_chunk(
-                sp, x, first, on_r0_start=on_r0_start, out_dtype=out_dtype
+                sp,
+                x,
+                first,
+                prev_rs_only=prev_rs_only,
+                on_r0_start=on_r0_start,
+                out_dtype=out_dtype,
             )
         if n_rows % sp.orig_rows != 0:
             raise ValueError(
@@ -1269,6 +1423,7 @@ class _BoundErgoAllReduce:
                 sp,
                 x[ci * sp.orig_rows : (ci + 1) * sp.orig_rows],
                 first if ci == 0 else jnp.bool_(False),
+                prev_rs_only=prev_rs_only if ci == 0 else False,
                 on_r0_start=on_r0_start if ci == 0 else None,
                 out_dtype=out_dtype,
             )
@@ -1276,8 +1431,16 @@ class _BoundErgoAllReduce:
         ]
         return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
 
-    def drain_sends(self, *, rs_full_slots: set[int] | None = None) -> None:
+    def drain_sends(
+        self,
+        *,
+        rs_full_slots: set[int] | None = None,
+        rs_only_slots: set[int] | None = None,
+    ) -> None:
         """Wait for any outstanding remote sends before kernel exit."""
         for slot in sorted(self._used_slots):
             rs_full = bool(rs_full_slots and slot in rs_full_slots)
-            self._wait_sends_slot(self.parent.slot_specs[slot], rs_full=rs_full)
+            rs_only = bool(rs_only_slots and slot in rs_only_slots)
+            self._wait_sends_slot(
+                self.parent.slot_specs[slot], rs_full=rs_full, rs_only=rs_only
+            )
