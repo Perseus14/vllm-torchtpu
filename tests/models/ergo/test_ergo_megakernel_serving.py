@@ -2490,7 +2490,7 @@ def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
         (0, 4, (1, 4, 8)),
         (3, 4, (1, 4, 8)),
         (4, 5, (1, 3, 8)),
-        (5, 6, (1, 2, 6)),
+        (5, 6, (1, 2, 5, 6)),
         (6, 4, (1, 4, 8)),
     ]:
         prog = ergo_adapter_mod.create_dp4(_view(spec_tok), {})
@@ -2498,6 +2498,12 @@ def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
         assert prog._t_tok == exp_t
         assert prog._max_reqs_buckets == exp_buckets
         assert all(round_up(r * exp_t, 8) in (8, 16, 32, 40) for r in exp_buckets)
+
+    # K=5 (T=6) keeps mr=32 (max_reqs=5) for c=16 skew and mr=40 (max_reqs=6) for c=24.
+    prog_dp6 = ergo_adapter_mod.create_dp4(_view(5), {})
+    assert isinstance(prog_dp6, ergo_adapter_mod.ErgoMonoProgram)
+    assert prog_dp6.resolve_dp_bucket_t(SimpleNamespace(_dp_step_max_reqs=5), 4) == 30
+    assert prog_dp6.resolve_dp_bucket_t(SimpleNamespace(_dp_step_max_reqs=6), 4) == 36
 
     # K=4 (T=5) covers full c=32 (8 reqs/DP rank) with mr=40 and skips mr=24.
     prog_dp5 = ergo_adapter_mod.create_dp4(_view(4), {})
