@@ -210,6 +210,14 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
+    TPU_DFLASH_SHARDED_FC: bool = True
+    TPU_DFLASH_TPU_LINEAR: bool = True
+    TPU_DFLASH_KV_WRITE_SW1: bool = True
+    TPU_DFLASH_FUSE_CTX_KV: bool = False
+    TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS: int = 128
+    TPU_DFLASH_FUSE_CTX_KV_TRIMMED: bool = False
+    TPU_DSPARK_SHARDED_MARKOV: bool = True
+    TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -582,9 +590,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable the blockwise Pallas quantized matmul kernel for dense linears.
     "ENABLE_QUANTIZED_MATMUL_KERNEL": env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
     # Runtime block size for dense linear weight requantization.
-    "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Runtime dtype for dense linear weight requantization.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
@@ -611,9 +621,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
     # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
     # Other MoE paths retain their default, including explicit requantization.
-    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Float32 bytes one load-time MoE requantization chunk materializes on
     # the device. The quantized chunk, its scales and the formatting
     # temporaries come on top. A chunk always holds at least one expert.
@@ -844,9 +856,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MLA_MASKED_DENSE_MAX_KV_LEN"
     ),
     # Most model length cap for TPU compile bucketing
-    "VLLM_TPU_MOST_MODEL_LEN": lambda: int(val)
-    if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
-    else None,
+    "VLLM_TPU_MOST_MODEL_LEN": lambda: (
+        int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
+    ),
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
@@ -1085,16 +1097,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
-    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1")
-    .strip()
-    .lower()
-    not in ("0", "false", "off", "no"),
+    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: (
+        os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    ),
     # Pipelined double-buffered DMA staging in ragged_kv_cache_update and fused
     # query DMA layout in RPA v3.
-    "USE_RPA_PIPELINED_DMA_STAGING": lambda: env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_PIPELINED_DMA_STAGING")(),
-    "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    "USE_RPA_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_PIPELINED_DMA_STAGING")()
+    ),
+    "USE_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+    ),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.
@@ -1344,6 +1360,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # drafted tokens/confidences for verification. Must be >= _query_block_size(K).
     "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE": env_optional_int(
         "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE"
+    ),
+    # Shard the DFlash/DSpark auxiliary hidden-state fc projector row-parallel
+    # across draft TP ranks with rank-invariant device indexing.
+    "TPU_DFLASH_SHARDED_FC": env_bool("TPU_DFLASH_SHARDED_FC", default=True),
+    # Pre-transpose DFlash/DSpark _fused_kv_weight once at load for direct matmul.
+    "TPU_DFLASH_TPU_LINEAR": env_bool("TPU_DFLASH_TPU_LINEAR", default=True),
+    # Narrow draft RPA sliding_window to 1 during context-KV writes so RPA skips
+    # reading past context KV pages while writing new K/V tokens bit-identically.
+    "TPU_DFLASH_KV_WRITE_SW1": env_bool("TPU_DFLASH_KV_WRITE_SW1", default=True),
+    # Fuse single-chunk DFlash/DSpark context-KV update and draft forward+sample
+    # into one XLA graph (auto-disabled under EP-DP lockstep).
+    "TPU_DFLASH_FUSE_CTX_KV": env_bool("TPU_DFLASH_FUSE_CTX_KV", default=False),
+    # Maximum target verify token bucket eligible for TPU_DFLASH_FUSE_CTX_KV.
+    "TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", 128
+    ),
+    # Also precompile (b, b) pairs for trimmed verify widths under FUSE_CTX_KV.
+    "TPU_DFLASH_FUSE_CTX_KV_TRIMMED": env_bool(
+        "TPU_DFLASH_FUSE_CTX_KV_TRIMMED", default=False
+    ),
+    # Keep DSpark draft logits and sequential Markov bias/argmax sharded across
+    # draft TP ranks instead of gathering full-vocab logits every step.
+    "TPU_DSPARK_SHARDED_MARKOV": env_bool("TPU_DSPARK_SHARDED_MARKOV", default=True),
+    # Collective used by DSpark sharded Markov argmax: all_gather, all_reduce_max,
+    # or all_reduce_sum.
+    "TPU_DSPARK_MARKOV_COLLECTIVE": env_with_choices(
+        "TPU_DSPARK_MARKOV_COLLECTIVE",
+        "all_gather",
+        ["all_gather", "all_reduce_max", "all_reduce_sum"],
+        case_sensitive=False,
     ),
     # Use All-to-All dispatch/combine over the EP mesh in ErgoMoE instead of
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.

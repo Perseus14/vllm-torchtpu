@@ -16,19 +16,26 @@ from __future__ import annotations
 import contextlib
 import copy
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -143,6 +150,16 @@ class DFlashProposer:
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
         self._zero_draft_lengths_cache: dict[int, torch.Tensor] = {}
+        self._use_sharded_fc = False
+        self._fc_tp_size = 1
+        self._fc_col_chunk = 0
+        self._fc_col_start = 0
+        self._fc_col_end = 0
+        self._fc_rank_t: torch.Tensor | None = None
+        self._local_fc_weight: torch.Tensor | None = None
+        self._fused_kv_weight_t: torch.Tensor | None = None
+        self._sw1_prepared_impls: set[int] = set()
+        self._fused_pairs_set: set[tuple[int, int]] | None = None
 
     @property
     def block_size(self) -> int:
@@ -289,6 +306,147 @@ class DFlashProposer:
                         )
                     attn_impl.initialize_kernel(attn_obj)
 
+        self._static_attn_tensors_cache.clear()
+        self._sw1_prepared_impls.clear()
+        self._fused_pairs_set = None
+        self._init_sharded_fc()
+        self._init_fused_kv_weight_t()
+
+    def _init_sharded_fc(self) -> None:
+        """Shard a replicated unquantized ``fc`` projector row-parallel across TP.
+
+        Reads ``envs.TPU_DFLASH_SHARDED_FC`` (default True) and stores weights in
+        canonical ``(k, n)`` layout with a rank-invariant device index tensor
+        ``_fc_rank_t`` so every TP rank compiles the identical HLO before the
+        ``tensor_model_parallel_all_reduce``.
+        """
+        self._use_sharded_fc = False
+        self._fc_tp_size = 1
+        self._fc_col_chunk = 0
+        self._fc_col_start = 0
+        self._fc_col_end = 0
+        self._fc_rank_t = None
+        self._local_fc_weight = None
+        if not envs.TPU_DFLASH_SHARDED_FC:
+            return
+        if self._draft_replicated or self.draft_model is None:
+            return
+        self_model = getattr(self.draft_model, "model", None)
+        if self_model is None or not getattr(self_model, "use_aux_hidden_state", True):
+            return
+        fc = getattr(self_model, "fc", None)
+        if fc is None or getattr(fc, "bias", None) is not None:
+            return
+        qm = getattr(fc, "quant_method", None)
+        if qm is not None and type(qm).__name__ not in (
+            "UnquantizedLinearMethod",
+            "VllmUnquantizedLinearMethod",
+        ):
+            return
+        raw_weight = getattr(fc, "weight", None)
+        if not isinstance(raw_weight, torch.Tensor):
+            return
+        weight = cast(torch.Tensor, raw_weight)
+        if weight.ndim != 2 or not weight.is_floating_point():
+            return
+        try:
+            tp_size = get_tensor_model_parallel_world_size()
+            tp_rank = get_tensor_model_parallel_rank()
+        except Exception:
+            return
+        flipped = bool(getattr(fc, WEIGHT_FLIPPED_ATTR, False))
+        in_dim = weight.shape[0] if flipped else weight.shape[1]
+        if tp_size <= 1 or in_dim % tp_size != 0:
+            return
+        col_chunk = in_dim // tp_size
+        col_start = tp_rank * col_chunk
+        col_end = col_start + col_chunk
+        self._use_sharded_fc = True
+        self._fc_tp_size = tp_size
+        self._fc_col_chunk = col_chunk
+        self._fc_col_start = col_start
+        self._fc_col_end = col_end
+        self._fc_rank_t = torch.tensor(
+            [tp_rank], dtype=torch.int64, device=weight.device
+        )
+        local_fc = (
+            weight[col_start:col_end, :].contiguous()
+            if flipped
+            else weight[:, col_start:col_end].transpose(0, 1).contiguous()
+        )
+        self._local_fc_weight = local_fc
+        logger.info(
+            "DFlash/DSpark: enabled row-parallel sharded fc "
+            "(tp=%d, cols=[%d, %d)/%d, canonical_kn=%s, %.1f MB/rank).",
+            tp_size,
+            col_start,
+            col_end,
+            in_dim,
+            list(local_fc.shape),
+            local_fc.numel() * local_fc.element_size() / 1e6,
+        )
+
+    def _init_fused_kv_weight_t(self) -> None:
+        """Cache canonical ``(k, n)`` ``_fused_kv_weight_t`` once at load.
+
+        If ``VllmUnquantizedLinearMethod`` flipped each draft layer's
+        ``qkv_proj.weight`` to ``[hidden, q_size + 2 * kv_size]``
+        (``WEIGHT_FLIPPED_ATTR``), repair ``_fused_kv_weight`` from dim 1.
+        """
+        self._fused_kv_weight_t = None
+        if self.draft_model is None:
+            return
+        self_model = getattr(self.draft_model, "model", None)
+        if self_model is None:
+            return
+
+        use_tpu_linear = envs.TPU_DFLASH_TPU_LINEAR
+        layers = getattr(self_model, "layers", None) or []
+        flipped_kv_slices: list[torch.Tensor] = []
+        for layer in layers:
+            attn = getattr(layer, "self_attn", None)
+            qkv_proj = getattr(attn, "qkv_proj", None)
+            q_size = getattr(attn, "q_size", None)
+            raw_w = getattr(qkv_proj, "weight", None)
+            if (
+                not isinstance(q_size, int)
+                or not getattr(qkv_proj, WEIGHT_FLIPPED_ATTR, False)
+                or not isinstance(raw_w, torch.Tensor)
+            ):
+                flipped_kv_slices.clear()
+                break
+            w = cast(torch.Tensor, raw_w)
+            if w.ndim != 2 or w.dtype not in (
+                torch.bfloat16,
+                torch.float16,
+                torch.float32,
+            ):
+                flipped_kv_slices.clear()
+                break
+            flipped_kv_slices.append(w[:, q_size:])
+        if flipped_kv_slices:
+            kv_t = torch.cat(flipped_kv_slices, dim=1).contiguous()
+            self_model._fused_kv_weight = kv_t.transpose(0, 1).contiguous()
+            if use_tpu_linear:
+                self._fused_kv_weight_t = kv_t
+                logger.info(
+                    "DFlash/DSpark: rebuilt _fused_kv_weight from WEIGHT_FLIPPED "
+                    "qkv_proj and cached canonical (k, n) %s.",
+                    list(kv_t.shape),
+                )
+            return
+
+        raw_fused_w = getattr(self_model, "_fused_kv_weight", None)
+        if use_tpu_linear and isinstance(raw_fused_w, torch.Tensor):
+            fused_w = cast(torch.Tensor, raw_fused_w)
+            if fused_w.ndim == 2 and fused_w.is_floating_point():
+                fused_t = fused_w.transpose(0, 1).contiguous()
+                self._fused_kv_weight_t = fused_t
+                logger.info(
+                    "DFlash/DSpark: cached pre-transposed _fused_kv_weight_t %s.",
+                    list(fused_t.shape),
+                )
+
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
         model_loader = get_model_loader(self.vllm_config.load_config)
@@ -344,18 +502,29 @@ class DFlashProposer:
 
     def draft_forward_buckets(self) -> list[int]:
         """Buckets a draft forward runs at: a full block up to a full chunk
-        (see _max_chunk_reqs)."""
+        (see _max_chunk_reqs).
+
+        Filters to multiples of ``self.block_size`` when available so
+        non-block verify buckets never trigger invalid partial-block forwards.
+        """
         max_draft_tokens = self._get_padded_len(
             self._max_chunk_reqs() * self.block_size
         )
-        return [
+        paddings = self._draft_token_paddings()
+        aligned = [
             b
-            for b in self._draft_token_paddings()
-            if self.block_size <= b <= max_draft_tokens
+            for b in paddings
+            if self.block_size <= b <= max_draft_tokens and b % self.block_size == 0
         ]
+        if aligned:
+            return aligned
+        return [b for b in paddings if self.block_size <= b <= max_draft_tokens]
 
     def _get_padded_len(self, target_len: int) -> int:
         paddings = self._draft_token_paddings()
+        for p in paddings:
+            if p >= target_len and p % self.block_size == 0:
+                return p
         for p in paddings:
             if p >= target_len:
                 return p
@@ -571,6 +740,152 @@ class DFlashProposer:
                 "hidden states for the configured target_layer_ids."
             )
 
+    @contextlib.contextmanager
+    def _draft_kv_write_sw1(self):
+        """Temporarily narrow each draft layer's RPA ``sliding_window`` to 1
+        during context-KV writes so RPA skips past KV pages while still
+        writing every new K/V token bit-identically (``TPU_DFLASH_KV_WRITE_SW1``).
+        """
+        if not envs.TPU_DFLASH_KV_WRITE_SW1:
+            yield
+            return
+        draft_model = self.draft_model
+        layers = getattr(getattr(draft_model, "model", None), "layers", None)
+        if not layers:
+            yield
+            return
+        saved: list[tuple[Any, int | None]] = []
+        for layer in layers:
+            attn_obj = getattr(getattr(layer, "self_attn", None), "attn", None)
+            attn_impl = getattr(attn_obj, "impl", None)
+            if attn_impl is None or not hasattr(attn_impl, "sliding_window"):
+                continue
+            if (
+                getattr(attn_impl, "rpa_kernel_bundled", None) is not None
+                or getattr(attn_impl, "dcp_world_size", 1) > 1
+            ):
+                continue
+            orig_sw = attn_impl.sliding_window
+            if orig_sw is None or orig_sw > 1:
+                attn_impl.sliding_window = 1
+                if not self._prebuild_sw1_kernel(attn_impl, attn_obj):
+                    attn_impl.sliding_window = orig_sw
+                    continue
+                saved.append((attn_impl, orig_sw))
+        try:
+            yield
+        finally:
+            for attn_impl, orig_sw in saved:
+                attn_impl.sliding_window = orig_sw
+
+    def _prebuild_sw1_kernel(self, attn_impl, attn_obj) -> bool:
+        """Eagerly build and cache the ``sliding_window=1`` RPA kernel variant
+        outside ``torch.compile`` so ``pallas.jax_op`` construction stays traced.
+        """
+        if id(attn_impl) in self._sw1_prepared_impls:
+            return True
+        build = getattr(attn_impl, "_build_rpa_kernel", None)
+        if build is None:
+            self._sw1_prepared_impls.add(id(attn_impl))
+            return True
+        try:
+            quantized = bool(getattr(attn_impl, "kv_cache_quantized_dtype", None))
+            build(
+                None,
+                getattr(attn_obj, "_k_scale_float", None) if quantized else None,
+                getattr(attn_obj, "_v_scale_float", None) if quantized else None,
+                skip_kv_update=getattr(attn_impl, "kv_sharing_target_layer_name", None)
+                is not None,
+                use_pcp_streaming=False,
+                cp_kv_cache_interleave_size=0,
+                block_major=getattr(attn_impl, "_bm_kernel", False),
+            )
+        except Exception as e:
+            logger.warning(
+                "DFlash/DSpark: could not prebuild sliding_window=1 RPA kernel "
+                "(%s: %s); context-KV writes keep the full draft window.",
+                type(e).__name__,
+                e,
+            )
+            return False
+        self._sw1_prepared_impls.add(id(attn_impl))
+        return True
+
+    def _prepare_sw1_layer_mask(self) -> tuple[bool, ...]:
+        """Prebuild ``sliding_window=1`` RPA kernels outside ``torch.compile``
+        and return a static per-layer bool tuple for the fused ctx+draft graph.
+        """
+        layers = getattr(getattr(self.draft_model, "model", None), "layers", None)
+        if not layers:
+            return ()
+        if not envs.TPU_DFLASH_KV_WRITE_SW1:
+            return (False,) * len(layers)
+        mask: list[bool] = []
+        for layer in layers:
+            attn_obj = getattr(getattr(layer, "self_attn", None), "attn", None)
+            attn_impl = getattr(attn_obj, "impl", None)
+            if (
+                attn_impl is None
+                or not hasattr(attn_impl, "sliding_window")
+                or getattr(attn_impl, "rpa_kernel_bundled", None) is not None
+                or getattr(attn_impl, "dcp_world_size", 1) > 1
+            ):
+                mask.append(False)
+                continue
+            orig_sw = attn_impl.sliding_window
+            if orig_sw is None or orig_sw > 1:
+                attn_impl.sliding_window = 1
+                try:
+                    ok = self._prebuild_sw1_kernel(attn_impl, attn_obj)
+                finally:
+                    attn_impl.sliding_window = orig_sw
+                mask.append(ok)
+            else:
+                mask.append(False)
+        return tuple(mask)
+
+    def _fuse_ctx_kv_enabled(self) -> bool:
+        """Whether to fuse context-KV write + draft forward into one XLA graph.
+
+        Opt-in via ``envs.TPU_DFLASH_FUSE_CTX_KV``; disabled under EP-DP lockstep
+        to preserve phase-ordered collective pairing with idle DP ranks, and
+        disabled for custom-precompute draft models.
+        """
+        if not envs.TPU_DFLASH_FUSE_CTX_KV:
+            return False
+        if self.draft_model is None:
+            return False
+        if self._dp_lockstep_sharded():
+            return False
+        return not (
+            callable(
+                getattr(self.draft_model, "tpu_precompute_and_store_context_kv", None)
+            )
+            or getattr(type(self.draft_model), "owns_context_kv", False)
+        )
+
+    def _fused_ctx_draft_pairs(self) -> list[tuple[int, int]]:
+        """Bounded ``(ctx_tokens, draft_tokens)`` pairs for the fused graph."""
+        max_ctx = envs.TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS
+        target_buckets = sorted(self.runner.num_tokens_paddings)
+        draft_buckets = sorted(self.draft_forward_buckets())
+        target_set = set(target_buckets)
+        verify_len = int(self.speculative_config.num_speculative_tokens) + 1
+        av_enabled = bool(
+            getattr(self.speculative_config, "enable_adaptive_verification", False)
+        )
+        include_trimmed = av_enabled or envs.TPU_DFLASH_FUSE_CTX_KV_TRIMMED
+        pairs: set[tuple[int, int]] = set()
+        for b in draft_buckets:
+            reqs = b // self.block_size
+            full_need = reqs * verify_len
+            t_full = next((t for t in target_buckets if t >= full_need), None)
+            if t_full is not None and (max_ctx <= 0 or t_full <= max_ctx):
+                pairs.add((t_full, b))
+            if include_trimmed and b in target_set and (max_ctx <= 0 or b <= max_ctx):
+                pairs.add((b, b))
+        return sorted(pairs)
+
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """
         Projects the target model's hidden states into the draft model's KV cache.
@@ -592,8 +907,11 @@ class DFlashProposer:
         positions = positions[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
 
-        with set_vllm_model_wrapper_context(
-            mesh=self.runner.mesh, vllm_config=self.vllm_config
+        with (
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+            self._draft_kv_write_sw1(),
         ):
             self._tpu_precompute_and_update_kv_cache(
                 target_hidden, positions, draft_md_tuple
@@ -666,54 +984,129 @@ class DFlashProposer:
 
         block_size = self.block_size
 
-        # EP-DP lockstep: a rank whose step produced fewer chunks than the
-        # DP-group max must pad each draft phase to the group's chunk count —
-        # collectives pair across ranks by emission order, and propose emits
-        # ALL KV updates before ALL draft forwards, so the padding must
-        # follow the same phase structure (never interleave per chunk).
-        # 1. Hoist all KV cache updates across chunks to the top of propose
-        extra_chunks = self._update_context_kv(chunks)
-
-        # 2. Process each chunk
-        draft_logits_per_chunk = []
-        for i, chunk in enumerate(chunks):
+        # Single-chunk fused decode fast path (TPU_DFLASH_FUSE_CTX_KV=1):
+        # combine context-KV precompute+write and draft forward+sample into one
+        # compiled XLA graph so TPU skips the inter-module barrier stall.
+        if len(chunks) == 1 and self._fuse_ctx_kv_enabled():
+            chunk = chunks[0]
+            self._require_aux_hidden_states(chunk)
+            target_hidden = chunk.aux_hidden_states
+            num_ctx = target_hidden[0].shape[0]
             next_tokens_device = (
-                next_tokens_per_chunk[i] if next_tokens_per_chunk else None
+                next_tokens_per_chunk[0] if next_tokens_per_chunk else None
             )
-            chunk_seed = device_seed[i] if device_seed is not None else None
+            chunk_seed = device_seed[0] if device_seed is not None else None
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
             )
             padded_len = input_ids.shape[0]
+            if self._fused_pairs_set is None:
+                self._fused_pairs_set = set(self._fused_ctx_draft_pairs())
+            use_fused = (num_ctx, padded_len) in self._fused_pairs_set
             draft_attn_metadata = self._build_draft_attn_metadata(
                 chunk, padded_len, seq_lens
             )
-            # The padding mask still describes the target's last chunk; a
-            # MoE draft layer would skip real draft rows past its valid count.
             token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+            if use_fused:
+                ctx_positions = chunk.position_ids
+                if ctx_positions.dim() > 1:
+                    ctx_positions = ctx_positions[0]
+                ctx_positions = ctx_positions[:num_ctx]
+                ctx_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
+                sw1_mask = self._prepare_sw1_layer_mask()
+                with (
+                    set_forward_context(
+                        draft_attn_metadata,
+                        self.vllm_config,
+                        num_tokens=padded_len,
+                        num_tokens_across_dp=runner._dp_num_tokens_across_dp(
+                            padded_len
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=self.runner.mesh, vllm_config=self.vllm_config
+                    ),
+                ):
+                    draft_tokens_chunk, draft_aux = self._tpu_fused_ctx_and_draft(
+                        target_hidden,
+                        ctx_positions,
+                        ctx_md_tuple,
+                        input_ids,
+                        positions,
+                        block_size,
+                        sw1_mask,
+                    )
+            else:
+                self._update_context_kv(chunks)
+                with (
+                    set_forward_context(
+                        draft_attn_metadata,
+                        self.vllm_config,
+                        num_tokens=padded_len,
+                        num_tokens_across_dp=runner._dp_num_tokens_across_dp(
+                            padded_len
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=self.runner.mesh, vllm_config=self.vllm_config
+                    ),
+                ):
+                    draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
+                        input_ids, positions, block_size
+                    )
+            draft_logits_per_chunk = [draft_tokens_chunk]
+            self._observe_draft_aux(draft_aux, 0, chunk)
+        else:
+            # EP-DP lockstep: a rank whose step produced fewer chunks than the
+            # DP-group max must pad each draft phase to the group's chunk count —
+            # collectives pair across ranks by emission order, and propose emits
+            # ALL KV updates before ALL draft forwards, so the padding must
+            # follow the same phase structure (never interleave per chunk).
+            # 1. Hoist all KV cache updates across chunks to the top of propose
+            extra_chunks = self._update_context_kv(chunks)
 
-            with (
-                # Precomputed so set_forward_context does not run its
-                # own cross-DP CPU all_reduce per draft forward; must
-                # pair exactly with the idle replay's calls.
-                set_forward_context(
-                    draft_attn_metadata,
-                    self.vllm_config,
-                    num_tokens=padded_len,
-                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
-                ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.vllm_config
-                ),
-            ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+            # 2. Process each chunk
+            draft_logits_per_chunk = []
+            for i, chunk in enumerate(chunks):
+                next_tokens_device = (
+                    next_tokens_per_chunk[i] if next_tokens_per_chunk else None
                 )
+                chunk_seed = device_seed[i] if device_seed is not None else None
+                input_ids, positions, seq_lens = self._prepare_dflash_inputs(
+                    chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
+                )
+                padded_len = input_ids.shape[0]
+                draft_attn_metadata = self._build_draft_attn_metadata(
+                    chunk, padded_len, seq_lens
+                )
+                # The padding mask still describes the target's last chunk; a
+                # MoE draft layer would skip real draft rows past its valid count.
+                token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
 
-            draft_logits_per_chunk.append(draft_tokens_chunk)
-            self._observe_draft_aux(draft_aux, i, chunk)
-        for _ in range(extra_chunks):
-            self._dp_dummy_forward()
+                with (
+                    # Precomputed so set_forward_context does not run its
+                    # own cross-DP CPU all_reduce per draft forward; must
+                    # pair exactly with the idle replay's calls.
+                    set_forward_context(
+                        draft_attn_metadata,
+                        self.vllm_config,
+                        num_tokens=padded_len,
+                        num_tokens_across_dp=runner._dp_num_tokens_across_dp(
+                            padded_len
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=self.runner.mesh, vllm_config=self.vllm_config
+                    ),
+                ):
+                    draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
+                        input_ids, positions, block_size
+                    )
+
+                draft_logits_per_chunk.append(draft_tokens_chunk)
+                self._observe_draft_aux(draft_aux, i, chunk)
+            for _ in range(extra_chunks):
+                self._dp_dummy_forward()
 
         # 3. Extract K tokens from logits
         if return_device:
@@ -781,6 +1174,30 @@ class DFlashProposer:
                     self._dummy_draft_forward(
                         num_tokens=num_tokens, use_max_model_len=False, sync=True
                     )
+
+            if self._fuse_ctx_kv_enabled():
+                fused_pairs = self._fused_ctx_draft_pairs()
+                self._fused_pairs_set = set(fused_pairs)
+                logger.info(
+                    "DFlash/DSpark: TPU_DFLASH_FUSE_CTX_KV enabled; "
+                    "precompiling %d fused (ctx, draft) pairs: %s",
+                    len(fused_pairs),
+                    fused_pairs,
+                )
+                for ctx_tokens, draft_tokens in fused_pairs:
+                    self._dummy_fused_ctx_and_draft(
+                        ctx_tokens=ctx_tokens,
+                        draft_tokens=draft_tokens,
+                        use_max_model_len=True,
+                        sync=True,
+                    )
+                    if runner.most_model_len is not None:
+                        self._dummy_fused_ctx_and_draft(
+                            ctx_tokens=ctx_tokens,
+                            draft_tokens=draft_tokens,
+                            use_max_model_len=False,
+                            sync=True,
+                        )
 
     def _dummy_kv_update_inputs(
         self,
@@ -854,8 +1271,11 @@ class DFlashProposer:
         dummy_positions = cast(torch.Tensor, dummy_attn_metadata.input_positions)
         assert self.draft_model is not None
 
-        with set_vllm_model_wrapper_context(
-            mesh=runner.mesh, vllm_config=self.vllm_config
+        with (
+            set_vllm_model_wrapper_context(
+                mesh=runner.mesh, vllm_config=self.vllm_config
+            ),
+            self._draft_kv_write_sw1(),
         ):
             out = self._tpu_precompute_and_update_kv_cache(
                 dummy_hidden,
@@ -932,6 +1352,85 @@ class DFlashProposer:
         ):
             draft_tokens_chunk, _ = self._dflash_forward_and_sample(
                 input_ids, positions, block_size
+            )
+            synchronize_tensors(draft_tokens_chunk, wait=sync)
+
+    def _dummy_fused_ctx_and_draft(
+        self,
+        ctx_tokens: int,
+        draft_tokens: int,
+        use_max_model_len: bool,
+        sync: bool,
+    ) -> None:
+        """One fused context-KV update + draft forward on constant dummies."""
+        runner = self.runner
+        block_size = self.block_size
+        if draft_tokens < block_size:
+            raise ValueError(
+                f"DFlash draft-forward bucket {draft_tokens} is smaller than "
+                f"its query block size {block_size}"
+            )
+        if use_max_model_len:
+            ctx_num_reqs = runner.num_reqs_max_model_len
+            ctx_num_blocks = runner.max_num_blocks_per_req
+        else:
+            assert runner.num_reqs_most_model_len is not None
+            assert runner.num_blocks_per_most_len_req is not None
+            ctx_num_reqs = runner.num_reqs_most_model_len
+            ctx_num_blocks = runner.num_blocks_per_most_len_req
+        dummy_hidden, dummy_ctx_md = self._dummy_kv_update_inputs(
+            ctx_tokens, ctx_num_reqs, ctx_num_blocks
+        )
+        dummy_ctx_positions = cast(torch.Tensor, dummy_ctx_md.input_positions)
+        assert self.draft_model is not None
+        ctx_md_tuple = tuple([dummy_ctx_md] * len(self.draft_model.model.layers))
+
+        input_ids = torch.zeros((draft_tokens,), dtype=torch.int32).to(runner.device)
+        positions = torch.zeros(draft_tokens, dtype=torch.int32).to(runner.device)
+        actual_num_reqs = draft_tokens // block_size
+        num_tokens_per_req = draft_tokens // actual_num_reqs
+        query_lens = [num_tokens_per_req] * actual_num_reqs
+        query_start_loc = torch.cumsum(
+            torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
+        ).to(runner.device)
+        seq_lens = (
+            torch.ones((actual_num_reqs,), dtype=torch.int32).to(runner.device)
+            * num_tokens_per_req
+        )
+        request_distribution = torch.tensor(
+            [0, 0, actual_num_reqs], dtype=torch.int32
+        ).to(runner.device)
+        per_layer_attn_metadata = self._build_attn_metadata_for_draft(
+            num_reqs=actual_num_reqs,
+            start_index=0,
+            use_max_model_len=use_max_model_len,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            request_distribution=request_distribution,
+            position_ids_override=positions,
+            padded_num_reqs=actual_num_reqs,
+        )
+        token_padding.mark_padding(0, draft_tokens)
+        sw1_mask = self._prepare_sw1_layer_mask()
+        with (
+            set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=draft_tokens,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(draft_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
+            draft_tokens_chunk, _ = self._tpu_fused_ctx_and_draft(
+                dummy_hidden,
+                dummy_ctx_positions,
+                ctx_md_tuple,
+                input_ids,
+                positions,
+                block_size,
+                sw1_mask,
             )
             synchronize_tensors(draft_tokens_chunk, wait=sync)
 
@@ -1030,6 +1529,19 @@ class DFlashProposer:
         tensor for all layers at once using `_fused_kv_weight`. We then reshape and
         compute RoPE across all layers simultaneously in a single vectorized operation.
         """
+        return DFlashProposer._precompute_and_update_kv_cache_impl(
+            self, hidden_states, positions, draft_md_tuple
+        )
+
+    def _precompute_and_update_kv_cache_impl(
+        self,
+        hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+        sw1_layer_mask: tuple[bool, ...] | None = None,
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
+        """Unwrapped body shared by ``_tpu_precompute_and_update_kv_cache`` and
+        ``_tpu_fused_ctx_and_draft``."""
         assert self.draft_model is not None
         self_model = self.draft_model.model
         if isinstance(hidden_states, (list, tuple)):
@@ -1057,7 +1569,28 @@ class DFlashProposer:
         # `combine_hidden_states` is the modern spelling; bare `fc` is what
         # drafters that predate it expose. The concatenated width is one
         # target hidden size per tagged layer.
-        if hasattr(self.draft_model, "combine_hidden_states"):
+        if getattr(self, "_use_sharded_fc", False):
+            assert self._local_fc_weight is not None
+            fc_rank_t = getattr(self, "_fc_rank_t", None)
+            if fc_rank_t is not None:
+                local_in = (
+                    target_hidden.view(
+                        target_hidden.shape[0],
+                        self._fc_tp_size,
+                        self._fc_col_chunk,
+                    )
+                    .index_select(1, fc_rank_t)
+                    .squeeze(1)
+                    .to(self._local_fc_weight.dtype)
+                )
+            else:
+                local_in = target_hidden[:, self._fc_col_start : self._fc_col_end].to(
+                    self._local_fc_weight.dtype
+                )
+            target_hidden = tensor_model_parallel_all_reduce(
+                torch.matmul(local_in, self._local_fc_weight)
+            )
+        elif hasattr(self.draft_model, "combine_hidden_states"):
             target_hidden = self.draft_model.combine_hidden_states(target_hidden)
         elif (fc_layer := getattr(self_model, "fc", None)) is not None:
             target_hidden = fc_layer(target_hidden)
@@ -1069,9 +1602,18 @@ class DFlashProposer:
 
         # Project target_hidden to K and V dims for all draft layers
         # all_kv_flat shape: [num_ctx, L * 2 * nkv * hd]
-        all_kv_flat = F.linear(
-            target_hidden, self_model._fused_kv_weight, self_model._fused_kv_bias
-        )
+        fused_kv_t = getattr(self, "_fused_kv_weight_t", None)
+        if fused_kv_t is not None:
+            if self_model._fused_kv_bias is None:
+                all_kv_flat = torch.matmul(target_hidden, fused_kv_t)
+            else:
+                all_kv_flat = torch.addmm(
+                    self_model._fused_kv_bias, target_hidden, fused_kv_t
+                )
+        else:
+            all_kv_flat = F.linear(
+                target_hidden, self_model._fused_kv_weight, self_model._fused_kv_bias
+            )
 
         num_ctx = all_kv_flat.shape[0]
         L = len(self_model.layers)
@@ -1097,38 +1639,65 @@ class DFlashProposer:
         else:
             all_k_normed = all_k
 
-        # Apply rotary_emb once across all layers by flattening L and nkv
+        # Apply rotary_emb once across all layers on K only (rotating a zero
+        # dummy Q is a no-op), then reuse a single [num_ctx, nq, hd] zeros buffer.
         all_k_flat2 = all_k_normed.view(L * num_ctx, nkv, hd)
         positions_repeated = positions.repeat(L)
+        roped_k_flat, _ = self_model.layers[0].self_attn.rotary_emb(
+            positions_repeated, all_k_flat2, None
+        )
+        roped_k_all = roped_k_flat.view(L, num_ctx, nkv, hd)
         nq = self_model.layers[0].self_attn.num_heads
         dummy_q = torch.zeros(
-            (L * num_ctx, nq, hd),
+            (num_ctx, nq, hd),
             device=target_hidden.device,
             dtype=target_hidden.dtype,
         )
-        dummy_q_roped_flat, roped_k_flat = self_model.layers[0].self_attn.rotary_emb(
-            positions_repeated, dummy_q, all_k_flat2
-        )
-        roped_k_all = roped_k_flat.view(L, num_ctx, nkv, hd)
-        roped_q_all = dummy_q_roped_flat.view(L, num_ctx, nq, hd)
 
         # 2. update kv cache in the compiled graph so XLA can fuse the mutations
         for i, layer in enumerate(self.draft_model.model.layers):
             attn_obj = layer.self_attn.attn
             kv_cache = attn_obj.kv_cache
             attn_impl = attn_obj.impl
-
+            use_sw1 = sw1_layer_mask is not None and sw1_layer_mask[i]
+            orig_sw = attn_impl.sliding_window if use_sw1 else None
+            if use_sw1:
+                attn_impl.sliding_window = 1
             # Use normal forward pass to run RPA v3 and update KV cache
             attn_impl.forward(
                 layer=attn_obj,
-                query=roped_q_all[i],
+                query=dummy_q,
                 key=roped_k_all[i],
                 value=all_v[i],
                 kv_cache=kv_cache,
                 attn_metadata=draft_md_tuple[i],
             )
+            if use_sw1:
+                attn_impl.sliding_window = orig_sw
 
         return hidden_states
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_fused_ctx_and_draft(
+        self,
+        hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
+        ctx_positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        sw1_layer_mask: tuple[bool, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single XLA graph fusing context-KV precompute+write and draft
+        forward+sample (opt-in via ``TPU_DFLASH_FUSE_CTX_KV=1``).
+        """
+        self._precompute_and_update_kv_cache_impl(
+            hidden_states,
+            ctx_positions,
+            draft_md_tuple,
+            sw1_layer_mask=sw1_layer_mask,
+        )
+        return self._forward_and_sample_impl(input_ids, positions, block_size)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _dflash_forward_and_sample(
@@ -1144,6 +1713,18 @@ class DFlashProposer:
           2. Slices out the K mask tokens (skipping slot 0 base token).
           3. Computes draft logits and performs greedy argmax sampling in-graph.
         """
+        return DFlashProposer._forward_and_sample_impl(
+            self, input_ids, positions, block_size
+        )
+
+    def _forward_and_sample_impl(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unwrapped body shared by ``_dflash_forward_and_sample`` and
+        ``_tpu_fused_ctx_and_draft``."""
         # 1. Forward pass through draft model backbone
         assert self.draft_model is not None
         hidden = self.draft_model.model(

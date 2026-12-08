@@ -424,3 +424,459 @@ def test_num_lookahead_tokens_honors_dspark_draft_block_size(monkeypatch):
     assert cfg.num_lookahead_tokens == 8
     cfg.device_config.device_type = "cpu"
     assert cfg.num_lookahead_tokens == 3
+
+
+def test_pack_f32_idx_i64_monotonic_and_tie_breaks_lowest_id():
+    """Signed int64 bit-packing preserves IEEE-754 float32 ordering (including
+    +-inf, subnormals, and -0.0 == +0.0) and breaks ties to lowest token id."""
+    from vllm_torchtpu.spec_decode.dspark import _pack_f32_idx_i64, _unpack_idx_i64
+
+    ordered_vals = [
+        float("-inf"),
+        -1e30,
+        -100.5,
+        -1.0,
+        -1e-38,
+        -1e-42,
+        0.0,
+        1e-42,
+        1e-38,
+        1.0,
+        100.5,
+        1e30,
+        float("inf"),
+    ]
+    t = torch.tensor(ordered_vals, dtype=torch.float32)
+    packed = _pack_f32_idx_i64(t, torch.full_like(t, 42, dtype=torch.int64))
+    assert all(
+        int(packed[i]) < int(packed[i + 1]) for i in range(len(ordered_vals) - 1)
+    )
+    assert _unpack_idx_i64(packed).tolist() == [42] * len(ordered_vals)
+
+    p_zero = _pack_f32_idx_i64(
+        torch.tensor([-0.0, +0.0], dtype=torch.float32),
+        torch.tensor([7, 99], dtype=torch.int64),
+    )
+    assert int(_unpack_idx_i64(p_zero.max())) == 7
+    p_zero_rev = _pack_f32_idx_i64(
+        torch.tensor([+0.0, -0.0], dtype=torch.float32),
+        torch.tensor([99, 7], dtype=torch.int64),
+    )
+    assert int(_unpack_idx_i64(p_zero_rev.max())) == 7
+
+    big_idxs = torch.tensor(
+        [0, 262143, (1 << 24) + 5, (1 << 31) + 7, (1 << 32) - 1], dtype=torch.int64
+    )
+    p_big = _pack_f32_idx_i64(
+        torch.full((len(big_idxs),), -3.25, dtype=torch.float32), big_idxs
+    )
+    assert _unpack_idx_i64(p_big).tolist() == big_idxs.tolist()
+    assert all(int(p_big[i]) > int(p_big[i + 1]) for i in range(len(big_idxs) - 1))
+
+
+@pytest.mark.parametrize("mode", ["all_gather", "all_reduce_max", "all_reduce_sum"])
+def test_markov_collective_modes_exact_ties_and_neg_inf(monkeypatch, mode: str):
+    """All three TP Markov argmax collective modes match full-vocab argmax on
+    ties, negative values, -0.0/+0.0, and -inf."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    tp_size = 4
+    rank_vals = torch.tensor(
+        [
+            [2.0, -2.5, -0.0, float("-inf"), float("-inf")],
+            [5.0, -2.5, -1.0, float("-inf"), float("-inf")],
+            [4.9, -2.5, +0.0, float("-inf"), -1.0],
+            [5.0, -2.5, -3.0, float("-inf"), float("-inf")],
+        ],
+        dtype=torch.float32,
+    )
+    rank_idxs = torch.tensor(
+        [
+            [5, 0, 12, 3, 1],
+            [35, 32, 40, 33, 34],
+            [70, 64, 71, 65, 77],
+            [99, 96, 98, 97, 100],
+        ],
+        dtype=torch.int64,
+    )
+    expected = [35, 0, 12, 3, 77]
+
+    proposers = []
+    for r in range(tp_size):
+        p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+        p._markov_tp_size = tp_size
+        p._markov_collective = mode
+        if mode == "all_reduce_sum":
+            m = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+            m[0, r, 0] = True
+            p._markov_rank_mask = m
+        proposers.append(p)
+
+    if mode == "all_gather":
+        gathered = torch.cat(
+            [
+                torch.stack([rank_vals[r], rank_idxs[r].float()], dim=-1)
+                for r in range(tp_size)
+            ],
+            dim=-1,
+        )
+        monkeypatch.setattr(
+            dspark_mod, "tensor_model_parallel_all_gather", lambda _t, dim=-1: gathered
+        )
+    elif mode == "all_reduce_max":
+        packed_all = torch.stack(
+            [
+                dspark_mod._pack_f32_idx_i64(rank_vals[r], rank_idxs[r])
+                for r in range(tp_size)
+            ],
+            dim=0,
+        )
+        reduced_max = packed_all.max(dim=0).values
+        monkeypatch.setattr(
+            dspark_mod, "_tp_all_reduce_max_i64", lambda _t: reduced_max
+        )
+    else:
+        summed = torch.stack(
+            [
+                torch.where(
+                    proposers[r]._markov_rank_mask,
+                    torch.stack([rank_vals[r], rank_idxs[r].float()], dim=-1).unsqueeze(
+                        1
+                    ),
+                    0.0,
+                )
+                for r in range(tp_size)
+            ],
+            dim=0,
+        ).sum(dim=0)
+        assert not torch.isnan(summed).any()
+        monkeypatch.setattr(
+            dspark_mod, "tensor_model_parallel_all_reduce", lambda _t: summed
+        )
+
+    for r, p in enumerate(proposers):
+        out = p._gather_tp_argmax(rank_vals[r], rank_idxs[r])
+        assert out.tolist() == expected
+
+
+class _ToyFullDraft(torch.nn.Module):
+    has_own_lm_head = False
+    has_own_embed_tokens = False
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        vocab_size: int,
+        markov_rank: int,
+        tp_rank: int,
+        tp_size: int,
+        org_vocab_size: int,
+        logit_scale: float,
+        weights: dict[str, torch.Tensor],
+    ):
+        super().__init__()
+        import torch.nn.functional as F
+
+        self._F = F
+        self.weights = weights
+        self.logit_scale = logit_scale
+        self.shard_size = vocab_size // tp_size
+        self.start = tp_rank * self.shard_size
+        self.end = min(self.start + self.shard_size, org_vocab_size)
+        self.lm_head = SimpleNamespace(
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            shard_indices=SimpleNamespace(
+                org_vocab_start_index=self.start,
+                org_vocab_end_index=self.end,
+                num_added_elements=0,
+            ),
+        )
+        self.logits_processor = SimpleNamespace(
+            soft_cap=None,
+            scale=logit_scale,
+            logits_as_input=False,
+            org_vocab_size=org_vocab_size,
+            head_dtype=None,
+        )
+        markov_w2 = SimpleNamespace(
+            tp_size=1,
+            bias=None,
+            quant_method=None,
+            weight=weights["markov_w2"],
+        )
+        self.model = self._ModelWrapper(
+            markov_head=SimpleNamespace(markov_w2=markov_w2),
+            confidence_head=object(),
+            hidden_out=weights["hidden_out"],
+        )
+
+    class _ModelWrapper:
+        def __init__(self, *, markov_head, confidence_head, hidden_out):
+            self.markov_head = markov_head
+            self.confidence_head = confidence_head
+            self._hidden_out = hidden_out
+
+        def __call__(self, input_ids, positions):
+            return self._hidden_out
+
+    def compute_draft_logits_local(self, hidden):
+        w_local = self.weights["lm_head"][self.start : self.start + self.shard_size]
+        out = self._F.linear(hidden, w_local)
+        if self.logit_scale != 1.0:
+            out = out * self.logit_scale
+        return out
+
+    def compute_draft_logits(self, hidden):
+        w_full = self.weights["lm_head"][: self.logits_processor.org_vocab_size]
+        out = self._F.linear(hidden, w_full)
+        if self.logit_scale != 1.0:
+            out = out * self.logit_scale
+        return out
+
+    def markov_embed(self, prev_ids):
+        return self.weights["markov_w1"][prev_ids]
+
+    def markov_bias(self, markov_embed):
+        out = self._F.linear(markov_embed, self.weights["markov_w2"])
+        if self.logit_scale != 1.0:
+            out = out * self.logit_scale
+        return out
+
+    def map_draft_to_target(self, draft_ids):
+        return draft_ids
+
+    def compute_confidence(self, head_hidden, markov_embed):
+        x = torch.cat([head_hidden, markov_embed], dim=-1)
+        return self._F.linear(
+            x, self.weights["conf_w"], self.weights["conf_b"]
+        ).squeeze(-1)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("mode", ["all_gather", "all_reduce_max", "all_reduce_sum"])
+@pytest.mark.parametrize("draft_block_override", [None, 8])
+def test_sharded_markov_argmax_exact_parity_with_full_vocab(
+    monkeypatch, tp_size: int, mode: str, draft_block_override: int | None
+):
+    """Sharded Markov argmax matches full-vocab greedy Markov bit-for-bit across
+    collectives, padded vocab, confidence head, and VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    g = torch.Generator().manual_seed(123 + tp_size)
+    batch_reqs = 3
+    K = 4
+    block_size = draft_block_override or K
+    hidden_size = 32
+    markov_rank = 16
+    vocab_size = 128
+    org_vocab_size = 120
+
+    weights = {
+        "lm_head": torch.randn(
+            vocab_size, hidden_size, dtype=torch.bfloat16, generator=g
+        ),
+        "markov_w1": torch.randn(
+            org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "markov_w2": torch.randn(
+            org_vocab_size, markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "conf_w": torch.randn(
+            1, hidden_size + markov_rank, dtype=torch.bfloat16, generator=g
+        ),
+        "conf_b": torch.randn(1, dtype=torch.bfloat16, generator=g),
+        "hidden_out": torch.randn(
+            batch_reqs * block_size, hidden_size, dtype=torch.bfloat16, generator=g
+        ),
+    }
+
+    input_ids = torch.full((batch_reqs * block_size,), 4, dtype=torch.int64)
+    input_ids[0::block_size] = torch.tensor([11, 42, 7])
+    positions = torch.arange(batch_reqs * block_size, dtype=torch.int32)
+    forward_fn = DSparkProposer._dflash_forward_and_sample.__wrapped__
+
+    if draft_block_override is not None:
+        monkeypatch.setattr(
+            envs, "VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE", draft_block_override
+        )
+
+    def _make_tp_proposer(r: int):
+        hf = {"dspark_noise_token_id": 7, **_LAYER_IDS}
+        p = _make_proposer(
+            hf, num_speculative_tokens=K, enable_adaptive_verification=True
+        )
+        p._draft_replicated = False
+        p.draft_model = _ToyFullDraft(
+            hidden_size=hidden_size,
+            vocab_size=vocab_size,
+            markov_rank=markov_rank,
+            tp_rank=r,
+            tp_size=tp_size,
+            org_vocab_size=org_vocab_size,
+            logit_scale=0.5,
+            weights=weights,
+        )
+        p.use_confidence_head = True
+        return p
+
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "0")
+    ref_p = _make_tp_proposer(0)
+    ref_p._init_sharded_markov_argmax()
+    assert ref_p._use_sharded_markov_argmax is False
+    ref_tokens, ref_conf = forward_fn(ref_p, input_ids, positions, block_size)
+
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", mode)
+    proposers = []
+    for r in range(tp_size):
+        pr = _make_tp_proposer(r)
+        pr._init_sharded_markov_argmax()
+        assert pr._use_sharded_markov_argmax is True
+        assert pr._markov_collective == mode
+        proposers.append(pr)
+
+    # Precompute rank-lockstep reduction outputs per step so each rank executes
+    # its full forward_fn independently and verifies bit-exact parity.
+    reduced_by_step: list[torch.Tensor] = []
+    prev_ref = input_ids.view(batch_reqs, block_size)[:, 0]
+    local_logits_per_rank = []
+    for pr in proposers:
+        ll = pr.draft_model.compute_draft_logits_local(weights["hidden_out"])
+        ll = ll[..., : pr._markov_vocab_valid_len]
+        local_logits_per_rank.append(ll.view(batch_reqs, block_size, -1))
+    for step_i in range(K):
+        lvs, gis = [], []
+        for r, pr in enumerate(proposers):
+            me = pr.draft_model.markov_embed(prev_ref)
+            lb = torch.matmul(me, pr._local_markov_w2_weight_t) * pr._markov_logit_scale
+            lv, li = (local_logits_per_rank[r][:, step_i] + lb).max(dim=-1)
+            lvs.append(lv)
+            gis.append(li.to(torch.int64) + pr._markov_vocab_start)
+        if mode == "all_gather":
+            red = torch.cat(
+                [
+                    torch.stack([lvs[r].float(), gis[r].float()], dim=-1)
+                    for r in range(tp_size)
+                ],
+                dim=-1,
+            )
+            g3 = red.view(batch_reqs, tp_size, 2)
+            prev_ref = (
+                g3[:, :, 1]
+                .gather(dim=-1, index=g3[:, :, 0].argmax(dim=-1, keepdim=True))
+                .squeeze(-1)
+                .to(torch.int64)
+            )
+        elif mode == "all_reduce_max":
+            red = (
+                torch.stack(
+                    [
+                        dspark_mod._pack_f32_idx_i64(lvs[r], gis[r])
+                        for r in range(tp_size)
+                    ],
+                    dim=0,
+                )
+                .max(dim=0)
+                .values
+            )
+            prev_ref = dspark_mod._unpack_idx_i64(red)
+        else:
+            red = torch.stack(
+                [
+                    torch.where(
+                        proposers[r]._markov_rank_mask,
+                        torch.stack([lvs[r].float(), gis[r].float()], dim=-1).unsqueeze(
+                            1
+                        ),
+                        0.0,
+                    )
+                    for r in range(tp_size)
+                ],
+                dim=0,
+            ).sum(dim=0)
+            prev_ref = (
+                red[:, :, 1]
+                .gather(dim=-1, index=red[:, :, 0].argmax(dim=-1, keepdim=True))
+                .squeeze(-1)
+                .to(torch.int64)
+            )
+        reduced_by_step.append(red)
+
+    for r, pr in enumerate(proposers):
+        it = iter(reduced_by_step)
+        monkeypatch.setattr(
+            dspark_mod,
+            "tensor_model_parallel_all_gather",
+            lambda _t, dim=-1, _it=it: next(_it),
+        )
+        monkeypatch.setattr(
+            dspark_mod, "_tp_all_reduce_max_i64", lambda _t, _it=it: next(_it)
+        )
+        monkeypatch.setattr(
+            dspark_mod, "tensor_model_parallel_all_reduce", lambda _t, _it=it: next(_it)
+        )
+        toks, conf = forward_fn(pr, input_ids, positions, block_size)
+        assert toks.shape == (batch_reqs, K)
+        assert conf.shape == (batch_reqs, K)
+        assert torch.equal(toks, ref_tokens), f"rank {r}: {toks} != {ref_tokens}"
+        torch.testing.assert_close(conf, ref_conf, atol=0.0, rtol=0.0)
+
+
+def test_markov_collective_invalid_env_raises(monkeypatch):
+    p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+    p._draft_replicated = False
+    p.draft_model = _ToyFullDraft(
+        hidden_size=16,
+        vocab_size=32,
+        markov_rank=8,
+        tp_rank=0,
+        tp_size=2,
+        org_vocab_size=32,
+        logit_scale=1.0,
+        weights={
+            "lm_head": torch.zeros(32, 16),
+            "markov_w1": torch.zeros(32, 8),
+            "markov_w2": torch.zeros(32, 8),
+            "conf_w": torch.zeros(1, 24),
+            "conf_b": torch.zeros(1),
+            "hidden_out": torch.zeros(4, 16),
+        },
+    )
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", "invalid_mode")
+    with pytest.raises(ValueError, match="TPU_DSPARK_MARKOV_COLLECTIVE"):
+        p._init_sharded_markov_argmax()
+
+
+def test_dspark_fused_ctx_and_draft_dispatches_markov_impl(monkeypatch):
+    """On DSparkProposer, _tpu_fused_ctx_and_draft runs DSpark's Markov
+    _forward_and_sample_impl (not DFlash's base argmax)."""
+    p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+    seen: list[str] = []
+    monkeypatch.setattr(
+        p,
+        "_precompute_and_update_kv_cache_impl",
+        lambda *_a, **_kw: seen.append("ctx_kv"),
+    )
+    monkeypatch.setattr(
+        DSparkProposer,
+        "_forward_and_sample_impl",
+        lambda _self, ids, pos, bs: (
+            seen.append("dspark_markov")
+            or (torch.full((1, bs), 9, dtype=torch.int64), ids)
+        ),
+    )
+    toks, _ = DSparkProposer._tpu_fused_ctx_and_draft.__wrapped__(
+        p,
+        torch.zeros(4, 8),
+        torch.arange(4, dtype=torch.int32),
+        (),
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32),
+        4,
+        (),
+    )
+    assert seen == ["ctx_kv", "dspark_markov"]
+    assert toks.tolist() == [[9, 9, 9, 9]]

@@ -626,10 +626,12 @@ def test_tpu_precompute_context_kv(device, has_upstream_hook):
 
     self_model.layers = layers
 
-    # Mock rotary_emb: adds positions to keys to verify they map 1-to-1
+    # Mock rotary_emb: adds positions to keys (or query-only arg when keys_flat is None)
     def mock_rotary_emb(positions_rep, dummy_q, keys_flat):
         # positions_rep has shape [L * num_ctx]
-        # keys_flat has shape [L * num_ctx, nkv, hd]
+        if keys_flat is None:
+            roped = dummy_q + positions_rep.view(-1, 1, 1).to(dummy_q.dtype)
+            return roped, None
         roped_k = keys_flat + positions_rep.view(-1, 1, 1).to(keys_flat.dtype)
         return dummy_q, roped_k
 
@@ -1210,3 +1212,287 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
     assert programs() == before, (
         f"{builder} builder compiled a program per request count"
     )
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("flipped", [False, True])
+def test_sharded_fc_row_parallel_parity(monkeypatch, tp_size: int, flipped: bool):
+    """Row-parallel sharded fc matches replicated fc across TP ranks for both
+    stock [out, in] and flipped [in, out] weights."""
+    import torch.nn.functional as F
+
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    g = torch.Generator().manual_seed(77 + tp_size)
+    num_ctx, H, n_aux = 5, 32, 2
+    in_dim = H * n_aux
+    fc_weight = torch.randn(H, in_dim, dtype=torch.bfloat16, generator=g)
+    aux_list = [
+        torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g) for _ in range(n_aux)
+    ]
+    target_concat = torch.cat(aux_list, dim=-1)
+    ref_out = F.linear(target_concat, fc_weight)
+
+    monkeypatch.setenv("TPU_DFLASH_SHARDED_FC", "1")
+    monkeypatch.setattr(
+        dflash_module, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+
+    class VllmUnquantizedLinearMethod:
+        pass
+
+    partials = []
+    for r in range(tp_size):
+        monkeypatch.setattr(
+            dflash_module, "get_tensor_model_parallel_rank", lambda _r=r: _r
+        )
+        p = _make_proposer(draft_tp=tp_size, target_tp=tp_size)
+        fc_obj = SimpleNamespace(
+            weight=fc_weight.transpose(0, 1).contiguous() if flipped else fc_weight,
+            bias=None,
+            quant_method=VllmUnquantizedLinearMethod() if flipped else None,
+        )
+        if flipped:
+            setattr(fc_obj, WEIGHT_FLIPPED_ATTR, True)
+        p.draft_model = SimpleNamespace(
+            model=SimpleNamespace(use_aux_hidden_state=True, fc=fc_obj)
+        )
+        p._init_sharded_fc()
+        assert p._use_sharded_fc is True
+        assert p._local_fc_weight is not None
+        assert p._local_fc_weight.shape == (in_dim // tp_size, H)
+        assert p._fc_rank_t is not None and int(p._fc_rank_t.item()) == r
+        local_in = target_concat[:, p._fc_col_start : p._fc_col_end]
+        partials.append(torch.matmul(local_in, p._local_fc_weight))
+
+    summed = torch.stack(partials, dim=0).sum(dim=0)
+    torch.testing.assert_close(summed, ref_out, atol=2e-1, rtol=2e-2)
+    cos = F.cosine_similarity(
+        summed.float().flatten(), ref_out.float().flatten(), dim=0
+    )
+    assert float(cos) > 0.9999
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_fused_kv_weight_canonical_kn_parity(monkeypatch, with_bias: bool):
+    """Pre-transposed _fused_kv_weight_t + K-only RoPE matches F.linear bit-for-bit."""
+    g = torch.Generator().manual_seed(99 + int(with_bias))
+    L, num_ctx, nq, nkv, hd, H = 2, 4, 4, 2, 16, 32
+    target_hidden = torch.randn(num_ctx, H, dtype=torch.bfloat16, generator=g)
+    fused_kv_w = torch.randn(L * 2 * nkv * hd, H, dtype=torch.bfloat16, generator=g)
+    fused_kv_b = (
+        torch.randn(L * 2 * nkv * hd, dtype=torch.bfloat16, generator=g)
+        if with_bias
+        else None
+    )
+
+    class _RoPE(torch.nn.Module):
+        def forward(self, positions, q, k=None):
+            delta = positions.view(-1, 1, 1).to(q.dtype)
+            if k is None:
+                return q + delta, None
+            return q, k + delta
+
+    def _run(use_t: bool):
+        captured = []
+
+        class _FakeAttnImpl:
+            def forward(self, *, layer, query, key, value, kv_cache, attn_metadata):
+                captured.append((key.clone(), value.clone()))
+
+        layers = [
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    head_dim=hd,
+                    num_kv_heads=nkv,
+                    num_heads=nq,
+                    rotary_emb=_RoPE(),
+                    attn=SimpleNamespace(kv_cache=None, impl=_FakeAttnImpl()),
+                )
+            )
+            for _ in range(L)
+        ]
+        p = _make_proposer(draft_tp=8, target_tp=8)
+        p.draft_model = SimpleNamespace(
+            model=SimpleNamespace(
+                layers=layers,
+                _fused_kv_weight=fused_kv_w,
+                _fused_kv_bias=fused_kv_b,
+            )
+        )
+        monkeypatch.setenv("TPU_DFLASH_TPU_LINEAR", "1" if use_t else "0")
+        p._init_fused_kv_weight_t()
+        assert (p._fused_kv_weight_t is not None) is use_t
+        fn = DFlashProposer._tpu_precompute_and_update_kv_cache.__wrapped__
+        positions = torch.arange(num_ctx, dtype=torch.int32)
+        fn(p, target_hidden, positions, tuple([None] * L))
+        return captured
+
+    ref = _run(False)
+    opt = _run(True)
+    for (rk, rv), (ok, ov) in zip(ref, opt):
+        assert torch.equal(ok, rk)
+        assert torch.equal(ov, rv)
+
+
+def test_draft_kv_write_sw1_and_prebuild(monkeypatch):
+    """_draft_kv_write_sw1 sets sliding_window=1, prebuilds once eagerly, skips
+    bundled/DCP/failing layers, restores on exception, and obeys env opt-out."""
+
+    class _Impl:
+        def __init__(
+            self,
+            sliding_window=32768,
+            *,
+            bundled=False,
+            dcp_world_size=1,
+            fail=False,
+        ):
+            self.sliding_window = sliding_window
+            self.rpa_kernel_bundled = object() if bundled else None
+            self.dcp_world_size = dcp_world_size
+            self.kv_cache_quantized_dtype = torch.float8_e4m3fn
+            self.kv_sharing_target_layer_name = None
+            self._bm_kernel = False
+            self.fail = fail
+            self.builds = []
+
+        def _build_rpa_kernel(self, q_scale, k_scale, v_scale, **kw):
+            if self.fail:
+                raise TypeError("fail")
+            self.builds.append((self.sliding_window, q_scale, k_scale, v_scale, kw))
+
+    ok = _Impl()
+    none_sw = _Impl(sliding_window=None)
+    bundled = _Impl(bundled=True)
+    dcp = _Impl(dcp_world_size=2)
+    bad = _Impl(fail=True)
+
+    p = _make_proposer(draft_tp=8, target_tp=8)
+    p.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(
+                        attn=SimpleNamespace(
+                            impl=im, _k_scale_float=0.5, _v_scale_float=0.25
+                        )
+                    )
+                )
+                for im in (ok, none_sw, bundled, dcp, bad)
+            ]
+        )
+    )
+
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
+    for _ in range(2):
+        with p._draft_kv_write_sw1():
+            assert ok.sliding_window == 1
+            assert none_sw.sliding_window == 1
+            assert bundled.sliding_window == 32768
+            assert dcp.sliding_window == 32768
+            assert bad.sliding_window == 32768
+        assert ok.sliding_window == 32768
+        assert none_sw.sliding_window is None
+
+    assert len(ok.builds) == 1
+    assert ok.builds[0][:4] == (1, None, 0.5, 0.25)
+
+    with pytest.raises(RuntimeError), p._draft_kv_write_sw1():
+        assert ok.sliding_window == 1
+        raise RuntimeError("boom")
+    assert ok.sliding_window == 32768
+
+    monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "0")
+    with p._draft_kv_write_sw1():
+        assert ok.sliding_window == 32768
+        assert none_sw.sliding_window is None
+
+
+def test_fuse_ctx_kv_gating_and_routing(monkeypatch):
+    """_fuse_ctx_kv_enabled disables under EP-DP lockstep; propose() routes
+    eligible single-chunk decode to fused graph and falls back cleanly."""
+    monkeypatch.setattr(
+        dflash_module,
+        "set_forward_context",
+        lambda *_a, **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(dflash_module.token_padding, "mark_padding", lambda *_a: None)
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV", "1")
+    monkeypatch.setenv("TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS", "128")
+    monkeypatch.setenv("TPU_DFLASH_DEBUG", "0")
+
+    p_lock = _make_proposer(draft_tp=8, target_tp=8)
+    p_lock.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+    p_lock.runner = SimpleNamespace(
+        num_tokens_paddings=[1, 8, 16, 32, 64, 128, 1024],
+        num_reqs_max_model_len=16,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    assert p_lock._fuse_ctx_kv_enabled() is False
+
+    def _run(chunk_ctx_lens: list[int]):
+        calls: list[str] = []
+        p = _make_proposer(draft_tp=4, target_tp=4)
+        p.speculative_config.num_speculative_tokens = 3
+        p.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+        p.runner = SimpleNamespace(
+            input_batch=SimpleNamespace(num_reqs=len(chunk_ctx_lens)),
+            num_tokens_paddings=[1, 8, 16, 32, 64, 128, 1024],
+            num_reqs_max_model_len=16,
+            num_reqs_most_model_len=None,
+            mesh=None,
+            _dp_lockstep_enabled=lambda: False,
+            _dp_num_tokens_across_dp=lambda n: n,
+        )
+        p._draft_replicated = False
+        assert p._fuse_ctx_kv_enabled() is True
+        p.draft_chunks = [
+            SimpleNamespace(
+                aux_hidden_states=[torch.zeros(cl, 4)],
+                position_ids=torch.arange(cl, dtype=torch.int32),
+                attn_metadata={},
+                num_reqs=1,
+                start_index=idx,
+            )
+            for idx, cl in enumerate(chunk_ctx_lens)
+        ]
+        p._prepare_dflash_inputs = lambda *_a, **_kw: (
+            calls.append("prep")
+            or (
+                torch.zeros(8, dtype=torch.int32),
+                torch.zeros(8, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+            )
+        )
+        p._build_draft_attn_metadata = lambda *_a, **_kw: {}
+        p._build_draft_layer_metadata = lambda *_a, **_kw: ()
+        p._prepare_sw1_layer_mask = lambda: ()
+        p._observe_draft_aux = lambda *_a, **_kw: None
+        p._update_context_kv = lambda _c: calls.append("kv_unfused") or 0
+        p._dflash_forward_and_sample = lambda *_a: (
+            calls.append("fwd_unfused")
+            or (torch.ones(1, 4, dtype=torch.int64), torch.zeros(8, 4))
+        )
+        p._tpu_fused_ctx_and_draft = lambda *_a: (
+            calls.append("fused")
+            or (torch.full((1, 4), 2, dtype=torch.int64), torch.zeros(8, 4))
+        )
+        out = DFlashProposer.propose(p, None, [], None, None, return_device=True)
+        return calls, out
+
+    calls, out = _run([8])
+    assert calls == ["prep", "fused"]
+    assert out[0].tolist() == [[2] * 4]
+
+    calls, out = _run([1024])
+    assert calls == ["prep", "kv_unfused", "fwd_unfused"]
+    assert out[0].tolist() == [[1] * 4]
+
+    calls, _ = _run([16, 16])
+    assert calls == ["kv_unfused", "prep", "fwd_unfused", "prep", "fwd_unfused"]

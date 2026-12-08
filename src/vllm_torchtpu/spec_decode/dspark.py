@@ -34,10 +34,16 @@ drafts with the checkpoint's confidence head (``adaptive_verification.py``).
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import torch
 from vllm.config import VllmConfig
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.parallel_state import get_tp_group
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -45,6 +51,44 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
 
 logger = init_logger(__name__)
+
+_VALID_MARKOV_COLLECTIVES = frozenset(
+    {"all_gather", "all_reduce_max", "all_reduce_sum"}
+)
+
+
+def _pack_f32_idx_i64(vals: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Bijectively pack ``(f32_val, int_idx)`` into signed ``int64`` for MAX
+    all-reduce.
+
+    Order-preserving for all finite and ``±inf`` IEEE-754 float32 values:
+    ``-0.0`` is canonicalized to ``+0.0``, positive floats keep their bit order,
+    and negative floats have their 31 non-sign bits inverted. The index is
+    bitwise-inverted in the low 32 bits so signed ``int64`` ``MAX`` breaks ties
+    in favor of the **lowest** token id, matching full-vocab ``torch.argmax``.
+    """
+    # Canonicalize -0.0 -> +0.0 so -0.0 and +0.0 tie identically to float compare.
+    v = vals.to(torch.float32) + 0.0
+    bits = v.view(torch.int32)
+    ord_val = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    inv_idx = (~indices.to(torch.int64)) & 0xFFFFFFFF
+    return (ord_val.to(torch.int64) << 32) | inv_idx
+
+
+def _unpack_idx_i64(packed: torch.Tensor) -> torch.Tensor:
+    """Recover the winning ``int64`` token index from ``_pack_f32_idx_i64``."""
+    return (~packed) & 0xFFFFFFFF
+
+
+def _tp_all_reduce_max_i64(packed: torch.Tensor) -> torch.Tensor:
+    """Out-of-place TP ``all_reduce(MAX)`` traceable by ``torch.compile``."""
+    from torch.distributed import _functional_collectives as funcol
+
+    tp_group = get_tp_group()
+    out = funcol.all_reduce(packed.contiguous(), "max", tp_group.device_group)
+    if isinstance(out, funcol.AsyncCollectiveTensor):
+        return funcol.wait_tensor(out)
+    return out
 
 
 class DraftConfidences(NamedTuple):
@@ -97,6 +141,21 @@ class DSparkProposer(DFlashProposer):
         # this. Set by load_model once the checkpoint's heads are known.
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
+        # Vocab-parallel sharded Markov argmax state (set in load_model when
+        # draft_tp > 1 with a TP-sharded lm_head and replicated unquantized
+        # markov_w2). Avoids gathering [B*K, V] full logits across TP and cuts
+        # sequential markov_w2 HBM reads by draft_tp while staying bit-exact.
+        self._use_sharded_markov_argmax = False
+        self._markov_vocab_start = 0
+        self._markov_vocab_valid_len = 0
+        self._markov_tp_size = 1
+        self._markov_tp_rank = 0
+        self._markov_logit_scale = 1.0
+        self._markov_head_dtype: torch.dtype | None = None
+        self._local_markov_w2_weight_t: torch.Tensor | None = None
+        self._markov_collective = "all_gather"
+        self._markov_rank_mask: torch.Tensor | None = None
+        self._markov_vocab_start_t: torch.Tensor | None = None
         # By default the query block follows K, not the block length the
         # checkpoint was trained at; setting VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE
         # keeps the draft forward at its trained block length while verifying
@@ -173,6 +232,157 @@ class DSparkProposer(DFlashProposer):
                     "every draft.",
                     type(self.draft_model).__name__,
                 )
+        self._init_sharded_markov_argmax()
+
+    def _init_sharded_markov_argmax(self) -> None:
+        """Enable vocab-parallel greedy Markov sampling when eligible.
+
+        When the draft LM head is TP-sharded (``draft_tp > 1``) and ``markov_w2``
+        is an unquantized replicated projection, each TP rank slices
+        ``markov_w2.weight`` to its local vocab shard, adds local Markov bias
+        to its local LM-head logits, and TP-reduces only the ``(max_val,
+        global_idx)`` pair per request instead of gathering ``[B*K, V]`` logits
+        and running full-vocab ``markov_w2`` redundantly on every rank. Ties
+        resolve identically to full-vocab ``torch.argmax`` (lowest token id).
+        """
+        self._use_sharded_markov_argmax = False
+        self._local_markov_w2_weight_t = None
+        if not envs.TPU_DSPARK_SHARDED_MARKOV:
+            return
+        if self._draft_replicated or self.draft_model is None:
+            return
+        if not hasattr(self.draft_model, "compute_draft_logits_local"):
+            return
+        lm_head = getattr(self.draft_model, "lm_head", None)
+        lp = getattr(self.draft_model, "logits_processor", None)
+        markov_head = getattr(self.draft_model.model, "markov_head", None)
+        markov_w2 = getattr(markov_head, "markov_w2", None)
+        if lm_head is None or lp is None or markov_w2 is None:
+            return
+        tp_size = getattr(lm_head, "tp_size", 1)
+        si = getattr(lm_head, "shard_indices", None)
+        if tp_size <= 1 or si is None or si.num_added_elements > 0:
+            return
+        if (
+            getattr(lp, "soft_cap", None) is not None
+            or getattr(lp, "scale", 1.0) <= 0.0
+        ):
+            return
+        if getattr(lp, "logits_as_input", False):
+            return
+        if (
+            getattr(markov_w2, "tp_size", 1) != 1
+            or getattr(markov_w2, "bias", None) is not None
+        ):
+            return
+        qm = getattr(markov_w2, "quant_method", None)
+        if qm is not None and type(qm).__name__ not in (
+            "UnquantizedEmbeddingMethod",
+            "UnquantizedLinearMethod",
+        ):
+            return
+        raw_w2_weight = getattr(markov_w2, "weight", None)
+        if not isinstance(raw_w2_weight, torch.Tensor):
+            return
+        w2_weight = cast(torch.Tensor, raw_w2_weight)
+        if w2_weight.ndim != 2 or not w2_weight.is_floating_point():
+            return
+        collective = envs.TPU_DSPARK_MARKOV_COLLECTIVE.strip().lower() or "all_gather"
+        if collective not in _VALID_MARKOV_COLLECTIVES:
+            raise ValueError(
+                f"TPU_DSPARK_MARKOV_COLLECTIVE={collective!r}: expected one of "
+                f"{sorted(_VALID_MARKOV_COLLECTIVES)}."
+            )
+        start = int(si.org_vocab_start_index)
+        org_vocab_size = int(getattr(lp, "org_vocab_size", si.org_vocab_end_index))
+        eff_end = min(int(si.org_vocab_end_index), org_vocab_size)
+        # int64 bit-packing holds exact uint32 ids up to 2^32; float32 pair
+        # collectives represent integers exactly only up to 2^24.
+        max_exact_vocab = (1 << 32) if collective == "all_reduce_max" else (1 << 24)
+        if (
+            eff_end <= start
+            or eff_end > w2_weight.shape[0]
+            or eff_end > max_exact_vocab
+        ):
+            return
+
+        self._use_sharded_markov_argmax = True
+        self._markov_vocab_start = start
+        self._markov_vocab_valid_len = eff_end - start
+        self._markov_tp_size = int(tp_size)
+        tp_rank = getattr(lm_head, "tp_rank", None)
+        if tp_rank is None:
+            tp_rank = get_tensor_model_parallel_rank()
+        self._markov_tp_rank = int(tp_rank)
+        self._markov_collective = collective
+        # Materialize rank/start as device buffers so compiled XLA HLOs contain
+        # zero rank-specific Python literals (required for SparseCore collective
+        # offload determinism across ranks and shared TIER3 reuse).
+        mask = torch.zeros(
+            (1, self._markov_tp_size, 1), dtype=torch.bool, device=w2_weight.device
+        )
+        mask[0, self._markov_tp_rank, 0] = True
+        self._markov_rank_mask = mask
+        self._markov_vocab_start_t = torch.tensor(
+            start, dtype=torch.int64, device=w2_weight.device
+        )
+        self._markov_logit_scale = float(getattr(lp, "scale", 1.0))
+        self._markov_head_dtype = getattr(lp, "head_dtype", None)
+        # Transpose once to canonical (k, n) = [markov_rank, local_vocab] so
+        # the K-step sequential Markov loop runs plain (m, k) @ (k, n) matmuls
+        # with zero per-step transpose or weight dtype cast.
+        w2_local_t = w2_weight[start:eff_end].transpose(0, 1).contiguous()
+        if (
+            self._markov_head_dtype is not None
+            and self._markov_head_dtype != w2_local_t.dtype
+        ):
+            w2_local_t = w2_local_t.to(self._markov_head_dtype)
+        self._local_markov_w2_weight_t = w2_local_t
+        logger.info(
+            "DSpark: enabled vocab-parallel sharded Markov argmax "
+            "(tp=%d, local_vocab=[%d, %d), canonical_kn=%s, scale=%g, "
+            "collective=%s).",
+            self._markov_tp_size,
+            start,
+            eff_end,
+            list(self._local_markov_w2_weight_t.shape),
+            self._markov_logit_scale,
+            self._markov_collective,
+        )
+
+    def _gather_tp_argmax(
+        self, local_max_vals: torch.Tensor, global_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Reduce ``(max_val, global_idx)`` across TP and pick the global argmax.
+
+        Mirrors ``LogitsProcessor.get_top_tokens``: lowest token id wins ties,
+        matching full-vocab ``torch.argmax`` under all three collective modes:
+
+        - ``all_gather`` (default): ``all_gather`` ``f32[B, 2]``.
+        - ``all_reduce_max``: bit-pack ``(ord_f32, ~global_idx)`` into signed
+          ``int64[B]`` (8 B/req) and run ``all_reduce(MAX)``.
+        - ``all_reduce_sum``: scatter ``f32[B, 2]`` into a bool-masked
+          ``f32[B, TP, 2]`` slot (no ``0 * -inf`` NaN) and call
+          ``tensor_model_parallel_all_reduce``.
+        """
+        mode = getattr(self, "_markov_collective", "all_gather")
+        if mode == "all_reduce_max":
+            packed = _pack_f32_idx_i64(local_max_vals, global_indices)
+            return _unpack_idx_i64(_tp_all_reduce_max_i64(packed))
+        local_pair = torch.stack(
+            [local_max_vals.float(), global_indices.float()], dim=-1
+        )
+        if mode == "all_reduce_sum":
+            mask = self._markov_rank_mask
+            assert mask is not None, "_markov_rank_mask unset for all_reduce_sum"
+            local_buf = torch.where(mask, local_pair.unsqueeze(1), 0.0)
+            gathered = tensor_model_parallel_all_reduce(local_buf)
+        else:
+            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+            gathered = gathered.view(local_max_vals.shape[0], self._markov_tp_size, 2)
+        max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+        top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
+        return top_tokens.squeeze(-1).to(torch.int64)
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -212,6 +422,18 @@ class DSparkProposer(DFlashProposer):
         states. A slot's confidence reads its hidden state and the previous
         token, never the token it drafts.
         """
+        return DSparkProposer._forward_and_sample_impl(
+            self, input_ids, positions, block_size
+        )
+
+    def _forward_and_sample_impl(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unwrapped body shared by ``_dflash_forward_and_sample`` and the fused
+        context-KV + draft graph."""
         assert self.draft_model is not None
         hidden = self.draft_model.model(
             input_ids=input_ids,
@@ -221,11 +443,6 @@ class DSparkProposer(DFlashProposer):
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
 
-        # Draft-vocab logits for every slot; the Markov bias is added in
-        # draft space and ids are remapped to target vocab after argmax.
-        logits = self.draft_model.compute_draft_logits(valid_hidden)
-        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
-
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
             padded_num_reqs, block_size
         )
@@ -234,15 +451,57 @@ class DSparkProposer(DFlashProposer):
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
         sample_end = sample_start + self.speculative_config.num_speculative_tokens
-        for i in range(sample_start, sample_end):
-            markov_embed = self.draft_model.markov_embed(prev)
-            bias = self.draft_model.markov_bias(markov_embed)
-            step = self.draft_model.map_draft_to_target(
-                (logits_3d[:, i] + bias).argmax(dim=-1)
+
+        if self._use_sharded_markov_argmax:
+            assert self._local_markov_w2_weight_t is not None
+            # Keep logits vocab-sharded across TP; add this rank's slice of
+            # markov_w2 and gather only (max_val, global_idx) per step.
+            logits_local = self.draft_model.compute_draft_logits_local(valid_hidden)
+            if logits_local.shape[-1] > self._markov_vocab_valid_len:
+                logits_local = logits_local[..., : self._markov_vocab_valid_len]
+            logits_3d = logits_local.view(
+                padded_num_reqs, block_size, self._markov_vocab_valid_len
             )
-            draft_tokens.append(step)
-            markov_embeds.append(markov_embed)
-            prev = step
+            w2_local_t = self._local_markov_w2_weight_t
+            head_dtype = self._markov_head_dtype
+            start_dev = getattr(self, "_markov_vocab_start_t", None)
+            if start_dev is None:
+                start_dev = torch.tensor(
+                    self._markov_vocab_start,
+                    dtype=torch.int64,
+                    device=valid_hidden.device,
+                )
+            for i in range(sample_start, sample_end):
+                markov_embed = self.draft_model.markov_embed(prev)
+                me = (
+                    markov_embed.to(head_dtype)
+                    if head_dtype is not None and head_dtype != markov_embed.dtype
+                    else markov_embed
+                )
+                local_bias = torch.matmul(me, w2_local_t)
+                if self._markov_logit_scale != 1.0:
+                    local_bias = local_bias * self._markov_logit_scale
+                local_vals, local_idx = (logits_3d[:, i] + local_bias).max(dim=-1)
+                global_idx = local_idx.to(torch.int64) + start_dev
+                draft_id = self._gather_tp_argmax(local_vals, global_idx)
+                step = self.draft_model.map_draft_to_target(draft_id)
+                draft_tokens.append(step)
+                markov_embeds.append(markov_embed)
+                prev = step
+        else:
+            # Draft-vocab logits for every slot; the Markov bias is added in
+            # draft space and ids are remapped to target vocab after argmax.
+            logits = self.draft_model.compute_draft_logits(valid_hidden)
+            logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+            for i in range(sample_start, sample_end):
+                markov_embed = self.draft_model.markov_embed(prev)
+                bias = self.draft_model.markov_bias(markov_embed)
+                step = self.draft_model.map_draft_to_target(
+                    (logits_3d[:, i] + bias).argmax(dim=-1)
+                )
+                draft_tokens.append(step)
+                markov_embeds.append(markov_embed)
+                prev = step
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
 
         if not self.use_confidence_head:
