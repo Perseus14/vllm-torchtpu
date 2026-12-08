@@ -784,7 +784,7 @@ class DFlashProposer:
 
     def _prebuild_sw1_kernel(self, attn_impl, attn_obj) -> bool:
         """Eagerly build and cache the ``sliding_window=1`` RPA kernel variant
-        outside ``torch.compile`` so ``pallas.jax_op`` construction stays traced.
+        outside ``torch.compile`` so Pallas custom-op construction stays traced.
         """
         if id(attn_impl) in self._sw1_prepared_impls:
             return True

@@ -4702,8 +4702,13 @@ class TPUModelRunner(GPUModelRunner):
             can_use_distributed = (
                 not top_tokens and self._distributed_sampling_step_eligible()
             )
+            sharded_spec_eligible = getattr(
+                self, "_sharded_spec_verify_step_eligible", None
+            )
             can_use_sharded_spec = (
-                not top_tokens and self._sharded_spec_verify_step_eligible()
+                not top_tokens
+                and sharded_spec_eligible is not None
+                and sharded_spec_eligible()
             )
             distributed_sampling_modes: list[
                 distributed_sampling_ops.DistributedSamplingMode | None
