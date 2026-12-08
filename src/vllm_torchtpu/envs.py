@@ -1391,6 +1391,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["all_gather", "all_reduce_max", "all_reduce_sum"],
         case_sensitive=False,
     ),
+    # Opt-in exact vocab-parallel speculative verification eliminating [T, V_full]
+    # lm_head and draft_probs all-gathers across TP ranks on sampled verify steps.
+    "TPU_SHARDED_SPEC_VERIFY": env_bool("TPU_SHARDED_SPEC_VERIFY", default=False),
+    # Radix width (1..5, default 4) for vocab-parallel top-k/top-p radix search.
+    "TPU_SHARDED_TOPP_RADIX_BITS": env_optional_int("TPU_SHARDED_TOPP_RADIX_BITS"),
     # Use All-to-All dispatch/combine over the EP mesh in ErgoMoE instead of
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
