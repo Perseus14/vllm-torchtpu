@@ -45,7 +45,7 @@ SPEC = TpuMonoSpec(
             FEATURE_PREFIX_CACHING,
         }
     ),
-    requires={"kv_cache_dtype": "fp8", "block_size": "128"},
+    requires={"kv_cache_dtype": "fp8", "block_size": "128|512"},
     numerics="approx",
     collective_domain=DOMAIN_TP,
     decline_codes=_DECLINE_CODES,

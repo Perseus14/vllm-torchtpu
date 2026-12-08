@@ -46,11 +46,14 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_torchtpu.kernels.ergo_megakernel import ErgoMegakernelConfig
 from vllm_torchtpu.megakernel.adapter import agreement as agreement_mod
 from vllm_torchtpu.megakernel.adapter import driver as driver_mod
+from vllm_torchtpu.megakernel.adapter import guards as guards_mod
 from vllm_torchtpu.megakernel.adapter import stepping, testing
 from vllm_torchtpu.megakernel.adapter.hooks import StepContext
+from vllm_torchtpu.megakernel.adapter.plugin import RunnerView
 from vllm_torchtpu.models.ergo import config as ergo_cfg_mod
 from vllm_torchtpu.models.ergo import megakernel as ergo_mk_mod
 from vllm_torchtpu.models.ergo import model as ergo_model_mod
+from vllm_torchtpu.models.ergo.megakernel import dp4 as ergo_dp4_mod
 
 _PAGE_SIZE = 8
 _NUM_BLOCKS = 24
@@ -753,6 +756,26 @@ def test_shorthand_guards_rank_agreement_and_step_mix(
         is None
     )
     assert driver_mod.ProgramDriver.maybe_create(_spec_runner(block_size=256)) is None
+    assert (
+        guards_mod.check_spec(
+            _spec_runner(block_size=512),
+            ergo_mk_mod.SPEC,
+            view=RunnerView(_spec_runner(block_size=512)),
+        )
+        is None
+    )
+    assert (
+        guards_mod.check_spec(
+            _spec_runner(megakernel="ergo_dp4", tp_size=8, dp_size=4, block_size=512),
+            ergo_dp4_mod.SPEC,
+            view=RunnerView(
+                _spec_runner(
+                    megakernel="ergo_dp4", tp_size=8, dp_size=4, block_size=512
+                )
+            ),
+        )
+        is None
+    )
     assert (
         driver_mod.ProgramDriver.maybe_create(_spec_runner(lora_config=object()))
         is None
@@ -2472,12 +2495,14 @@ def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
     hf_cfg = _to_hf_config(cfg)
     monkeypatch.setattr(ergo_adapter_mod, "_has_safetensors_dir", lambda _p: True)
 
-    def _view(spec_tok: int, *, tp_size: int = 8, dp_size: int = 4) -> RunnerView:
+    def _view(
+        spec_tok: int, *, tp_size: int = 8, dp_size: int = 4, block_size: int = 128
+    ) -> RunnerView:
         runner = testing.fake_runner(
             hf_config=hf_cfg,
             tp_size=tp_size,
             dp_size=dp_size,
-            block_size=128,
+            block_size=block_size,
             kv_cache_dtype="fp8",
             enable_expert_parallel=True,
             enable_prefix_caching=True,
@@ -2523,11 +2548,14 @@ def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
     assert prog_tp5._t_tok == 5
     assert prog_tp5._max_reqs_buckets == (1, 4)
 
-    # Explicit options override cleanly.
+    # Explicit options override cleanly; server block_size=512 sets page_size=512.
     prog_ov = ergo_adapter_mod.create_dp4(_view(3), {"T": 6, "max_reqs": "1,5"})
     assert isinstance(prog_ov, ergo_adapter_mod.ErgoMonoProgram)
     assert prog_ov._t_tok == 6
     assert prog_ov._max_reqs_buckets == (1, 5)
+    prog_512 = ergo_adapter_mod.create_dp4(_view(3, block_size=512), {})
+    assert isinstance(prog_512, ergo_adapter_mod.ErgoMonoProgram)
+    assert prog_512._page_size == 512
 
 
 @pytest.mark.parametrize("verify_t", [5, 6])

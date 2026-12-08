@@ -321,6 +321,9 @@ def test_chip_and_tp_size_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         ({"mamba_cache_mode": "align"}, {}, "mamba_cache_mode"),
         ({"enable_prefix_caching": "False"}, {}, None),
         ({"enable_prefix_caching": "true"}, {}, "enable_prefix_caching"),
+        ({"block_size": "128|512"}, {"block_size": 128}, None),
+        ({"block_size": "128|512"}, {"block_size": 512}, None),
+        ({"block_size": "128|512"}, {"block_size": 256}, "block_size"),
     ],
 )
 def test_requires(requires: dict[str, str], kw: dict[str, Any], code: Any) -> None:

@@ -1541,7 +1541,10 @@ def _create_impl(
         t_tok = int(options.get("T", default_t))
         if t_tok < 1:
             raise ValueError(f"T must be >= 1, got {t_tok}")
-        page_size = int(options.get("page_size", _DEFAULT_PAGE_SIZE))
+        cache_cfg = getattr(view.vllm_config, "cache_config", None)
+        cache_bs = getattr(cache_cfg, "block_size", None)
+        default_ps = int(cache_bs) if cache_bs else _DEFAULT_PAGE_SIZE
+        page_size = int(options.get("page_size", default_ps))
         default_buckets = _default_dp4_max_reqs(t_tok) if is_dp else _DEFAULT_MAX_REQS
         max_reqs_buckets = _parse_int_tuple(
             options.get("max_reqs", options.get("buckets")), default_buckets

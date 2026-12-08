@@ -182,10 +182,11 @@ def check_spec(
         return el
     for key, want in sorted(spec.requires.items()):
         got = _requires_value(runner, key)
-        if got != want.lower():
+        allowed = [c.strip().lower() for c in want.split("|")]
+        if got not in allowed:
             msg = (
                 f"Megakernel model folder requires {key}={want} (this server: "
-                f"{got}); pass --{key.replace('_', '-')} {want}; skipping."
+                f"{got}); pass --{key.replace('_', '-')} {allowed[0]}; skipping."
             )
             return EligibilityResult(False, f"{REQUIRES_UNMET}:{key}", msg)
     return None
