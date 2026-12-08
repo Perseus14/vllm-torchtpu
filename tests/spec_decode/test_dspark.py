@@ -587,6 +587,7 @@ class _ToyFullDraft(torch.nn.Module):
         self.lm_head = SimpleNamespace(
             tp_size=tp_size,
             tp_rank=tp_rank,
+            num_embeddings_per_partition=self.shard_size,
             shard_indices=SimpleNamespace(
                 org_vocab_start_index=self.start,
                 org_vocab_end_index=self.end,
@@ -848,6 +849,45 @@ def test_markov_collective_invalid_env_raises(monkeypatch):
     monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", "invalid_mode")
     with pytest.raises(ValueError, match="TPU_DSPARK_MARKOV_COLLECTIVE"):
         p._init_sharded_markov_argmax()
+
+
+def test_sharded_markov_uniform_rank_disable_on_overflow_or_tail_padding(monkeypatch):
+    """Rank-independent bounds disable sharded Markov uniformly across all TP
+    ranks when w2_weight is smaller than org_vocab_size or upper shards fall
+    entirely into vocab padding (preventing rank divergence / TP deadlock)."""
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", "all_gather")
+    tp_size = 4
+
+    for vocab_size, org_vocab_size, w2_rows in [
+        (128, 128, 96),  # w2 smaller than org_vocab_size (rank 0 used to pass!)
+        (128, 90, 128),  # tail rank (start=96) falls entirely in padding
+    ]:
+        weights = {
+            "lm_head": torch.zeros(vocab_size, 16),
+            "markov_w1": torch.zeros(org_vocab_size, 8),
+            "markov_w2": torch.zeros(w2_rows, 8),
+            "conf_w": torch.zeros(1, 24),
+            "conf_b": torch.zeros(1),
+            "hidden_out": torch.zeros(4, 16),
+        }
+        enabled_by_rank = []
+        for r in range(tp_size):
+            p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+            p._draft_replicated = False
+            p.draft_model = _ToyFullDraft(
+                hidden_size=16,
+                vocab_size=vocab_size,
+                markov_rank=8,
+                tp_rank=r,
+                tp_size=tp_size,
+                org_vocab_size=org_vocab_size,
+                logit_scale=1.0,
+                weights=weights,
+            )
+            p._init_sharded_markov_argmax()
+            enabled_by_rank.append(p._use_sharded_markov_argmax)
+        assert enabled_by_rank == [False] * tp_size
 
 
 def test_dspark_fused_ctx_and_draft_dispatches_markov_impl(monkeypatch):

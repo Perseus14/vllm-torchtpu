@@ -1272,6 +1272,17 @@ def test_sharded_fc_row_parallel_parity(monkeypatch, tp_size: int, flipped: bool
     )
     assert float(cos) > 0.9999
 
+    # TP-sharded fc (tp_size > 1) must not be double-sliced.
+    sharded_fc_obj = SimpleNamespace(
+        weight=fc_weight, bias=None, quant_method=None, tp_size=tp_size
+    )
+    p_skip = _make_proposer(draft_tp=tp_size, target_tp=tp_size)
+    p_skip.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=True, fc=sharded_fc_obj)
+    )
+    p_skip._init_sharded_fc()
+    assert p_skip._use_sharded_fc is False
+
 
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_fused_kv_weight_canonical_kn_parity(monkeypatch, with_bias: bool):
@@ -1383,6 +1394,12 @@ def test_draft_kv_write_sw1_and_prebuild(monkeypatch):
             ]
         )
     )
+
+    # Default (unset) keeps full window so RPA v3 never skips earlier bkv writes.
+    monkeypatch.delenv("TPU_DFLASH_KV_WRITE_SW1", raising=False)
+    with p._draft_kv_write_sw1():
+        assert ok.sliding_window == 32768
+        assert none_sw.sliding_window is None
 
     monkeypatch.setenv("TPU_DFLASH_KV_WRITE_SW1", "1")
     for _ in range(2):

@@ -212,7 +212,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
     TPU_DFLASH_SHARDED_FC: bool = True
     TPU_DFLASH_TPU_LINEAR: bool = True
-    TPU_DFLASH_KV_WRITE_SW1: bool = True
+    TPU_DFLASH_KV_WRITE_SW1: bool = False
     TPU_DFLASH_FUSE_CTX_KV: bool = False
     TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS: int = 128
     TPU_DFLASH_FUSE_CTX_KV_TRIMMED: bool = False
@@ -1366,9 +1366,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DFLASH_SHARDED_FC": env_bool("TPU_DFLASH_SHARDED_FC", default=True),
     # Pre-transpose DFlash/DSpark _fused_kv_weight once at load for direct matmul.
     "TPU_DFLASH_TPU_LINEAR": env_bool("TPU_DFLASH_TPU_LINEAR", default=True),
-    # Narrow draft RPA sliding_window to 1 during context-KV writes so RPA skips
-    # reading past context KV pages while writing new K/V tokens bit-identically.
-    "TPU_DFLASH_KV_WRITE_SW1": env_bool("TPU_DFLASH_KV_WRITE_SW1", default=True),
+    # Opt-in: narrow draft RPA sliding_window to 1 during context-KV writes.
+    # Default False because RPA v3 updates KV cache only on the last bq tile
+    # and prunes earlier bkv blocks past sliding_window.
+    "TPU_DFLASH_KV_WRITE_SW1": env_bool("TPU_DFLASH_KV_WRITE_SW1", default=False),
     # Fuse single-chunk DFlash/DSpark context-KV update and draft forward+sample
     # into one XLA graph (auto-disabled under EP-DP lockstep).
     "TPU_DFLASH_FUSE_CTX_KV": env_bool("TPU_DFLASH_FUSE_CTX_KV", default=False),

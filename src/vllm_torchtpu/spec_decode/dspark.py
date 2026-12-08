@@ -295,14 +295,22 @@ class DSparkProposer(DFlashProposer):
             )
         start = int(si.org_vocab_start_index)
         org_vocab_size = int(getattr(lp, "org_vocab_size", si.org_vocab_end_index))
+        shard_size = int(
+            getattr(lm_head, "num_embeddings_per_partition", 0)
+            or (int(si.org_vocab_end_index) - start)
+        )
         eff_end = min(int(si.org_vocab_end_index), org_vocab_size)
         # int64 bit-packing holds exact uint32 ids up to 2^32; float32 pair
         # collectives represent integers exactly only up to 2^24.
         max_exact_vocab = (1 << 32) if collective == "all_reduce_max" else (1 << 24)
+        # Evaluate global bounds uniformly so all TP ranks agree on enablement.
         if (
-            eff_end <= start
-            or eff_end > w2_weight.shape[0]
-            or eff_end > max_exact_vocab
+            org_vocab_size <= 0
+            or shard_size <= 0
+            or (int(tp_size) - 1) * shard_size >= org_vocab_size
+            or org_vocab_size > w2_weight.shape[0]
+            or org_vocab_size > max_exact_vocab
+            or eff_end <= start
         ):
             return
 

@@ -335,7 +335,11 @@ class DFlashProposer:
         if self_model is None or not getattr(self_model, "use_aux_hidden_state", True):
             return
         fc = getattr(self_model, "fc", None)
-        if fc is None or getattr(fc, "bias", None) is not None:
+        if (
+            fc is None
+            or getattr(fc, "tp_size", 1) != 1
+            or getattr(fc, "bias", None) is not None
+        ):
             return
         qm = getattr(fc, "quant_method", None)
         if qm is not None and type(qm).__name__ not in (
