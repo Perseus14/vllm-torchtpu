@@ -328,6 +328,34 @@ def _kv_wr_sub_dma(
         op.wait()
 
 
+def _min_swa_page_table_width(
+    local_attention_window: int, T: int, page_size: int
+) -> int:
+    """Minimum modulo page-table width covering SWA history read + T-token write."""
+    span = max(0, local_attention_window - 1 + max(0, T - 1))
+    return 1 + (span + page_size - 1) // page_size
+
+
+def swa_page_table_width(local_attention_window: int, T: int, page_size: int) -> int:
+    """Recommended power-of-2 modulo page-table width for narrow SWA tables."""
+    min_pages = _min_swa_page_table_width(local_attention_window, T, page_size)
+    width = 1
+    while width < min_pages:
+        width <<= 1
+    return width
+
+
+def _pick_kv_sub_tokens(tot_tokens: int, page_size: int, q_nh_t: int) -> int:
+    """Pick VMEM attention sub-tile width dividing `tot_tokens` without VREG spills."""
+    if tot_tokens <= page_size and page_size <= 256:
+        return tot_tokens
+    target = 256 if q_nh_t >= 24 else 512
+    for cand in (target, 256, 128, page_size):
+        if cand <= target and tot_tokens % cand == 0:
+            return cand
+    return tot_tokens
+
+
 def make_ergo_decode_step(
     mesh: jax.sharding.Mesh,
     cfg: ErgoMegakernelConfig,
@@ -335,6 +363,7 @@ def make_ergo_decode_step(
     T: int = 4,
     max_reqs: int = 4,
     page_size: int = 128,
+    kv_burst_pages: int | None = None,
     hier: int | None = None,
     rsag: bool = False,
     comm_mode: str = "auto",
@@ -365,7 +394,11 @@ def make_ergo_decode_step(
     Z-axis MoE row gather / reduce-scatter). When ``layer_pt_group`` maps each
     layer to a dense group id ``0..G-1``, ``page_table`` has rank-local shape
     ``(G * max_reqs, max_pages)`` with group ``g`` at rows
-    ``[g * max_reqs : (g + 1) * max_reqs]``.
+    ``[g * max_reqs : (g + 1) * max_reqs]``; when combined with
+    ``two_page_tables=True``, SWA and global groups split into disjoint
+    ``pt_swa`` (modulo-indexed, narrow width) and ``pt_gl`` (full width).
+    ``kv_burst_pages`` sets the double-buffered NoPE KV burst size in pages
+    (defaulting to ``max(1, 1024 // page_size)`` when ``page_size >= 64``).
     """
     if interpret is True:
         interpret = pltpu.InterpretParams(detect_races=False)
@@ -471,13 +504,14 @@ def make_ergo_decode_step(
     # Tile dimensions dividing their respective matrices.
     # At TP_a=8 (layout='dp4'), cap non-routed wqkv/wo/sh_* tiles at 1024 for VMEM.
     nr_cap = 1024 if (is_dp_layout and h >= 4096) else h
+    shu_cap = 512 if (is_dp_layout and mr > 32 and h >= 4096) else nr_cap
     ck_qkv = min(h, k_tile, nr_cap)
     cn_wo = min(h, n_tile, nr_cap)
     ck_du = min(h, k_tile)
     cn_du = min(i_dense_r, n_tile)
     ck_dd = min(i_dense_r, k_tile)
     cn_dd = min(h, n_tile)
-    ck_shu = min(h, k_tile, nr_cap)
+    ck_shu = min(h, k_tile, shu_cap)
     cn_shu = is_r
     ck_shd = is_r
     cn_shd = min(h, n_tile, nr_cap)
@@ -593,6 +627,16 @@ def make_ergo_decode_step(
     chunks_per_dp = mr // row_chunk
     c_tile = 16 if mr_e % 16 == 0 else 8
     hidden_out_shape = (mr, h) if return_hidden else (8, 128)
+    if kv_burst_pages is None:
+        gl_burst_pages = max(1, 1024 // page_size) if page_size >= 64 else 1
+    else:
+        if kv_burst_pages < 1:
+            raise ValueError(f"kv_burst_pages={kv_burst_pages} must be >= 1")
+        gl_burst_pages = int(kv_burst_pages)
+    gl_burst_tokens = gl_burst_pages * page_size
+    pg_sub_tok = _pick_kv_sub_tokens(page_size, page_size, q_nh_t)
+    burst_sub_tok = _pick_kv_sub_tokens(gl_burst_tokens, page_size, q_nh_t)
+
     if per_layer_kv:
         layer_pool = (
             tuple(range(l_tot)) if layer_kv_pool is None else tuple(layer_kv_pool)
@@ -604,14 +648,29 @@ def make_ergo_decode_step(
         n_kv = max(layer_pool) + 1 if layer_pool else 0
         if sorted(set(layer_pool)) != list(range(n_kv)):
             raise ValueError(f"layer_kv_pool ids must cover 0..{n_kv - 1} densely")
+        swa_pools = tuple(
+            sorted({layer_pool[i] for i in range(l_tot) if cfg.is_local_layer(i)})
+        )
+        gl_pools = tuple(
+            sorted({layer_pool[i] for i in range(l_tot) if not cfg.is_local_layer(i)})
+        )
+        swa_pool_pos = {p: idx for idx, p in enumerate(swa_pools)}
+        gl_pool_pos = {p: idx for idx, p in enumerate(gl_pools)}
+        layer_kv_slots = tuple(
+            swa_pool_pos[layer_pool[i]]
+            if cfg.is_local_layer(i)
+            else gl_pool_pos[layer_pool[i]]
+            for i in range(l_tot)
+        )
     else:
         layer_pool = (0,) * l_tot
         n_kv = 1
+        swa_pools = (0,)
+        gl_pools = (0,)
+        layer_kv_slots = ()
 
     use_pt_groups = layer_pt_group is not None
     if layer_pt_group is not None:
-        if two_page_tables:
-            raise ValueError("Cannot pass both two_page_tables=True and layer_pt_group")
         pt_group = tuple(layer_pt_group)
         if len(pt_group) != l_tot or any(g < 0 for g in pt_group):
             raise ValueError(
@@ -622,24 +681,59 @@ def make_ergo_decode_step(
             raise ValueError(
                 f"layer_pt_group ids must cover 0..{n_pt_groups - 1} densely"
             )
-        pt_row_offsets = tuple(g * max_reqs for g in pt_group)
+        if two_page_tables:
+            swa_gids = sorted(
+                {pt_group[i] for i in range(l_tot) if cfg.is_local_layer(i)}
+            )
+            gl_gids = sorted(
+                {pt_group[i] for i in range(l_tot) if not cfg.is_local_layer(i)}
+            )
+            if not swa_gids or not gl_gids:
+                raise ValueError(
+                    "two_page_tables=True with layer_pt_group requires both SWA "
+                    "and global layers"
+                )
+            overlap_gids = set(swa_gids) & set(gl_gids)
+            if overlap_gids:
+                raise ValueError(
+                    f"two_page_tables=True with layer_pt_group requires disjoint SWA "
+                    f"and global group ids, got overlap {sorted(overlap_gids)}"
+                )
+            swa_gid_map = {g: idx for idx, g in enumerate(swa_gids)}
+            gl_gid_map = {g: idx for idx, g in enumerate(gl_gids)}
+            n_swa_pt_groups = len(swa_gids)
+            n_gl_pt_groups = len(gl_gids)
+            pt_row_offsets = tuple(
+                (
+                    swa_gid_map[pt_group[i]]
+                    if cfg.is_local_layer(i)
+                    else gl_gid_map[pt_group[i]]
+                )
+                * max_reqs
+                for i in range(l_tot)
+            )
+        else:
+            n_swa_pt_groups = n_pt_groups
+            n_gl_pt_groups = n_pt_groups
+            pt_row_offsets = tuple(g * max_reqs for g in pt_group)
     else:
         pt_group = ()
         n_pt_groups = 1
+        n_swa_pt_groups = 1
+        n_gl_pt_groups = 1
         pt_row_offsets = ()
     n_pt = 2 if two_page_tables else 1
-    pt_extra = 1 if use_pt_groups else 0
+    pt_extra = (1 if use_pt_groups else 0) + (1 if per_layer_kv else 0)
 
     scr_desc: list[tuple[str, Any]] = [
         ("stream", pltpu.VMEM((mr, h), F32)),
         ("x_work", pltpu.VMEM((mr, h), BF16)),
         ("sh_part", pltpu.VMEM((mr, h), BF16)),
-        ("emb_row", pltpu.VMEM((8, h), F32)),
         ("smalls", pltpu.VMEM((2, _NUM_SMALL_ROWS, h), F32)),
         ("qkn", pltpu.VMEM((2, 2, hd), F32)),
         ("rot_swap", pltpu.VMEM((hd, hd), BF16)),
         ("qkv_w", pltpu.VMEM((2, ck_qkv, qkv_w), BF16)),
-        ("kv_ring", pltpu.VMEM((2, page_size, 1, 4, hd), FP8)),
+        ("kv_ring", pltpu.VMEM((2, gl_burst_tokens, 1, 4, hd), FP8)),
         ("kv_new_buf", pltpu.VMEM((2, mr, 1, 4, hd), FP8)),
         ("att_out", pltpu.VMEM((mr, nh * hd), BF16)),
         ("rtr_w", pltpu.VMEM((2, ck_rtr, e_tot), F32)),
@@ -647,7 +741,6 @@ def make_ergo_decode_step(
         ("exp_s", pltpu.VMEM((2, h), F32)),
         ("mid_sh", pltpu.VMEM((mr, is_r), BF16)),
         ("mid_moe", pltpu.VMEM((c_tile, i_moe), BF16)),
-        ("mid_dense", pltpu.VMEM((mr, i_dense_r), BF16)),
         ("routed_acc", pltpu.VMEM((mr_e, h), F32)),
         ("exp_y", pltpu.VMEM((c_tile, h), F32)),
         ("fnorm_b", pltpu.VMEM((h,), F32)),
@@ -696,22 +789,26 @@ def make_ergo_decode_step(
             scr_desc.append(("z_g_x_recv", pltpu.VMEM((dp_size, mr, h), BF16)))
     if return_logits:
         scr_desc.append(("lg_chunk", pltpu.VMEM((mr, cn_lm), F32)))
+    mr_16 = round_up(mr, 16)
     if use_nr_pool:
         wo_bytes = pool_alias.storage_size((2, nh * hd, cn_wo), BF16)
         shu_bytes = pool_alias.storage_size((2, ck_shu, cn_shu), BF16)
         shd_bytes = pool_alias.storage_size((2, ck_shd, cn_shd), BF16)
-        nr_pool_bytes = max(wo_bytes, shu_bytes + shd_bytes)
+        mid_dense_bytes = pool_alias.storage_size((mr_16, i_dense_r), BF16)
+        nr_pool_bytes = max(wo_bytes, shu_bytes + shd_bytes, mid_dense_bytes)
         scr_desc.append(("nr_w_pool", pltpu.VMEM((nr_pool_bytes // 4096, 8, 128), F32)))
     else:
-        wo_bytes = shu_bytes = shd_bytes = 0
+        wo_bytes = shu_bytes = shd_bytes = mid_dense_bytes = 0
         scr_desc.extend(
             [
                 ("wo_w", pltpu.VMEM((2, nh * hd, cn_wo), BF16)),
                 ("shu_w", pltpu.VMEM((2, ck_shu, cn_shu), BF16)),
                 ("shd_w", pltpu.VMEM((2, ck_shd, cn_shd), BF16)),
+                ("mid_dense", pltpu.VMEM((mr, i_dense_r), BF16)),
             ]
         )
     if use_pool_alias:
+        emb_bytes = pool_alias.storage_size((8, h), F32)
         du_bytes = pool_alias.storage_size((2, ck_du, cn_du), BF16)
         dd_bytes = pool_alias.storage_size((2, ck_dd, cn_dd), BF16)
         lm_bytes = pool_alias.storage_size((2, ck_lm, cn_lm), BF16)
@@ -722,7 +819,7 @@ def make_ergo_decode_step(
         slot_w_bytes = max(wu_bytes, wd_bytes)
         slot_s_bytes = max(su_bytes, sd_bytes)
         slot_s_chunks = slot_s_bytes // 4096
-        s_pool_bytes = max(du_bytes, dd_bytes, lm_bytes, nbe * slot_s_bytes)
+        s_pool_bytes = max(emb_bytes, du_bytes, dd_bytes, lm_bytes, nbe * slot_s_bytes)
         scr_desc.extend(
             [
                 ("moe_w_pool", pltpu.VMEM((nbe, slot_w_bytes // 4096, 32, 128), U8)),
@@ -730,10 +827,11 @@ def make_ergo_decode_step(
             ]
         )
     else:
-        du_bytes = dd_bytes = lm_bytes = 0
+        emb_bytes = du_bytes = dd_bytes = lm_bytes = 0
         wu_bytes = wd_bytes = su_bytes = sd_bytes = slot_s_chunks = 0
         scr_desc.extend(
             [
+                ("emb_row", pltpu.VMEM((8, h), F32)),
                 ("du_w", pltpu.VMEM((2, ck_du, cn_du), BF16)),
                 ("dd_w", pltpu.VMEM((2, ck_dd, cn_dd), BF16)),
                 ("lm_w", pltpu.VMEM((2, ck_lm, cn_lm), BF16)),
@@ -770,7 +868,11 @@ def make_ergo_decode_step(
         ctrl_ref = all_args[0]
         pt_ref = all_args[1]
         pt_gl_ref = all_args[2] if two_page_tables else all_args[1]
-        pt_off_ref = all_args[1 + n_pt] if use_pt_groups else None
+        meta_idx = 1 + n_pt
+        pt_off_ref = all_args[meta_idx] if use_pt_groups else None
+        kv_slot_ref = (
+            all_args[meta_idx + (1 if use_pt_groups else 0)] if per_layer_kv else None
+        )
         n_w = len(_WT_KEYS)
         wt_base = 1 + n_pt + pt_extra
         w = dict(zip(_WT_KEYS, all_args[wt_base : wt_base + n_w]))
@@ -818,6 +920,11 @@ def make_ergo_decode_step(
         pltpu.make_async_copy(w["fnorm"], scr["fnorm_b"], scr["fn_sem"].at[3]).start()
 
         # Embedding lookup (token_id -> F32 row on owning rank, split hi/lo in 1 AR).
+        emb_row_ref = (
+            pool_alias.view(scr["fn_s_pool"].at[: emb_bytes // 4096], (8, h), F32)
+            if use_pool_alias
+            else scr["emb_row"]
+        )
         lo_v = me * v_r
         n_emb_blks = (r_tok + 7) // 8
 
@@ -838,13 +945,13 @@ def make_ergo_decode_step(
                 blk_start = pl.multiple_of((loc_i // 8) * 8, 8)
                 cp_e = pltpu.make_async_copy(
                     w["emb"].at[pl.ds(blk_start, 8)],
-                    scr["emb_row"],
+                    emb_row_ref,
                     scr["fn_sem"].at[0],
                 )
                 cp_e.start()
                 cp_e.wait()
                 sel = lax.broadcasted_iota(I32, (8, 1), 0) == (loc_i % 8)
-                row_val = jnp.sum(jnp.where(sel, scr["emb_row"][...], 0.0), axis=0)
+                row_val = jnp.sum(jnp.where(sel, emb_row_ref[...], 0.0), axis=0)
                 blk_rows.append(jnp.where(in_sh, row_val, 0.0))
             scr["stream"].at[pl.ds(r_base, 8)][...] = jnp.stack(blk_rows, axis=0)
             return None
@@ -928,6 +1035,16 @@ def make_ergo_decode_step(
             )
             if use_nr_pool
             else scr["shd_w"]
+        )
+        mid_dense_rows = mr_16 if use_nr_pool else mr
+        mid_dense_ref = (
+            pool_alias.view(
+                scr["nr_w_pool"].at[: mid_dense_bytes // 4096],
+                (mr_16, i_dense_r),
+                BF16,
+            )
+            if use_nr_pool
+            else scr["mid_dense"]
         )
 
         def _prefetch_wqkv(li_next: Any) -> None:
@@ -1265,7 +1382,12 @@ def make_ergo_decode_step(
                 return None
             return outs[0] if len(outs) == 1 else jnp.concatenate(outs, axis=1)
 
-        kv_cols = lax.broadcasted_iota(I32, (1, page_size), 1)
+        kv_cols_pg = lax.broadcasted_iota(I32, (1, pg_sub_tok), 1)
+        kv_cols_burst = (
+            kv_cols_pg
+            if burst_sub_tok == pg_sub_tok
+            else lax.broadcasted_iota(I32, (1, burst_sub_tok), 1)
+        )
         new_cols = lax.broadcasted_iota(I32, (1, kv_pad_len), 1)
         cos_q = (
             cos_all
@@ -1325,7 +1447,7 @@ def make_ergo_decode_step(
             ).astype(BF16)
             _prefetch_wo(li)
 
-            pt_active = pt_ref if (use_pt_groups or is_local) else pt_gl_ref
+            pt_active = pt_ref if (is_local or not two_page_tables) else pt_gl_ref
             max_seq_pages = pt_active.shape[1]
             if use_pt_groups:
                 if isinstance(li, int):
@@ -1336,6 +1458,29 @@ def make_ergo_decode_step(
                     pt_row_base = jnp.int32(0)
             else:
                 pt_row_base = jnp.int32(0)
+
+            eff_burst = gl_burst_pages if (not is_local and gl_burst_pages > 1) else 1
+            pool_list = (swa_pools if is_local else gl_pools) or (0,)
+            pool_slot = (
+                jnp.int32(layer_kv_slots[li])
+                if (per_layer_kv and isinstance(li, int))
+                else (kv_slot_ref[li] if kv_slot_ref is not None else jnp.int32(0))
+            )
+
+            def _pt_lookup(pt_b_arg: Any, pg: Any) -> Any:
+                col = (
+                    lax.rem(pg, max_seq_pages)
+                    if (is_local and two_page_tables)
+                    else jnp.clip(pg, 0, max_seq_pages - 1)
+                )
+                return pt_active[pt_b_arg, col]
+
+            def _kv_1pg_dst(s_buf: Any) -> Any:
+                return (
+                    scr["kv_ring"].at[s_buf]
+                    if gl_burst_pages == 1
+                    else scr["kv_ring"].at[s_buf, pl.ds(0, page_size)]
+                )
 
             def _kv_rd_start(pg_idx: Any, dst_ref: Any, sem_ref: Any) -> None:
                 if not per_layer_kv:
@@ -1348,7 +1493,7 @@ def make_ergo_decode_step(
                     ).start()
                 else:
                     bswitch(
-                        li,
+                        pool_slot,
                         [
                             functools.partial(
                                 _kv_dma,
@@ -1359,7 +1504,7 @@ def make_ergo_decode_step(
                                 read=True,
                                 wait=False,
                             )
-                            for p in layer_pool
+                            for p in pool_list
                         ],
                     )
 
@@ -1374,7 +1519,7 @@ def make_ergo_decode_step(
                     ).wait()
                 elif interpret:
                     bswitch(
-                        li,
+                        pool_slot,
                         [
                             functools.partial(
                                 _kv_dma,
@@ -1385,16 +1530,57 @@ def make_ergo_decode_step(
                                 read=True,
                                 wait=True,
                             )
-                            for p in layer_pool
+                            for p in pool_list
                         ],
                     )
                 else:
                     pltpu.make_async_copy(dst_ref, dst_ref, sem_ref).wait()
 
+            def _kv_burst_start(pt_b_arg: Any, pg_base: Any, s_buf: Any) -> None:
+                def _start_burst_ref(kv_base_ref: Any) -> None:
+                    def _start_p(p: Any, _: Any) -> None:
+                        pt_id = _pt_lookup(pt_b_arg, pg_base + p)
+                        pltpu.make_async_copy(
+                            kv_base_ref.at[pt_id],
+                            scr["kv_ring"].at[s_buf, pl.ds(p * page_size, page_size)],
+                            scr["kv_sem"].at[s_buf],
+                        ).start()
+                        return None
+
+                    lax.fori_loop(0, eff_burst, _start_p, None)
+
+                if not per_layer_kv:
+                    _start_burst_ref(kv_in_refs[0].at[0, li])
+                elif isinstance(li, int):
+                    _start_burst_ref(kv_in_refs[layer_pool[li]])
+                else:
+                    bswitch(
+                        pool_slot,
+                        [
+                            functools.partial(_start_burst_ref, kv_in_refs[p])
+                            for p in pool_list
+                        ],
+                    )
+
+            def _kv_burst_wait(pt_b_arg: Any, pg_base: Any, s_buf: Any) -> None:
+                if not interpret:
+                    dst_b = scr["kv_ring"].at[s_buf]
+                    pltpu.make_async_copy(dst_b, dst_b, scr["kv_sem"].at[s_buf]).wait()
+                else:
+                    for p in range(eff_burst):
+                        pt_id = _pt_lookup(pt_b_arg, pg_base + p)
+                        _kv_rd_wait(
+                            pt_id,
+                            scr["kv_ring"].at[s_buf, pl.ds(p * page_size, page_size)],
+                            scr["kv_sem"].at[s_buf],
+                        )
+
             p0_l: list[Any] = []
             start_pg_l: list[Any] = []
             n_hist_l: list[Any] = []
-            pt0_l: list[Any] = []
+            n_full_l: list[Any] = []
+            n_tail_l: list[Any] = []
+            pt_b_l: list[Any] = []
             for b in range(max_reqs):
                 p0_b = ctrl_ref[1, b * T]
                 s_pos_b = (
@@ -1409,17 +1595,44 @@ def make_ergo_decode_step(
                     jnp.int32(0),
                 )
                 pt_b_init = pt_row_base + b if use_pt_groups else b
-                pt0_b = pt_active[pt_b_init, jnp.clip(s_pg_b, 0, max_seq_pages - 1)]
                 p0_l.append(p0_b)
                 start_pg_l.append(s_pg_b)
                 n_hist_l.append(n_h_b)
-                pt0_l.append(pt0_b)
+                if eff_burst > 1:
+                    n_full_l.append(n_h_b // eff_burst)
+                    n_tail_l.append(lax.rem(n_h_b, eff_burst))
+                else:
+                    n_full_l.append(jnp.int32(0))
+                    n_tail_l.append(n_h_b)
+                pt_b_l.append(pt_b_init)
+
+            def _pf_seq_head(b_idx: int) -> None:
+                @pl.when(n_hist_l[b_idx] > 0)
+                def _pf_b():
+                    if eff_burst > 1:
+
+                        @pl.when(n_full_l[b_idx] > 0)
+                        def _pf_b_full():
+                            _kv_burst_start(
+                                pt_b_l[b_idx], start_pg_l[b_idx], jnp.int32(0)
+                            )
+
+                        @pl.when(n_full_l[b_idx] == 0)
+                        def _pf_b_tail():
+                            _kv_rd_start(
+                                _pt_lookup(pt_b_l[b_idx], start_pg_l[b_idx]),
+                                _kv_1pg_dst(0),
+                                scr["kv_sem"].at[0],
+                            )
+                    else:
+                        _kv_rd_start(
+                            _pt_lookup(pt_b_l[b_idx], start_pg_l[b_idx]),
+                            _kv_1pg_dst(0),
+                            scr["kv_sem"].at[0],
+                        )
 
             if max_reqs > 0:
-
-                @pl.when(n_hist_l[0] > 0)
-                def _pf_b0():
-                    _kv_rd_start(pt0_l[0], scr["kv_ring"].at[0], scr["kv_sem"].at[0])
+                _pf_seq_head(0)
 
             q_norm_w = qk_slot[0]
             k_norm_w = qk_slot[1]
@@ -1473,18 +1686,13 @@ def make_ergo_decode_step(
                 p0 = p0_l[b]
                 start_pg = start_pg_l[b]
                 n_hist = n_hist_l[b]
-                pt_b = pt_row_base + b if use_pt_groups else b
+                n_full = n_full_l[b]
+                n_tail = n_tail_l[b]
+                pt_b = pt_b_l[b]
 
                 def _pf_next_b(b_idx: int = b) -> None:
                     if b_idx + 1 < max_reqs:
-
-                        @pl.when(n_hist_l[b_idx + 1] > 0)
-                        def _do_pf_next():
-                            _kv_rd_start(
-                                pt0_l[b_idx + 1],
-                                scr["kv_ring"].at[0],
-                                scr["kv_sem"].at[0],
-                            )
+                        _pf_seq_head(b_idx + 1)
 
                 def _active_seq(
                     *,
@@ -1493,6 +1701,8 @@ def make_ergo_decode_step(
                     p0: Any = p0,
                     start_pg: Any = start_pg,
                     n_hist: Any = n_hist,
+                    n_full: Any = n_full,
+                    n_tail: Any = n_tail,
                     pt_b: Any = pt_b,
                     pf_fn: Callable[[], None] = _pf_next_b,
                 ) -> jax.Array:
@@ -1519,29 +1729,16 @@ def make_ergo_decode_step(
                     l_st = jnp.zeros((q_nh_t, 1), F32)
                     acc_st = jnp.zeros((q_nh_t, hd), F32)
 
-                    def _page_step(pi: Any, st: tuple[jax.Array, jax.Array, jax.Array]):
-                        m_c, l_c, acc_c = st
-                        s_buf = pi % 2
-                        pg = start_pg + pi
-                        pt_id = pt_active[pt_b, jnp.clip(pg, 0, max_seq_pages - 1)]
-                        _kv_rd_wait(
-                            pt_id, scr["kv_ring"].at[s_buf], scr["kv_sem"].at[s_buf]
-                        )
-
-                        @pl.when(pi + 1 < n_hist)
-                        def _prefetch_pg():
-                            n_pg = pg + 1
-                            n_pt = pt_active[pt_b, jnp.clip(n_pg, 0, max_seq_pages - 1)]
-                            _kv_rd_start(
-                                n_pt,
-                                scr["kv_ring"].at[1 - s_buf],
-                                scr["kv_sem"].at[1 - s_buf],
-                            )
-
-                        kv_pg = scr["kv_ring"][s_buf]
-                        kp = kv_pg[:, 0, 0, :].astype(BF16)
-                        vp = kv_pg[:, 0, 1, :].astype(BF16)
-
+                    def _attend_sub_chunk(
+                        m_c: jax.Array,
+                        l_c: jax.Array,
+                        acc_c: jax.Array,
+                        kv_sub: jax.Array,
+                        base_pos: Any,
+                        cols_iota: jax.Array,
+                    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                        kp = kv_sub[:, 0, 0, :].astype(BF16)
+                        vp = kv_sub[:, 0, 1, :].astype(BF16)
                         sc = (
                             lax.dot_general(
                                 q_blk,
@@ -1551,7 +1748,7 @@ def make_ergo_decode_step(
                             )
                             * attn_scale
                         )
-                        k_pos = pg * page_size + kv_cols
+                        k_pos = base_pos + cols_iota
                         allowed = q_valid & (k_pos < p0)
                         if is_local:
                             allowed = allowed & (k_pos > q_row_pos - swa)
@@ -1569,14 +1766,127 @@ def make_ergo_decode_step(
                         l_new = l_c * alpha + jnp.sum(pr, axis=-1, keepdims=True)
                         return m_n, l_new, acc_c * alpha + pv
 
-                    def _run_hist():
-                        return lax.fori_loop(
-                            0, n_hist, _page_step, (m_st, l_st, acc_st)
-                        )
+                    def _1pg_loop(
+                        base_pg: Any,
+                        n_pages: Any,
+                        buf_off: Any,
+                        st_init: tuple[jax.Array, jax.Array, jax.Array],
+                    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                        def _page_step(
+                            ti: Any, st: tuple[jax.Array, jax.Array, jax.Array]
+                        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            m_c, l_c, acc_c = st
+                            s_buf = (buf_off + ti) % 2
+                            pg = base_pg + ti
+                            pt_id = _pt_lookup(pt_b, pg)
+                            _kv_rd_wait(
+                                pt_id, _kv_1pg_dst(s_buf), scr["kv_sem"].at[s_buf]
+                            )
 
-                    m_st, l_st, acc_st = lax.cond(
-                        n_hist > 0, _run_hist, lambda: (m_st, l_st, acc_st)
-                    )
+                            @pl.when(ti + 1 < n_pages)
+                            def _prefetch_pg():
+                                n_pt = _pt_lookup(pt_b, pg + 1)
+                                _kv_rd_start(
+                                    n_pt,
+                                    _kv_1pg_dst(1 - s_buf),
+                                    scr["kv_sem"].at[1 - s_buf],
+                                )
+
+                            if pg_sub_tok == page_size:
+                                return _attend_sub_chunk(
+                                    m_c,
+                                    l_c,
+                                    acc_c,
+                                    _kv_1pg_dst(s_buf)[...],
+                                    pg * page_size,
+                                    kv_cols_pg,
+                                )
+                            for j in range(page_size // pg_sub_tok):
+                                kv_sub = scr["kv_ring"].at[
+                                    s_buf, pl.ds(j * pg_sub_tok, pg_sub_tok)
+                                ][...]
+                                m_c, l_c, acc_c = _attend_sub_chunk(
+                                    m_c,
+                                    l_c,
+                                    acc_c,
+                                    kv_sub,
+                                    pg * page_size + j * pg_sub_tok,
+                                    kv_cols_pg,
+                                )
+                            return m_c, l_c, acc_c
+
+                        return lax.fori_loop(0, n_pages, _page_step, st_init)
+
+                    if eff_burst > 1:
+
+                        def _burst_step(
+                            bi: Any, st: tuple[jax.Array, jax.Array, jax.Array]
+                        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            m_c, l_c, acc_c = st
+                            s_buf = bi % 2
+                            pg_base = start_pg + bi * eff_burst
+                            _kv_burst_wait(pt_b, pg_base, s_buf)
+
+                            @pl.when(bi + 1 < n_full)
+                            def _pf_next_burst():
+                                _kv_burst_start(pt_b, pg_base + eff_burst, 1 - s_buf)
+
+                            @pl.when((bi + 1 == n_full) & (n_tail > 0))
+                            def _pf_first_tail():
+                                _kv_rd_start(
+                                    _pt_lookup(pt_b, pg_base + eff_burst),
+                                    _kv_1pg_dst(1 - s_buf),
+                                    scr["kv_sem"].at[1 - s_buf],
+                                )
+
+                            if burst_sub_tok == gl_burst_tokens:
+                                return _attend_sub_chunk(
+                                    m_c,
+                                    l_c,
+                                    acc_c,
+                                    scr["kv_ring"][s_buf],
+                                    pg_base * page_size,
+                                    kv_cols_burst,
+                                )
+                            for j in range(gl_burst_tokens // burst_sub_tok):
+                                kv_sub = scr["kv_ring"].at[
+                                    s_buf, pl.ds(j * burst_sub_tok, burst_sub_tok)
+                                ][...]
+                                m_c, l_c, acc_c = _attend_sub_chunk(
+                                    m_c,
+                                    l_c,
+                                    acc_c,
+                                    kv_sub,
+                                    pg_base * page_size + j * burst_sub_tok,
+                                    kv_cols_burst,
+                                )
+                            return m_c, l_c, acc_c
+
+                        def _run_bursts():
+                            return lax.fori_loop(
+                                0, n_full, _burst_step, (m_st, l_st, acc_st)
+                            )
+
+                        m_st, l_st, acc_st = lax.cond(
+                            n_full > 0, _run_bursts, lambda: (m_st, l_st, acc_st)
+                        )
+                        tail_pg0 = start_pg + n_full * eff_burst
+                        tail_buf0 = lax.rem(n_full, 2)
+                        m_st, l_st, acc_st = lax.cond(
+                            n_tail > 0,
+                            lambda: _1pg_loop(
+                                tail_pg0, n_tail, tail_buf0, (m_st, l_st, acc_st)
+                            ),
+                            lambda: (m_st, l_st, acc_st),
+                        )
+                    else:
+                        m_st, l_st, acc_st = lax.cond(
+                            n_hist > 0,
+                            lambda: _1pg_loop(
+                                start_pg, n_hist, jnp.int32(0), (m_st, l_st, acc_st)
+                            ),
+                            lambda: (m_st, l_st, acc_st),
+                        )
                     # Overlap next sequence's page-0 fetch behind local-T attention.
                     pf_fn()
 
@@ -1715,9 +2025,19 @@ def make_ergo_decode_step(
                 preloaded=min(2, n_du_tiles),
             )
             assert up_out is not None
-            scr["mid_dense"][...] = _relu2_bf16(up_out)
+            md_act = _relu2_bf16(up_out)
+            mid_dense_ref[...] = (
+                md_act
+                if mid_dense_rows == mr
+                else jnp.concatenate(
+                    [md_act, jnp.zeros((mid_dense_rows - mr, i_dense_r), BF16)], axis=0
+                )
+            )
+            md_in = (
+                mid_dense_ref[...][:mr] if mid_dense_rows != mr else mid_dense_ref[...]
+            )
             _tiled_gemm_kn_single_sem(
-                scr["mid_dense"][...],
+                md_in,
                 w["dense_down"],
                 di_idx,
                 dd_w_ref,
@@ -3277,14 +3597,21 @@ def make_ergo_decode_step(
         ctrl_ref = s_args[0]
         pt_ref = s_args[1]
         pt_gl_ref = s_args[2] if two_page_tables else s_args[1]
-        pt_off_ref = s_args[1 + n_pt] if use_pt_groups else None
+        meta_idx = 1 + n_pt
+        pt_off_ref = s_args[meta_idx] if use_pt_groups else None
+        kv_pool_ref = (
+            s_args[meta_idx + (1 if use_pt_groups else 0)] if per_layer_kv else None
+        )
         kv_base = 1 + n_pt + pt_extra
         kv_new_ref = s_args[kv_base]
         kv_in_refs = s_args[kv_base + 1 : kv_base + 1 + n_kv]
         kv_out_refs = s_args[kv_base + 1 + n_kv : kv_base + 1 + 2 * n_kv]
         kv_buf, kv_sem, wr_sem = s_args[kv_base + 1 + 2 * n_kv :]
         del kv_in_refs
-        max_seq_pages = pt_ref.shape[1]
+        max_swa_pages = pt_ref.shape[1]
+        max_gl_pages = pt_gl_ref.shape[1]
+        max_swa_rows = pt_ref.shape[0]
+        max_gl_rows = pt_gl_ref.shape[0]
 
         def _count_req(b: Any, acc: Any) -> Any:
             r0 = b * T
@@ -3357,8 +3684,9 @@ def make_ergo_decode_step(
                     if interpret:
                         op.wait()
                 elif interpret:
+                    pool_idx = kv_pool_ref[li] if kv_pool_ref is not None else li
                     bswitch(
-                        li,
+                        pool_idx,
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
@@ -3370,13 +3698,14 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=True,
                             )
-                            for p in layer_pool
+                            for p in range(n_kv)
                         ],
                     )
                 else:
                     row_start = pt_w * page_size + off
+                    pool_idx = kv_pool_ref[li] if kv_pool_ref is not None else li
                     bswitch(
-                        li,
+                        pool_idx,
                         [
                             functools.partial(
                                 _kv_wr_sub_dma,
@@ -3388,7 +3717,7 @@ def make_ergo_decode_step(
                                 wr_sem.at[s],
                                 interpret_wait=False,
                             )
-                            for p in layer_pool
+                            for p in range(n_kv)
                         ],
                     )
 
@@ -3409,19 +3738,33 @@ def make_ergo_decode_step(
                     sz0 = jnp.minimum(page_size - off0, n_valid)
                     sz1 = n_valid - sz0
                     pg0 = p0 // page_size
-                    pg0_clip = jnp.clip(pg0, 0, max_seq_pages - 1)
-                    pg1_clip = jnp.clip(pg0 + 1, 0, max_seq_pages - 1)
-                    if use_pt_groups:
-                        pt_b = pt_row_base + b
-                        pt_w0 = pt_ref[pt_b, pg0_clip]
-                        pt_w1 = pt_ref[pt_b, pg1_clip]
-                    else:
+                    pt_b = (pt_row_base + b) if use_pt_groups else b
+                    if two_page_tables:
+                        swa_pg0 = lax.rem(pg0, max_swa_pages)
+                        swa_pg1 = lax.rem(pg0 + 1, max_swa_pages)
+                        gl_pg0 = jnp.clip(pg0, 0, max_gl_pages - 1)
+                        gl_pg1 = jnp.clip(pg0 + 1, 0, max_gl_pages - 1)
+                        swa_r = (
+                            jnp.minimum(pt_b, max_swa_rows - 1)
+                            if use_pt_groups
+                            else pt_b
+                        )
+                        gl_r = (
+                            jnp.minimum(pt_b, max_gl_rows - 1)
+                            if use_pt_groups
+                            else pt_b
+                        )
                         pt_w0 = jnp.where(
-                            is_local, pt_ref[b, pg0_clip], pt_gl_ref[b, pg0_clip]
+                            is_local, pt_ref[swa_r, swa_pg0], pt_gl_ref[gl_r, gl_pg0]
                         )
                         pt_w1 = jnp.where(
-                            is_local, pt_ref[b, pg1_clip], pt_gl_ref[b, pg1_clip]
+                            is_local, pt_ref[swa_r, swa_pg1], pt_gl_ref[gl_r, gl_pg1]
                         )
+                    else:
+                        pg0_clip = jnp.clip(pg0, 0, max_swa_pages - 1)
+                        pg1_clip = jnp.clip(pg0 + 1, 0, max_swa_pages - 1)
+                        pt_w0 = pt_ref[pt_b, pg0_clip]
+                        pt_w1 = pt_ref[pt_b, pg1_clip]
 
                     @pl.when(sz0 > 0)
                     def _wr0():
@@ -3491,24 +3834,49 @@ def make_ergo_decode_step(
         ctrl_l = ctrl[0] if ctrl.ndim == 3 else ctrl
         pt_swa_l = pt_swa[0] if pt_swa.ndim == 3 else pt_swa
         pt_gl_l = pt_gl[0] if pt_gl.ndim == 3 else pt_gl
-        if use_pt_groups:
+        if two_page_tables:
+            expected_swa_rows = n_swa_pt_groups * max_reqs
+            expected_gl_rows = n_gl_pt_groups * max_reqs
+            if pt_swa_l.ndim != 2 or pt_swa_l.shape[0] != expected_swa_rows:
+                raise ValueError(
+                    f"Expected SWA page_table shape ({expected_swa_rows}, swa_pages), "
+                    f"got {pt_swa_l.shape}"
+                )
+            if pt_gl_l.ndim != 2 or pt_gl_l.shape[0] != expected_gl_rows:
+                raise ValueError(
+                    f"Expected global page_table shape ({expected_gl_rows}, gl_pages), "
+                    f"got {pt_gl_l.shape}"
+                )
+            min_swa_w = _min_swa_page_table_width(swa, T, page_size)
+            if pt_swa_l.shape[1] < min(pt_gl_l.shape[1], min_swa_w):
+                raise ValueError(
+                    f"SWA page_table width {pt_swa_l.shape[1]} < minimum "
+                    f"{min(pt_gl_l.shape[1], min_swa_w)} for swa={swa}, T={T}, "
+                    f"page_size={page_size}"
+                )
+            pt_args: tuple[jax.Array, ...] = (pt_swa_l, pt_gl_l)
+        elif use_pt_groups:
             expected_rows = n_pt_groups * max_reqs
             if pt_swa_l.ndim != 2 or pt_swa_l.shape[0] != expected_rows:
                 raise ValueError(
                     f"Expected layer_pt_group page_table shape "
                     f"({expected_rows}, max_pages), got {pt_swa_l.shape}"
                 )
-            pt_args: tuple[jax.Array, ...] = (pt_swa_l,)
-        elif two_page_tables:
-            if pt_swa_l.shape != pt_gl_l.shape:
-                raise ValueError(
-                    f"pt_swa shape {pt_swa_l.shape} != pt_global shape {pt_gl_l.shape}"
-                )
-            pt_args = (pt_swa_l, pt_gl_l)
+            pt_args = (pt_swa_l,)
         else:
             pt_args = (pt_swa_l,)
-        pt_meta_args: tuple[jax.Array, ...] = (
+        pt_off_args: tuple[jax.Array, ...] = (
             (jnp.asarray(pt_row_offsets, I32),) if use_pt_groups else ()
+        )
+        pt_meta_main: tuple[jax.Array, ...] = pt_off_args + (
+            (jnp.asarray(layer_kv_slots if l_tot > 0 else (0,), I32),)
+            if per_layer_kv
+            else ()
+        )
+        pt_meta_scatter: tuple[jax.Array, ...] = pt_off_args + (
+            (jnp.asarray(layer_pool if l_tot > 0 else (0,), I32),)
+            if per_layer_kv
+            else ()
         )
         kv_tuple = tuple(kv_caches) if per_layer_kv else (kv_caches,)
         if len(kv_tuple) != n_kv:
@@ -3529,7 +3897,7 @@ def make_ergo_decode_step(
             interpret=interpret,
             name="ergo_decode_megakernel",
         )
-        call_res = call(ctrl_l, *pt_args, *pt_meta_args, *w_list, *kv_tuple)
+        call_res = call(ctrl_l, *pt_args, *pt_meta_main, *w_list, *kv_tuple)
         tok, kv_new_all, aux_out, lg, hid = call_res[:5]
         scatter_out_shape: Any = (
             tuple(jax.ShapeDtypeStruct(kv.shape, kv.dtype) for kv in kv_tuple)
@@ -3553,7 +3921,7 @@ def make_ergo_decode_step(
             name="ergo_scatter_kv",
         )
         kv_updated = scatter_call(
-            ctrl_l, *pt_args, *pt_meta_args, kv_new_all, *kv_tuple
+            ctrl_l, *pt_args, *pt_meta_scatter, kv_new_all, *kv_tuple
         )
         out_items: list[Any] = [tok[None], kv_updated, aux_out[None], lg[None]]
         if return_hidden:

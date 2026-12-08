@@ -14,7 +14,7 @@
 """TP32+EP32 Pallas decode/verify megakernel for Amazon-FMR/Ergo."""
 
 from .config import ErgoMegakernelConfig
-from .kernel import make_ergo_decode_step
+from .kernel import make_ergo_decode_step, swa_page_table_width
 from .weights import (
     load_ergo_config_from_dir,
     load_ergo_mxfp4_safetensors_sharded,
@@ -39,4 +39,5 @@ __all__ = [
     "prepare_ergo_weights_from_state",
     "residual_gate_coeffs",
     "shard_weights_on_mesh",
+    "swa_page_table_width",
 ]
