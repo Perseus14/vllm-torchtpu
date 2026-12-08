@@ -2489,15 +2489,27 @@ def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
     for spec_tok, exp_t, exp_buckets in [
         (0, 4, (1, 4, 8)),
         (3, 4, (1, 4, 8)),
-        (4, 5, (1, 3, 6)),
-        (5, 6, (1, 2, 5)),
+        (4, 5, (1, 3, 8)),
+        (5, 6, (1, 2, 6)),
         (6, 4, (1, 4, 8)),
     ]:
         prog = ergo_adapter_mod.create_dp4(_view(spec_tok), {})
         assert isinstance(prog, ergo_adapter_mod.ErgoMonoProgram)
         assert prog._t_tok == exp_t
         assert prog._max_reqs_buckets == exp_buckets
-        assert all(round_up(r * exp_t, 8) in (8, 16, 32) for r in exp_buckets)
+        assert all(round_up(r * exp_t, 8) in (8, 16, 32, 40) for r in exp_buckets)
+
+    # K=4 (T=5) covers full c=32 (8 reqs/DP rank) with mr=40 and skips mr=24.
+    prog_dp5 = ergo_adapter_mod.create_dp4(_view(4), {})
+    assert isinstance(prog_dp5, ergo_adapter_mod.ErgoMonoProgram)
+    assert [(b.B, b.T) for b in prog_dp5.buckets((8, 16, 32, 64))] == [
+        (5, 5),
+        (15, 5),
+        (40, 5),
+    ]
+    assert prog_dp5.resolve_dp_bucket_t(SimpleNamespace(_dp_step_max_reqs=8), 8) == 40
+    assert prog_dp5.resolve_dp_bucket_t(SimpleNamespace(_dp_step_max_reqs=8), 1) == 40
+    assert prog_dp5.resolve_dp_bucket_t(SimpleNamespace(_dp_step_max_reqs=9), 1) is None
 
     # TP layout keeps (1, 4) while adapting T=K+1 for K=4, 5.
     prog_tp5 = ergo_adapter_mod.create(_view(4, tp_size=32, dp_size=1), {})

@@ -65,10 +65,11 @@ _DEFAULT_PAGE_SIZE = 128
 
 def _default_dp4_max_reqs(t_tok: int) -> tuple[int, ...]:
     """Return DP4 `max_reqs` buckets keeping `mr = round_up(max_reqs * t_tok, 8)`
-    in the `<= 62 MiB` VMEM-safe `{8, 16, 32}` ladder (`mr % 16 == 0` above 8)."""
+    in the `<= 62 MiB` VMEM-safe `{8, 16, 40}` ladder for `t_tok > 4`
+    (`mr=24` overflows 62 MiB scoped VMEM under `per_layer_kv=True`)."""
     if t_tok <= _DEFAULT_T:
         return _DEFAULT_DP4_MAX_REQS
-    return tuple(sorted({1, max(1, 16 // t_tok), max(1, 32 // t_tok)}))
+    return tuple(sorted({1, max(1, 16 // t_tok), max(1, 40 // t_tok)}))
 
 
 def _verify_dp4_mesh_topology(mesh: Any, dp_size: int, tp_size: int) -> None:
