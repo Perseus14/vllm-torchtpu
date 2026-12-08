@@ -1252,6 +1252,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--comm-ablation", action="store_true")
     p.add_argument("--row-buckets", type=str, default="")
     p.add_argument("--max-seq-pages", type=int, default=72)
+    p.add_argument("--ctx-len", type=int, default=None)
     p.add_argument("--page-size", type=int, default=128)
     p.add_argument("--vmem-limit-mib", type=int, default=62)
     p.add_argument("--k-tile", type=int, default=1024)
@@ -1921,6 +1922,14 @@ def _run_expert_only_bench(
     return results
 
 
+def _format_ctx_tag(ctx_len: int) -> str:
+    if ctx_len >= 1024 and ctx_len % 1024 == 0:
+        return f"ctx{ctx_len // 1024}k"
+    if ctx_len >= 1000 and ctx_len % 1000 == 0:
+        return f"ctx{ctx_len // 1000}k"
+    return f"ctx{ctx_len}"
+
+
 def _parse_row_buckets(
     spec: str, *, layout: str = "tp"
 ) -> tuple[tuple[str, int, int], ...]:
@@ -2077,9 +2086,15 @@ def main(argv: list[str] | None = None) -> int:
         _sync_all("expert_only_done")
         return 0
 
+    if args.ctx_len is not None and args.ctx_len < 0:
+        raise ValueError(f"--ctx-len must be >= 0, got {args.ctx_len}")
     row_buckets = _parse_row_buckets(args.row_buckets, layout=args.layout)
     max_req_bucket = max(mq for _, mq, _ in row_buckets)
-    num_pages = max(4, max_req_bucket) * args.max_seq_pages
+    eff_max_seq_pages = args.max_seq_pages
+    if args.ctx_len is not None:
+        needed_seq_pages = (args.ctx_len + 32 * 4) // args.page_size + 1
+        eff_max_seq_pages = max(eff_max_seq_pages, needed_seq_pages)
+    num_pages = max(4, max_req_bucket * eff_max_seq_pages)
     w_s, kv_s = _build_weight_and_kv_specs(
         mesh, cfg, num_pages=num_pages, page_size=args.page_size
     )
@@ -2129,9 +2144,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             ctrl_shape = (dp_size, 3, mr) if is_dp_layout else (3, mr)
             pt_shape = (
-                (dp_size, max_reqs, args.max_seq_pages)
+                (dp_size, max_reqs, eff_max_seq_pages)
                 if is_dp_layout
-                else (max_reqs, args.max_seq_pages)
+                else (max_reqs, eff_max_seq_pages)
             )
             ctrl_s = jax.ShapeDtypeStruct(
                 ctrl_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
@@ -2241,9 +2256,7 @@ def main(argv: list[str] | None = None) -> int:
             sharding=NamedSharding(mesh, in_spec_p),
         )
         pt_r4 = jax.ShapeDtypeStruct(
-            (dp_size, 1, args.max_seq_pages)
-            if is_dp_layout
-            else (1, args.max_seq_pages),
+            (dp_size, 1, eff_max_seq_pages) if is_dp_layout else (1, eff_max_seq_pages),
             jnp.int32,
             sharding=NamedSharding(mesh, in_spec_p),
         )
@@ -2305,7 +2318,7 @@ def main(argv: list[str] | None = None) -> int:
             tokenizer_path,
             prompts,
             num_pages=num_pages,
-            max_seq_pages=args.max_seq_pages,
+            max_seq_pages=eff_max_seq_pages,
             page_size=args.page_size,
             greedy_tokens=args.greedy_tokens,
             stock_aux_file=args.stock_aux_file,
@@ -2363,20 +2376,32 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.dry_run_cpu:
-        bench_plan = tuple(
-            (f"{label}_ctx64", label, max(8, rows), max_reqs, max_reqs, 64, False)
-            for label, max_reqs, rows in row_buckets
-        )
-    elif args.row_buckets.strip() or is_dp_layout:
-        xprof_rows = (4, 16, 32) if is_dp_layout else (4, 16, 64)
+        dry_ctx = 64 if args.ctx_len is None else args.ctx_len
+        dry_tag = _format_ctx_tag(dry_ctx)
         bench_plan = tuple(
             (
-                f"{label}_ctx1k",
+                f"{label}_{dry_tag}",
                 label,
                 max(8, rows),
                 max_reqs,
                 max_reqs,
-                1024,
+                dry_ctx,
+                False,
+            )
+            for label, max_reqs, rows in row_buckets
+        )
+    elif args.row_buckets.strip() or is_dp_layout or args.ctx_len is not None:
+        xprof_rows = (4, 16, 32) if is_dp_layout else (4, 16, 64)
+        ctx_val = 1024 if args.ctx_len is None else args.ctx_len
+        ctx_tag = _format_ctx_tag(ctx_val)
+        bench_plan = tuple(
+            (
+                f"{label}_{ctx_tag}",
+                label,
+                max(8, rows),
+                max_reqs,
+                max_reqs,
+                ctx_val,
                 args.capture_xprof and rows in xprof_rows,
             )
             for label, max_reqs, rows in row_buckets
@@ -2394,9 +2419,9 @@ def main(argv: list[str] | None = None) -> int:
         if ckey not in compiled_cases:
             _log(f"[bench] SKIP {tag}: compile skipped")
             continue
-        if (ctx_base + 32 * 4) >= args.max_seq_pages * args.page_size:
+        if (ctx_base + 32 * 4) >= eff_max_seq_pages * args.page_size:
             raise ValueError(
-                f"ctx_base={ctx_base} exceeds max_seq_pages={args.max_seq_pages}"
+                f"ctx_base={ctx_base} exceeds max_seq_pages={eff_max_seq_pages}"
             )
         xprof_dir = os.path.join(args.out_dir, f"xprof_{tag}") if do_xprof else None
         stats, kv_caches = _run_bench_case(
@@ -2410,7 +2435,7 @@ def main(argv: list[str] | None = None) -> int:
             t_step=4,
             active_reqs=active_reqs,
             max_reqs=max_reqs,
-            max_seq_pages=args.max_seq_pages,
+            max_seq_pages=eff_max_seq_pages,
             page_size=args.page_size,
             ctx_base=ctx_base,
             warmup_steps=args.warmup,
@@ -2423,7 +2448,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.comm_ablation:
         ablation_out: dict[str, Any] = {"baseline": report["benchmarks"]}
         ablation_compile: dict[str, Any] = {}
-        ctx_ablation = 64 if args.dry_run_cpu else 1024
+        ctx_ablation = (
+            args.ctx_len
+            if args.ctx_len is not None
+            else (64 if args.dry_run_cpu else 1024)
+        )
+        ctx_ablation_tag = _format_ctx_tag(ctx_ablation)
         small_buckets = tuple(b for b in row_buckets if b[2] <= 16) or row_buckets
         ablation_variants = (
             ("skip_comm", True, False, row_buckets),
@@ -2449,7 +2479,7 @@ def main(argv: list[str] | None = None) -> int:
                     _log(f"[bench] SKIP {v_name}_{label}: compile skipped")
                     continue
                 mr = max(8, rows)
-                tag = f"{label}_ctx{'64' if args.dry_run_cpu else '1k'}"
+                tag = f"{label}_{ctx_ablation_tag}"
                 stats, kv_caches = _run_bench_case(
                     mesh,
                     cfg,
@@ -2461,7 +2491,7 @@ def main(argv: list[str] | None = None) -> int:
                     t_step=4,
                     active_reqs=max_reqs,
                     max_reqs=max_reqs,
-                    max_seq_pages=args.max_seq_pages,
+                    max_seq_pages=eff_max_seq_pages,
                     page_size=args.page_size,
                     ctx_base=ctx_ablation,
                     warmup_steps=args.warmup,
