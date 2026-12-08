@@ -19,7 +19,7 @@ The recipes below are extracted directly from the repository's active PR and nig
 | `zai-org/GLM-5.2-FP8` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `fp8` weights, `fp8` KV | [`glm-5.2-fp8-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/glm-5.2-fp8-dp16-ep.sh) |
 | `deepseek-ai/DeepSeek-V4-Pro-0813` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-pro-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-pro-dp16-ep.sh) |
 | `moonshotai/Kimi-K3` | `v7x-32` (4 hosts, 32 devices) | `TP=32, DP=1` + EP | `compressed-tensors` FP8, `fp8` KV | [`kimi-k3-tp32-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/kimi-k3-tp32-ep.sh) |
-| `Amazon-FMR/Ergo` | `v7x-32` (4 hosts, 32 devices) | `TP=8, DP=4` + EP / `TP=32, DP=1` + EP | `mxfp4` routed + `bf16` dense, `fp8` KV, `dspark` (`K=3`) | See [Amazon-FMR/Ergo](#amazon-fmrergo-on-v7x-32-4-hosts-tp8-dp4--ep-and-tp32--ep) |
+| `Amazon-FMR/Ergo` | `v7x-32` (4 hosts, 32 devices) | `TP=8, DP=4` + EP / `TP=32, DP=1` + EP | `mxfp4` routed + `bf16` dense, `fp8` KV, `dspark` (`K=5`/`K=7`) | See [Amazon-FMR/Ergo](#amazon-fmrergo-on-v7x-32-4-hosts-tp8-dp4--ep-and-tp32--ep) |
 
 ---
 
@@ -259,16 +259,16 @@ vllm serve moonshotai/Kimi-K3 \
 
 ### `Amazon-FMR/Ergo` on `v7x-32` (`4 Hosts, TP=8, DP=4 + EP` and `TP=32 + EP`)
 
-Native `MXFP4` routed experts + `BF16` non-routed weights, `FP8` target KV cache, and `Amazon-FMR/Ergo-dspark` (`K=3`, `BF16` draft KV) speculative decoding across 16 TPU v7x chips (`2x2x4`, 32 logical devices).
+Native `MXFP4` routed experts + `BF16` non-routed weights, `FP8` target KV cache, and `Amazon-FMR/Ergo-dspark` (`block_size=8`, `BF16` draft KV) speculative decoding across 16 TPU v7x chips (`2x2x4`, 32 logical devices).
 
-**Throughput / Balanced (`TP=8, DP=4 + EP=32`, 1 DP rank per host):**
+**High-Throughput (`TP=8, DP=4 + EP=32`, `K=7` + sharded DSpark, 1 DP rank per host):**
 
 ```bash
 export DP_SCHED_ENABLED=1
-# Enable the fused 64-layer Pallas decode/verify megakernel (16-chip v7x-32).
-# Omit VLLM_TPU_MEGAKERNEL to run the stock path + prefill admission
-# (which also runs on 8-chip v7x-16 slices).
-export VLLM_TPU_MEGAKERNEL=ergo_dp4
+export TPU_DFLASH_SHARDED_FC=1
+export TPU_DFLASH_TPU_LINEAR=1
+export TPU_DSPARK_SHARDED_MARKOV=1
+export VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE=8
 
 vllm serve Amazon-FMR/Ergo \
   --dtype bfloat16 \
@@ -289,13 +289,19 @@ vllm serve Amazon-FMR/Ergo \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
   --async-scheduling \
-  --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"kv_cache_dtype":"bfloat16"}' \
+  --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"kv_cache_dtype":"bfloat16"}' \
   --port 8000
 ```
 
-**Min-Latency (`TP=32, DP=1 + EP=32`, 4-host multi-host TP):**
+**Interactive / Low-Latency Fused Megakernel (`K=5`, `VLLM_TPU_MEGAKERNEL=ergo` on `TP=32` or `ergo_dp4` on `TP=8, DP=4`):**
 
 ```bash
+export TPU_DFLASH_SHARDED_FC=1
+export TPU_DFLASH_TPU_LINEAR=1
+export TPU_DSPARK_SHARDED_MARKOV=1
+export VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE=8
+# Use VLLM_TPU_MEGAKERNEL=ergo for TP=32 (c=1..4) or
+# VLLM_TPU_MEGAKERNEL=ergo_dp4 with DP_SCHED_ENABLED=1 for TP=8, DP=4 (c=8..24).
 export VLLM_TPU_MEGAKERNEL=ergo
 
 vllm serve Amazon-FMR/Ergo \
@@ -319,11 +325,18 @@ vllm serve Amazon-FMR/Ergo \
   --enable-prefix-caching \
   --async-scheduling \
   --compilation-config '{"compile_sizes":[16,32,64,128,256,512,1024]}' \
-  --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":3,"draft_tensor_parallel_size":32,"kv_cache_dtype":"bfloat16"}' \
+  --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":5,"draft_tensor_parallel_size":32,"kv_cache_dtype":"bfloat16"}' \
   --port 8000
 ```
 
 > [!TIP]
 > - **Streaming weights with megakernel enabled:** If loading from remote storage via `--load-format runai_streamer`, pass `--additional-config '{"megakernel":{"options":{"weights_dir":"/path/to/local/Ergo"}}}'` pointing to a local directory containing the checkpoint safetensors shards so the megakernel loader can read them directly.
-> - **Required megakernel flags:** `--block-size 128` is required for `VLLM_TPU_MEGAKERNEL=ergo` and `ergo_dp4`. For `ergo_dp4` at `c <= 16`, `--max-num-seqs 8` eliminates occasional DP load-balancing skew fallbacks (`stock_over_batch`).
-> - **Reference 1K/1K uncached real-text performance (`v7x-32`, DSpark `K=3`):** `c=1` `432–452 tok/s/user` (`TP=32`, `~2.0x` vs. stock), `c=4` `1,014 tok/s` (`+48%`), `c=16` `2,089–2,114 tok/s` (`131–132 out/chip @ ~153 tok/s/user`, `+20%` vs. stock), `c=32` `2,728–2,789 tok/s` (`171–174 out/chip @ ~98–101 tok/s/user`).
+> - **Required megakernel flags:** `--block-size 128` is required for `VLLM_TPU_MEGAKERNEL=ergo` and `ergo_dp4`. Both megakernels support `num_speculative_tokens` in `{3, 4, 5}` (with `ergo_dp4` covering up to `c=32` at `K=3`/`K=4` and `c=24` at `K=5`). Omit `VLLM_TPU_MEGAKERNEL` for `K=7` high-throughput serving or 8-chip `v7x-16` slices.
+> - **Reference 1K/1K uncached real-text performance (`v7x-32`, 16 chips):**
+>   - `c=1` (`TP=32` megakernel, `K=5`): `607 tok/s` (`674 tok/s/user` mean, `TPOT 1.48 ms`)
+>   - `c=4` (`TP=32` megakernel, `K=5`): `1,154 tok/s` (`323 tok/s/user` mean)
+>   - `c=8` (`TP=8, DP=4` megakernel, `K=5`): `1,834 tok/s` (`115 out/chip @ 281 tok/s/user`)
+>   - `c=24` (`TP=8, DP=4` megakernel, `K=5`): `2,594 tok/s` (`162 out/chip @ 130 tok/s/user`)
+>   - `c=32` (`TP=8, DP=4`, `K=7` + sharded DSpark): `3,682 tok/s` (`230 out/chip @ 142 tok/s/user`, `TTFT p99 4.4s`)
+>   - `c=48` (`TP=8, DP=4`, `K=7` + sharded DSpark): `4,343 tok/s` (`271 out/chip @ 110 tok/s/user`)
+>   - `c=64` (`TP=8, DP=4`, `K=7` + sharded DSpark): `5,278 tok/s` (`330 out/chip @ 101 tok/s/user`)
