@@ -2643,3 +2643,174 @@ def test_ergo_serving_verify_t5_and_t6_cpu_parity(
         # q_len > T cleanly falls back to stock.
         runner.query_start_loc_np[:2] = [0, verify_t + 1]
         assert not drv.try_forward(runner, StepContext(tok_in, pos_in))[0]
+
+
+def test_format_swa_group_block_tables_ring_gather_edges() -> None:
+    """Verify `_format_swa_group_block_tables` gathers exact modulo slots across
+    long-context wraparound (`155K`), partial batches (`r_use < max_reqs`), and
+    narrow block tables (`c < max_swa_pages`)."""
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter_mod
+
+    dev = torch.device("cpu")
+    # Simulate 155K context (start_pg=1206, W=8, c=1213, r_use=2 < max_reqs=4).
+    c_wide = 1213
+    bt_wide = torch.arange(2 * c_wide, dtype=torch.int32).reshape(2, c_wide) + 100
+    attn_md = {
+        "swa_g0": SimpleNamespace(block_tables=bt_wide),
+    }
+    p0_vec = torch.tensor([155_000, 10, 0, 0], dtype=torch.int32)
+    pt_swa = ergo_adapter_mod._format_swa_group_block_tables(
+        attn_md,
+        ("swa_g0",),
+        max_reqs=4,
+        max_swa_pages=8,
+        max_gl_pages=c_wide,
+        page_size=128,
+        swa_window=512,
+        p0_vec=p0_vec,
+        device=dev,
+        num_reqs=2,
+    )
+    assert pt_swa.shape == (4, 8)
+    # Req 0: start_pos = 155000 - 511 = 154489 -> start_pg = 1206.
+    # Pages 1206..1211 must reside at `pg % 8`.
+    for pg in range(1206, 1212):
+        assert int(pt_swa[0, pg % 8]) == int(bt_wide[0, pg])
+    # Req 1: p0=10 -> start_pg=0, linear 0..7.
+    for pg in range(8):
+        assert int(pt_swa[1, pg]) == int(bt_wide[1, pg])
+    # Padded idle rows >= r_use are zero.
+    assert torch.all(pt_swa[2:] == 0)
+
+    # Narrow bt_2d (c=2 < W=8) clamps safely without out-of-bounds gather.
+    bt_narrow = torch.tensor([[11, 22]], dtype=torch.int32)
+    pt_narrow = ergo_adapter_mod._format_swa_group_block_tables(
+        {"swa_g0": SimpleNamespace(block_tables=bt_narrow)},
+        ("swa_g0",),
+        max_reqs=2,
+        max_swa_pages=8,
+        max_gl_pages=8,
+        page_size=8,
+        swa_window=32,
+        p0_vec=torch.tensor([9, 0], dtype=torch.int32),
+        device=dev,
+        num_reqs=1,
+    )
+    assert pt_narrow.shape == (2, 8)
+    assert int(pt_narrow[0, 0]) == 11 and int(pt_narrow[0, 1]) == 22
+
+
+@pytest.mark.parametrize("uniform_pt_group", [False, True])
+@torch.no_grad()
+def test_split_swa_pt_ring_modulo_long_context_cpu_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    uniform_pt_group: bool,
+) -> None:
+    """Verify split narrow `pt_swa` + wide `pt_gl` ring-modulo wraparound parity
+    past `max_swa_pages * page_size` (10 pages > W=8) for both disjoint HMA
+    groups and 1-group uniform KV layouts."""
+    from vllm_torchtpu.kernels.ergo_megakernel import swa_page_table_width
+
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=71 if not uniform_pt_group else 73)
+    # _NUM_BLOCKS=24 gives 24 distinct physical blocks across 12 pages/seq (> W=8).
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner._attention_kernel_shapes = lambda _is_max: (4, 16, _PAGE_SIZE)
+        if uniform_pt_group:
+            runner.kv_cache_config = SimpleNamespace(
+                kv_cache_groups=[SimpleNamespace(layer_names=list(layer_names))]
+            )
+        else:
+            swa_all = [n for li, n in enumerate(layer_names) if cfg.is_local_layer(li)]
+            gl_all = [
+                n for li, n in enumerate(layer_names) if not cfg.is_local_layer(li)
+            ]
+            runner.kv_cache_config = SimpleNamespace(
+                kv_cache_groups=[
+                    SimpleNamespace(layer_names=swa_all),
+                    SimpleNamespace(layer_names=gl_all),
+                ]
+            )
+        runner.vllm_config.additional_config["megakernel"]["options"] = {
+            "buckets": (1,),
+            "page_size": _PAGE_SIZE,
+            "k_tile": 128,
+            "n_tile": 128,
+            "from_model": True,
+        }
+        drv = _bind_driver(runner, monkeypatch)
+        facts = drv.pool_layout_facts
+        exp_swa_w = swa_page_table_width(cfg.local_attention_window, 4, _PAGE_SIZE)
+        assert exp_swa_w == 4
+        assert facts["two_page_tables"] is True
+        assert facts["max_swa_pages"] == exp_swa_w
+        if uniform_pt_group:
+            assert facts["num_pt_groups"] == 1
+            assert facts["layer_pt_group"] == (0, 0, 0, 0)
+
+        # Prefill 70 tokens (9 pages > W=8) so pos=70..73 wraps pg=8..9 modulo 8.
+        bt_swa = torch.tensor(
+            [[19, 3, 17, 5, 15, 7, 13, 9, 11, 21, 1, 23]], dtype=torch.int32
+        )
+        bt_gl = torch.tensor(
+            [[20, 2, 18, 4, 16, 6, 14, 8, 12, 22, 10, 0]], dtype=torch.int32
+        )
+        if uniform_pt_group:
+            bt_gl = bt_swa
+        prefill_len = 70
+        prefill_toks = [(i * 13 + 7) % cfg.vocab_size for i in range(prefill_len)]
+        prefill_pos = list(range(prefill_len))
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [prefill_len], prefill_pos, bt_swa, bt_gl
+        )
+        lm(
+            torch.tensor(prefill_toks, dtype=torch.long),
+            torch.tensor(prefill_pos, dtype=torch.int32),
+        )
+        kv_backup = [kv.clone() for kv in kv_list]
+
+        # Step across the 72->73 (pg 8->9, modulo 0->1) page boundary with T=4 verify.
+        ver_toks = [12, 34, 56, 78]
+        ver_pos = [70, 71, 72, 73]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [4], ver_pos, bt_swa, bt_gl
+        )
+        ref_h, ref_aux = lm(
+            torch.tensor(ver_toks, dtype=torch.long),
+            torch.tensor(ver_pos, dtype=torch.int32),
+        )
+        ref_lg = lm.compute_logits(ref_h)
+
+        for kv, bkp in zip(kv_list, kv_backup, strict=True):
+            kv.copy_(bkp)
+        runner.input_batch.num_computed_tokens_cpu[0] = prefill_len
+        runner.input_batch.num_prompt_tokens[0] = prefill_len
+        runner.query_start_loc_np[:2] = [0, 4]
+        runner.positions_np[:4] = ver_pos
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        hit, out = drv.try_forward(
+            runner,
+            StepContext(
+                torch.tensor(ver_toks + [0] * 4, dtype=torch.int32),
+                torch.tensor(ver_pos + [0] * 4, dtype=torch.int32),
+            ),
+        )
+        assert hit
+        mk_h, mk_aux = out
+        rel_h = float(
+            torch.norm(mk_h[:4].float() - ref_h.float())
+            / (torch.norm(ref_h.float()) + 1e-8)
+        )
+        assert rel_h < 0.03, f"split-PT wrap hidden rel={rel_h:.5f}"
+        for ai, (ma, ra) in enumerate(zip(mk_aux, ref_aux, strict=True)):
+            rel_a = float(
+                torch.norm(ma[:4].float() - ra.float())
+                / (torch.norm(ra.float()) + 1e-8)
+            )
+            assert rel_a < 0.03, f"split-PT wrap aux[{ai}] rel={rel_a:.5f}"
+        mk_lg = lm.compute_logits(mk_h[:4])
+        assert torch.equal(torch.argmax(mk_lg, dim=-1), torch.argmax(ref_lg, dim=-1))

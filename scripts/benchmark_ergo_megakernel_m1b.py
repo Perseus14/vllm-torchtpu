@@ -47,6 +47,7 @@ from vllm_torchtpu.kernels.ergo_megakernel import (
     make_ergo_decode_step,
     make_ergo_dp_tp_mesh,
     make_ergo_tp_mesh,
+    swa_page_table_width,
 )
 from vllm_torchtpu.kernels.ergo_megakernel.collectives import ErgoAllReduce
 from vllm_torchtpu.kernels.ergo_megakernel.kernel import (
@@ -441,9 +442,12 @@ def _make_ctrl_pt_buffers(
     max_reqs: int,
     max_seq_pages: int,
     ctx_base: int,
+    page_size: int = 128,
+    swa_window: int | None = None,
+    max_swa_pages: int = 0,
     num_rotations: int = 32,
-) -> tuple[list[jax.Array], jax.Array]:
-    """Pre-stage replicated or per-DP `ctrl` and `page_table` device buffers."""
+) -> tuple[list[jax.Array], jax.Array | None, jax.Array]:
+    """Pre-stage replicated or per-DP `ctrl` and `pt_swa`/`pt_gl` device buffers."""
     is_dp = mesh.axis_names == ("dp", "tp")
     dp_size = int(mesh.shape["dp"]) if is_dp else 1
     in_sharding = NamedSharding(mesh, P("dp") if is_dp else P())
@@ -455,7 +459,25 @@ def _make_ctrl_pt_buffers(
         if is_dp
         else pt_base
     )
-    pt_dev = jax.device_put(pt_np, in_sharding)
+    pt_gl_dev = jax.device_put(pt_np, in_sharding)
+
+    pt_swa_dev: jax.Array | None = None
+    if max_swa_pages > 0 and swa_window is not None:
+        s_pg = max(0, ctx_base - (swa_window - 1)) // page_size
+        cols = np.arange(max_swa_pages, dtype=np.int32)
+        offset = (cols - s_pg) % max_swa_pages
+        logical_pg = np.minimum(s_pg + offset, max_seq_pages - 1)
+        pt_swa_base = np.zeros((max_reqs, max_swa_pages), dtype=np.int32)
+        for b in range(max_reqs):
+            pt_swa_base[b] = b * max_seq_pages + logical_pg
+        pt_swa_np = (
+            np.broadcast_to(
+                pt_swa_base[None, :, :], (dp_size, max_reqs, max_swa_pages)
+            ).copy()
+            if is_dp
+            else pt_swa_base
+        )
+        pt_swa_dev = jax.device_put(pt_swa_np, in_sharding)
 
     ctrls: list[jax.Array] = []
     for k in range(num_rotations):
@@ -480,8 +502,11 @@ def _make_ctrl_pt_buffers(
                     ctrl_np[0, r0 + t] = 100 + ((b * 37 + k * 7 + t) % 1000)
                     ctrl_np[1, r0 + t] = pos_base + t
         ctrls.append(jax.device_put(ctrl_np, in_sharding))
-    jax.block_until_ready([pt_dev, *ctrls])
-    return ctrls, pt_dev
+    wait_arrs: list[jax.Array] = [pt_gl_dev, *ctrls]
+    if pt_swa_dev is not None:
+        wait_arrs.append(pt_swa_dev)
+    jax.block_until_ready(wait_arrs)
+    return ctrls, pt_swa_dev, pt_gl_dev
 
 
 def summarize_step_times_ms(times_ms: list[float]) -> dict[str, float]:
@@ -933,7 +958,8 @@ def _run_bench_case(
         mesh, cfg, num_pages=num_pages, page_size=page_size, seed_scale=0.25, seed=17
     )
 
-    ctrls, pt_dev = _make_ctrl_pt_buffers(
+    max_swa_pages = swa_page_table_width(cfg.local_attention_window, t_step, page_size)
+    ctrls, pt_swa_dev, pt_gl_dev = _make_ctrl_pt_buffers(
         mesh,
         mr=mr,
         t_step=t_step,
@@ -941,14 +967,18 @@ def _run_bench_case(
         max_reqs=max_reqs,
         max_seq_pages=max_seq_pages,
         ctx_base=ctx_base,
+        page_size=page_size,
+        swa_window=cfg.local_attention_window,
+        max_swa_pages=max_swa_pages,
     )
+    assert pt_swa_dev is not None
     n_rot = len(ctrls)
     tok = None
     aux = None
     hits_steps: list[jax.Array] = []
 
     for w_idx in range(warmup_steps):
-        res = compiled(ctrls[w_idx % n_rot], pt_dev, weights, kv_caches)
+        res = compiled(ctrls[w_idx % n_rot], pt_swa_dev, pt_gl_dev, weights, kv_caches)
         tok, kv_caches, aux = res[0], res[1], res[2]
     assert tok is not None and aux is not None
     jax.block_until_ready((tok, kv_caches, aux))
@@ -958,7 +988,7 @@ def _run_bench_case(
     for s_idx in range(bench_steps):
         ctrl_i = ctrls[s_idx % n_rot]
         t0 = time.perf_counter()
-        res = compiled(ctrl_i, pt_dev, weights, kv_caches)
+        res = compiled(ctrl_i, pt_swa_dev, pt_gl_dev, weights, kv_caches)
         tok, kv_caches, aux = res[0], res[1], res[2]
         if len(res) >= 5 and len(hits_steps) < n_rot:
             hits_steps.append(res[4])
@@ -1015,7 +1045,9 @@ def _run_bench_case(
             _sync_all(f"xprof_started_{tag}")
             for x_idx in range(xprof_steps):
                 with jax.profiler.StepTraceAnnotation("ergo_mk_step", step_num=x_idx):
-                    res_x = compiled(ctrls[x_idx % n_rot], pt_dev, weights, kv_caches)
+                    res_x = compiled(
+                        ctrls[x_idx % n_rot], pt_swa_dev, pt_gl_dev, weights, kv_caches
+                    )
                     tok, kv_caches, aux = res_x[0], res_x[1], res_x[2]
                     jax.block_until_ready((tok, kv_caches, aux))
             _sync_all(f"xprof_done_{tag}")
@@ -1030,7 +1062,8 @@ def _run_bench_case(
 
     for c in ctrls:
         c.delete()
-    pt_dev.delete()
+    pt_swa_dev.delete()
+    pt_gl_dev.delete()
     return stats, kv_caches
 
 
@@ -2116,6 +2149,9 @@ def main(argv: list[str] | None = None) -> int:
     ) -> dict[str, tuple[Any, float, dict[str, Any]]]:
         out: dict[str, tuple[Any, float, dict[str, Any]]] = {}
         pfx = f"{tag_prefix} " if tag_prefix else ""
+        max_swa_pages = swa_page_table_width(
+            cfg.local_attention_window, 4, args.page_size
+        )
         for label, max_reqs, rows in buckets:
             mr = max(8, max_reqs * 4)
             tiles = _tiles_for_mr(cfg, mr, args, dp_size=dp_size)
@@ -2131,6 +2167,7 @@ def main(argv: list[str] | None = None) -> int:
                 interpret=interpret,
                 return_logits=False,
                 return_expert_hits=True,
+                two_page_tables=True,
                 k_tile=int(tiles["k_tile"] or 1024),
                 n_tile=int(tiles["n_tile"] or 1024),
                 expert_k_tile=tiles["expert_k_tile"],
@@ -2143,7 +2180,12 @@ def main(argv: list[str] | None = None) -> int:
                 vmem_limit_mib=args.vmem_limit_mib,
             )
             ctrl_shape = (dp_size, 3, mr) if is_dp_layout else (3, mr)
-            pt_shape = (
+            pt_swa_shape = (
+                (dp_size, max_reqs, max_swa_pages)
+                if is_dp_layout
+                else (max_reqs, max_swa_pages)
+            )
+            pt_gl_shape = (
                 (dp_size, max_reqs, eff_max_seq_pages)
                 if is_dp_layout
                 else (max_reqs, eff_max_seq_pages)
@@ -2151,12 +2193,15 @@ def main(argv: list[str] | None = None) -> int:
             ctrl_s = jax.ShapeDtypeStruct(
                 ctrl_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
             )
-            pt_s = jax.ShapeDtypeStruct(
-                pt_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
+            pt_swa_s = jax.ShapeDtypeStruct(
+                pt_swa_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
+            )
+            pt_gl_s = jax.ShapeDtypeStruct(
+                pt_gl_shape, jnp.int32, sharding=NamedSharding(mesh, in_spec_p)
             )
             t_c0 = time.perf_counter()
             try:
-                compiled = step_fn.lower(ctrl_s, pt_s, w_s, kv_s).compile()
+                compiled = step_fn.lower(ctrl_s, pt_swa_s, pt_gl_s, w_s, kv_s).compile()
             except Exception as exc:
                 msg = str(exc)
                 if rows * dp_size >= 128 and (
@@ -2256,7 +2301,9 @@ def main(argv: list[str] | None = None) -> int:
             sharding=NamedSharding(mesh, in_spec_p),
         )
         pt_r4 = jax.ShapeDtypeStruct(
-            (dp_size, 1, eff_max_seq_pages) if is_dp_layout else (1, eff_max_seq_pages),
+            (dp_size, 1, args.max_seq_pages)
+            if is_dp_layout
+            else (1, args.max_seq_pages),
             jnp.int32,
             sharding=NamedSharding(mesh, in_spec_p),
         )
@@ -2318,7 +2365,7 @@ def main(argv: list[str] | None = None) -> int:
             tokenizer_path,
             prompts,
             num_pages=num_pages,
-            max_seq_pages=eff_max_seq_pages,
+            max_seq_pages=args.max_seq_pages,
             page_size=args.page_size,
             greedy_tokens=args.greedy_tokens,
             stock_aux_file=args.stock_aux_file,

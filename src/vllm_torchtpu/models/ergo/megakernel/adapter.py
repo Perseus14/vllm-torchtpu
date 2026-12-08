@@ -32,6 +32,7 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.kernels.ergo_megakernel import (
     ErgoMegakernelConfig,
     make_ergo_decode_step,
+    swa_page_table_width,
 )
 from vllm_torchtpu.kernels.ergo_megakernel.kernel import _EXPERT_WT_KEYS, _WT_KEYS
 from vllm_torchtpu.logger import init_logger
@@ -432,6 +433,60 @@ def _format_group_block_tables(
     return torch.cat(padded, dim=0)
 
 
+def _format_swa_group_block_tables(
+    attn_md: Mapping[str, Any],
+    rep_layers: Sequence[str],
+    max_reqs: int,
+    max_swa_pages: int,
+    max_gl_pages: int,
+    page_size: int,
+    swa_window: int,
+    p0_vec: torch.Tensor,
+    device: torch.device,
+    *,
+    num_reqs: int,
+) -> torch.Tensor:
+    """Gather ring-modulo SWA windows of width `max_swa_pages` from
+    wide `block_tables`."""
+    start_pg = torch.clamp(p0_vec - (swa_window - 1), min=0) // page_size
+    cols = torch.arange(max_swa_pages, dtype=torch.int32, device=device)
+    offset = torch.remainder(cols[None, :] - start_pg[:, None], max_swa_pages)
+    logical_pg_full = start_pg[:, None] + offset
+
+    slices: list[torch.Tensor] = []
+    for rep in rep_layers:
+        bt_2d = _resolve_block_table_2d(attn_md[rep], max_reqs)
+        if bt_2d is None:
+            slices.append(
+                torch.zeros((max_reqs, max_swa_pages), dtype=torch.int32, device=device)
+            )
+            continue
+        r, c = int(bt_2d.shape[0]), int(bt_2d.shape[1])
+        if r < num_reqs:
+            raise ValueError(f"block_tables has {r} rows, need at least {num_reqs}")
+        if c > max_gl_pages:
+            raise ValueError(
+                f"block_tables width {c} exceeds max_pages_per_seq={max_gl_pages}"
+            )
+        if c == 0:
+            slices.append(
+                torch.zeros((max_reqs, max_swa_pages), dtype=torch.int32, device=device)
+            )
+            continue
+        r_use = min(r, max_reqs)
+        bt_slice = bt_2d if r == r_use else bt_2d[:r_use, :]
+        if bt_slice.dtype != torch.int32:
+            bt_slice = bt_slice.to(dtype=torch.int32)
+        gather_idx = torch.clamp(logical_pg_full[:r_use, :], min=0, max=c - 1).to(
+            torch.int64
+        )
+        gathered = torch.gather(bt_slice, 1, gather_idx)
+        if r_use < max_reqs:
+            gathered = F.pad(gathered, (0, 0, 0, max_reqs - r_use))
+        slices.append(gathered)
+    return slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
+
+
 def _resolve_target_pt_groups(
     runner: Any,
     layer_names: Sequence[str],
@@ -639,15 +694,20 @@ class ErgoMonoProgram:
         self._layer_pt_group: tuple[int, ...] = ()
         self._group_rep_layers: tuple[str, ...] = ()
         self._group_layer_names: tuple[tuple[str, ...], ...] = ()
+        self._swa_rep_layers: tuple[str, ...] = ()
+        self._gl_rep_layers: tuple[str, ...] = ()
         self._num_pt_groups: int = 2
+        self._num_swa_pt_groups: int = 1
+        self._num_gl_pt_groups: int = 1
+        self._use_split_pt: bool = True
+        self._use_pt_groups: bool = True
         self._swa_layer_name: str = ""
         self._gl_layer_name: str = ""
         self._max_pages: int = 1
+        self._max_swa_pages: int = 1
         self._warmed_buckets: set[tuple[int, int]] = set()
         self._last_q_lens: tuple[int, ...] = ()
-        self._idle_step_cache: dict[
-            tuple[int, int, int, str, int, int], tuple[torch.Tensor, ...]
-        ] = {}
+        self._idle_step_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
 
     def build_mesh(self, view: Any, fallback_mesh: Any = None) -> Mesh:
         """Build the 2D `("dp", "tp")` mesh for `DOMAIN_KERNEL_MESH`."""
@@ -964,15 +1024,50 @@ class ErgoMonoProgram:
         layer_pt_group, rep_layers, group_layers = _resolve_target_pt_groups(
             self._runner, layer_names, swa_names, gl_names
         )
+        swa_gids = sorted(
+            {
+                layer_pt_group[li]
+                for li in range(len(layers))
+                if self._cfg.is_local_layer(li)
+            }
+        )
+        gl_gids = sorted(
+            {
+                layer_pt_group[li]
+                for li in range(len(layers))
+                if not self._cfg.is_local_layer(li)
+            }
+        )
+        overlap_gids = set(swa_gids) & set(gl_gids)
+        if not overlap_gids:
+            self._use_split_pt = True
+            self._use_pt_groups = True
+            self._swa_rep_layers = tuple(rep_layers[g] for g in swa_gids)
+            self._gl_rep_layers = tuple(rep_layers[g] for g in gl_gids)
+        elif len(rep_layers) == 1:
+            self._use_split_pt = True
+            self._use_pt_groups = False
+            self._swa_rep_layers = (rep_layers[0],)
+            self._gl_rep_layers = (rep_layers[0],)
+        else:
+            self._use_split_pt = False
+            self._use_pt_groups = True
+            self._swa_rep_layers = rep_layers
+            self._gl_rep_layers = rep_layers
         self._kv_caches = tuple(unique_pools)
         self._layer_kv_pool = tuple(layer_pool)
         self._layer_pt_group = layer_pt_group
         self._group_rep_layers = rep_layers
         self._group_layer_names = group_layers
         self._num_pt_groups = len(rep_layers)
+        self._num_swa_pt_groups = len(self._swa_rep_layers)
+        self._num_gl_pt_groups = len(self._gl_rep_layers)
         self._swa_layer_name = swa_names[0]
         self._gl_layer_name = gl_names[0]
         self._max_pages = max(1, int(view.max_pages_per_seq))
+        self._max_swa_pages = swa_page_table_width(
+            self._cfg.local_attention_window, self._t_tok, self._page_size
+        )
         self._warmed_buckets.clear()
         self._idle_step_cache.clear()
         return {
@@ -980,6 +1075,8 @@ class ErgoMonoProgram:
             "num_kv_pools": len(unique_pools),
             "num_pt_groups": self._num_pt_groups,
             "layer_pt_group": self._layer_pt_group,
+            "two_page_tables": self._use_split_pt,
+            "max_swa_pages": self._max_swa_pages,
             "kv_pool_blocks": tuple(int(p.shape[0]) for p in unique_pools),
             "num_kv_blocks": int(unique_pools[0].shape[0]),
             "page_size": self._page_size,
@@ -993,6 +1090,7 @@ class ErgoMonoProgram:
         max_reqs = bucket.B // bucket.T
         n_kv = len(self._kv_caches)
         n_w = len(_WT_KEYS)
+        use_split_pt = self._use_split_pt
 
         jax_step = make_ergo_decode_step(
             self._mesh,
@@ -1013,19 +1111,23 @@ class ErgoMonoProgram:
             return_hidden=True,
             per_layer_kv=True,
             layer_kv_pool=self._layer_kv_pool,
-            two_page_tables=False,
-            layer_pt_group=self._layer_pt_group,
+            two_page_tables=use_split_pt,
+            layer_pt_group=self._layer_pt_group if self._use_pt_groups else None,
             k_tile=self._k_tile,
             n_tile=self._n_tile,
             expert_n_tile=self._expert_n_tile,
             expert_buffer_count=self._expert_buffer_count,
         )
 
-        def _jax_fn(ctrl: Any, pt_groups: Any, *flat: Any) -> tuple[Any, ...]:
+        n_pt_args = 2 if use_split_pt else 1
+
+        def _jax_fn(ctrl: Any, *rest: Any) -> tuple[Any, ...]:
+            pt_args = rest[:n_pt_args]
+            flat = rest[n_pt_args:]
             w_dict = dict(zip(_WT_KEYS, flat[:n_w], strict=True))
             kv_tuple = flat[n_w:]
             _tok, kv_updated, aux_out, _lg, hidden_out = jax_step(
-                ctrl, pt_groups, w_dict, kv_tuple
+                ctrl, *pt_args, w_dict, kv_tuple
             )
             return (hidden_out, aux_out, *kv_updated)
 
@@ -1043,12 +1145,12 @@ class ErgoMonoProgram:
             scalar_out_spec = P("tp")
         in_specs = (
             ctrl_pt_spec,
-            ctrl_pt_spec,
+            *(ctrl_pt_spec,) * n_pt_args,
             *w_specs,
             *(kv_spec,) * n_kv,
         )
         out_specs = (scalar_out_spec, scalar_out_spec, *(kv_spec,) * n_kv)
-        donate = {2 + pi: 2 + n_w + pi for pi in range(n_kv)}
+        donate = {2 + pi: 1 + n_pt_args + n_w + pi for pi in range(n_kv)}
         jax_op = build_jax_step_op(
             _jax_fn,
             mesh=self._mesh,
@@ -1071,7 +1173,7 @@ class ErgoMonoProgram:
             pos_in: torch.Tensor,
             gather_idx: torch.Tensor,
             valid_mask: torch.Tensor,
-            pt_groups: torch.Tensor,
+            *pt_tensors: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             safe_idx = torch.where(valid_mask, gather_idx, 0)
             g_tok = torch.index_select(tok_in.to(torch.int32), 0, safe_idx)
@@ -1087,17 +1189,25 @@ class ErgoMonoProgram:
                         (dp_size, *ctrl.shape), -1, dtype=ctrl.dtype, device=ctrl.device
                     )
                     ctrl_in[dp_rank].copy_(ctrl)
-                    pt_in = torch.zeros(
-                        (dp_size, *pt_groups.shape),
-                        dtype=pt_groups.dtype,
-                        device=pt_groups.device,
-                    )
-                    pt_in[dp_rank].copy_(pt_groups)
-                    outs = jax_op(ctrl_in, pt_in, *weights_list, *kv_caches)
+                    pt_ins = []
+                    for pt_t in pt_tensors:
+                        pt_in = torch.zeros(
+                            (dp_size, *pt_t.shape),
+                            dtype=pt_t.dtype,
+                            device=pt_t.device,
+                        )
+                        pt_in[dp_rank].copy_(pt_t)
+                        pt_ins.append(pt_in)
+                    outs = jax_op(ctrl_in, *pt_ins, *weights_list, *kv_caches)
                     return outs[0][ep_rank], outs[1][ep_rank]
-                outs = jax_op(ctrl[None], pt_groups[None], *weights_list, *kv_caches)
+                outs = jax_op(
+                    ctrl[None],
+                    *(pt_t[None] for pt_t in pt_tensors),
+                    *weights_list,
+                    *kv_caches,
+                )
                 return outs[0][0], outs[1][0]
-            outs = jax_op(ctrl, pt_groups, *weights_list, *kv_caches)
+            outs = jax_op(ctrl, *pt_tensors, *weights_list, *kv_caches)
             return outs[0][0], outs[1][0]
 
         return step
@@ -1114,6 +1224,18 @@ class ErgoMonoProgram:
         pos_in = torch.full((mr,), -1, dtype=torch.int32, device=dev)
         gather_idx = torch.arange(mr, dtype=torch.int32, device=dev)
         valid_mask = torch.zeros((mr,), dtype=torch.bool, device=dev)
+        if self._use_split_pt:
+            pt_swa = torch.zeros(
+                (self._num_swa_pt_groups * max_reqs, self._max_swa_pages),
+                dtype=torch.int32,
+                device=dev,
+            )
+            pt_gl = torch.zeros(
+                (self._num_gl_pt_groups * max_reqs, self._max_pages),
+                dtype=torch.int32,
+                device=dev,
+            )
+            return WarmupCase((tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl))
         pt_groups = torch.zeros(
             (self._num_pt_groups * max_reqs, self._max_pages),
             dtype=torch.int32,
@@ -1391,34 +1513,49 @@ class ErgoMonoProgram:
                 mr,
                 out_rows,
                 str(dev),
+                self._max_swa_pages,
                 self._max_pages,
-                self._num_pt_groups,
+                self._num_swa_pt_groups,
+                self._num_gl_pt_groups,
+                self._use_split_pt,
             )
             cached = self._idle_step_cache.get(cache_key)
             if cached is None:
+                pt_idle: tuple[torch.Tensor, ...]
+                if self._use_split_pt:
+                    pt_idle = (
+                        torch.zeros(
+                            (self._num_swa_pt_groups * max_reqs, self._max_swa_pages),
+                            dtype=torch.int32,
+                        ).to(dev),
+                        torch.zeros(
+                            (self._num_gl_pt_groups * max_reqs, self._max_pages),
+                            dtype=torch.int32,
+                        ).to(dev),
+                    )
+                else:
+                    pt_idle = (
+                        torch.zeros(
+                            (self._num_pt_groups * max_reqs, self._max_pages),
+                            dtype=torch.int32,
+                        ).to(dev),
+                    )
                 cached = (
                     torch.zeros((mr,), dtype=torch.int32).to(dev),
                     torch.full((mr,), -1, dtype=torch.int32).to(dev),
                     torch.zeros((mr,), dtype=torch.int32).to(dev),
                     torch.zeros((mr,), dtype=torch.bool).to(dev),
-                    torch.zeros(
-                        (self._num_pt_groups * max_reqs, self._max_pages),
-                        dtype=torch.int32,
-                    ).to(dev),
                     torch.zeros((out_rows,), dtype=torch.int64).to(dev),
                     torch.zeros((out_rows,), dtype=torch.bool).to(dev),
+                    *pt_idle,
                 )
                 self._idle_step_cache[cache_key] = cached
-            (
-                tok_in,
-                pos_in,
-                gather_idx,
-                valid_mask,
-                pt_groups,
-                rev_idx,
-                rev_mask,
-            ) = cached
-            hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_groups)
+            tok_in, pos_in, gather_idx, valid_mask, rev_idx, rev_mask, *pt_idle_dev = (
+                cached
+            )
+            hidden_mr, aux_mr = step(
+                tok_in, pos_in, gather_idx, valid_mask, *pt_idle_dev
+            )
             return self._mask_outputs(hidden_mr, aux_mr, rev_idx, rev_mask)
 
         q_lens = self._last_q_lens
@@ -1429,9 +1566,13 @@ class ErgoMonoProgram:
 
         gather_list = [0] * mr
         valid_list = [False] * mr
+        first_tok_list = [0] * max_reqs
+        req_active_list = [False] * max_reqs
         active_slots: list[int] = []
         flat_off = 0
         for b_idx, q_len in enumerate(q_lens):
+            first_tok_list[b_idx] = flat_off
+            req_active_list[b_idx] = True
             r0 = b_idx * self._t_tok
             for t in range(q_len):
                 slot = r0 + t
@@ -1446,16 +1587,46 @@ class ErgoMonoProgram:
         valid_mask = torch.tensor(valid_list, dtype=torch.bool, device=dev)
 
         assert fwd.attn_metadata is not None
-        pt_groups = _format_group_block_tables(
-            fwd.attn_metadata,
-            self._group_rep_layers,
-            max_reqs,
-            self._max_pages,
-            dev,
-            num_reqs=decision.num_reqs,
-        )
-
-        hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_groups)
+        if self._use_split_pt:
+            first_tok_idx = torch.tensor(first_tok_list, dtype=torch.int32, device=dev)
+            req_active_mask = torch.tensor(
+                req_active_list, dtype=torch.bool, device=dev
+            )
+            p0_raw = torch.index_select(pos_in.to(torch.int32), 0, first_tok_idx)
+            p0_vec = torch.where(req_active_mask, torch.clamp(p0_raw, min=0), 0)
+            pt_swa = _format_swa_group_block_tables(
+                fwd.attn_metadata,
+                self._swa_rep_layers,
+                max_reqs,
+                self._max_swa_pages,
+                self._max_pages,
+                self._page_size,
+                self._cfg.local_attention_window,
+                p0_vec,
+                dev,
+                num_reqs=decision.num_reqs,
+            )
+            pt_gl = _format_group_block_tables(
+                fwd.attn_metadata,
+                self._gl_rep_layers,
+                max_reqs,
+                self._max_pages,
+                dev,
+                num_reqs=decision.num_reqs,
+            )
+            hidden_mr, aux_mr = step(
+                tok_in, pos_in, gather_idx, valid_mask, pt_swa, pt_gl
+            )
+        else:
+            pt_groups = _format_group_block_tables(
+                fwd.attn_metadata,
+                self._group_rep_layers,
+                max_reqs,
+                self._max_pages,
+                dev,
+                num_reqs=decision.num_reqs,
+            )
+            hidden_mr, aux_mr = step(tok_in, pos_in, gather_idx, valid_mask, pt_groups)
 
         total_tokens = flat_off
         out_rows = fwd.num_tokens if fwd.num_tokens is not None else total_tokens
