@@ -63,6 +63,14 @@ _DEFAULT_DP4_MAX_REQS = (1, 4, 8)
 _DEFAULT_PAGE_SIZE = 128
 
 
+def _default_dp4_max_reqs(t_tok: int) -> tuple[int, ...]:
+    """Return DP4 `max_reqs` buckets keeping `mr = round_up(max_reqs * t_tok, 8)`
+    in the `<= 62 MiB` VMEM-safe `{8, 16, 32}` ladder (`mr % 16 == 0` above 8)."""
+    if t_tok <= _DEFAULT_T:
+        return _DEFAULT_DP4_MAX_REQS
+    return tuple(sorted({1, max(1, 16 // t_tok), max(1, 32 // t_tok)}))
+
+
 def _verify_dp4_mesh_topology(mesh: Any, dp_size: int, tp_size: int) -> None:
     """Assert v7x physical 2x2x4 torus invariants for rank-ordered `("dp", "tp")`:
     identical Z within each DP host, intra-chip `me^1` pairs, and matching `(x,y,core)`
@@ -1522,9 +1530,13 @@ def _create_impl(
     ep_size = view.tp_size * dp_size
 
     try:
-        t_tok = int(options.get("T", _DEFAULT_T))
+        spec_tok = int(getattr(view, "speculative_tokens", 0) or 0)
+        default_t = spec_tok + 1 if 3 <= spec_tok <= 5 else _DEFAULT_T
+        t_tok = int(options.get("T", default_t))
+        if t_tok < 1:
+            raise ValueError(f"T must be >= 1, got {t_tok}")
         page_size = int(options.get("page_size", _DEFAULT_PAGE_SIZE))
-        default_buckets = _DEFAULT_DP4_MAX_REQS if is_dp else _DEFAULT_MAX_REQS
+        default_buckets = _default_dp4_max_reqs(t_tok) if is_dp else _DEFAULT_MAX_REQS
         max_reqs_buckets = _parse_int_tuple(
             options.get("max_reqs", options.get("buckets")), default_buckets
         )

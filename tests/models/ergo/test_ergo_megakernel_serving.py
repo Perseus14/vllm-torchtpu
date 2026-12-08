@@ -2441,3 +2441,159 @@ def test_decide_declines_when_block_tables_differ_across_same_type(
         assert torch.equal(packed_mixed[:4], bt_bucket_0)
         assert torch.equal(packed_mixed[4:, :2], bt_bucket_1)
         assert torch.equal(packed_mixed[4:, 2:], torch.zeros((4, 2), dtype=torch.int32))
+
+
+def test_ergo_adapter_auto_t_and_vmem_safe_dp4_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adapter derives T=K+1 for K in {4, 5} and picks VMEM-safe dp4 buckets
+    keeping mr in {8, 16, 32} unless explicitly overridden."""
+    from vllm_torchtpu.megakernel.adapter.plugin import RunnerView
+    from vllm_torchtpu.megakernel.core.ops import round_up
+    from vllm_torchtpu.models.ergo.megakernel import adapter as ergo_adapter_mod
+
+    cfg = ErgoMegakernelConfig(
+        vocab_size=4096,
+        hidden_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=64,
+        num_key_value_heads=1,
+        head_dim=128,
+        local_attention_window=8,
+        global_attention_every_n_layers=2,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=4096,
+        num_experts=32,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_intermediate_size=4096,
+        quantization="mxfp4",
+    )
+    hf_cfg = _to_hf_config(cfg)
+    monkeypatch.setattr(ergo_adapter_mod, "_has_safetensors_dir", lambda _p: True)
+
+    def _view(spec_tok: int, *, tp_size: int = 8, dp_size: int = 4) -> RunnerView:
+        runner = testing.fake_runner(
+            hf_config=hf_cfg,
+            tp_size=tp_size,
+            dp_size=dp_size,
+            block_size=128,
+            kv_cache_dtype="fp8",
+            enable_expert_parallel=True,
+            enable_prefix_caching=True,
+            speculative_tokens=spec_tok,
+        )
+        return RunnerView(runner, tp_rank=0)
+
+    # Default dp4 ladder for K=0, 3, 4, 5, 6.
+    for spec_tok, exp_t, exp_buckets in [
+        (0, 4, (1, 4, 8)),
+        (3, 4, (1, 4, 8)),
+        (4, 5, (1, 3, 6)),
+        (5, 6, (1, 2, 5)),
+        (6, 4, (1, 4, 8)),
+    ]:
+        prog = ergo_adapter_mod.create_dp4(_view(spec_tok), {})
+        assert isinstance(prog, ergo_adapter_mod.ErgoMonoProgram)
+        assert prog._t_tok == exp_t
+        assert prog._max_reqs_buckets == exp_buckets
+        assert all(round_up(r * exp_t, 8) in (8, 16, 32) for r in exp_buckets)
+
+    # TP layout keeps (1, 4) while adapting T=K+1 for K=4, 5.
+    prog_tp5 = ergo_adapter_mod.create(_view(4, tp_size=32, dp_size=1), {})
+    assert isinstance(prog_tp5, ergo_adapter_mod.ErgoMonoProgram)
+    assert prog_tp5._t_tok == 5
+    assert prog_tp5._max_reqs_buckets == (1, 4)
+
+    # Explicit options override cleanly.
+    prog_ov = ergo_adapter_mod.create_dp4(_view(3), {"T": 6, "max_reqs": "1,5"})
+    assert isinstance(prog_ov, ergo_adapter_mod.ErgoMonoProgram)
+    assert prog_ov._t_tok == 6
+    assert prog_ov._max_reqs_buckets == (1, 5)
+
+
+@pytest.mark.parametrize("verify_t", [5, 6])
+@torch.no_grad()
+def test_ergo_serving_verify_t5_and_t6_cpu_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    verify_t: int,
+) -> None:
+    """ErgoMonoProgram handles T=5 (K=4) and T=6 (K=5) verify forwards with
+    numerical/argmax parity against stock ErgoForCausalLM on CPU interpret."""
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=53 + verify_t)
+    stack, lm, vllm_cfg, kv_list, layer_names = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        runner = _make_serving_runner(lm, vllm_cfg, cfg)
+        runner.speculative_config = SimpleNamespace(num_speculative_tokens=verify_t - 1)
+        runner.vllm_config.speculative_config = runner.speculative_config
+        runner.vllm_config.additional_config["megakernel"]["options"] = {
+            "buckets": (1,),
+            "page_size": _PAGE_SIZE,
+            "k_tile": 128,
+            "n_tile": 128,
+            "from_model": True,
+        }
+        drv = _bind_driver(runner, monkeypatch)
+
+        bt_swa = torch.tensor([[1, 2, 0, 0]], dtype=torch.int32)
+        bt_gl = torch.tensor([[3, 4, 0, 0]], dtype=torch.int32)
+        # Prefill 3 context tokens.
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [3], [0, 1, 2], bt_swa, bt_gl
+        )
+        lm(
+            torch.tensor([11, 22, 33], dtype=torch.long),
+            torch.arange(3, dtype=torch.int32),
+        )
+        kv_backup = [kv.clone() for kv in kv_list]
+
+        # Stock reference verify forward of length T=verify_t at positions [3 .. 3+T-1].
+        verify_toks = [40 + i for i in range(verify_t)]
+        verify_pos = [3 + i for i in range(verify_t)]
+        _ACTIVE_FWD.attn_metadata = _make_step_md(
+            cfg, layer_names, [verify_t], verify_pos, bt_swa, bt_gl
+        )
+        ref_h, ref_aux = lm(
+            torch.tensor(verify_toks, dtype=torch.long),
+            torch.tensor(verify_pos, dtype=torch.int32),
+        )
+        ref_lg = lm.compute_logits(ref_h)
+
+        for kv, bkp in zip(kv_list, kv_backup, strict=True):
+            kv.copy_(bkp)
+
+        runner.input_batch.num_computed_tokens_cpu[0] = 3
+        runner.input_batch.num_prompt_tokens[0] = 3
+        runner.query_start_loc_np[:2] = [0, verify_t]
+        runner.positions_np[:verify_t] = verify_pos
+        runner._attn_metadata_builder_ctx = SimpleNamespace(
+            num_reqs=1, start_index=0, position_ids_override=None
+        )
+        pad_len = max(8, verify_t)
+        tok_in = torch.tensor(
+            verify_toks + [0] * (pad_len - verify_t), dtype=torch.int32
+        )
+        pos_in = torch.tensor(
+            verify_pos + [0] * (pad_len - verify_t), dtype=torch.int32
+        )
+        hit, out = drv.try_forward(runner, StepContext(tok_in, pos_in))
+        assert hit
+        mk_h, mk_aux = out
+        rel_h = float(
+            torch.norm(mk_h[:verify_t].float() - ref_h.float())
+            / (torch.norm(ref_h.float()) + 1e-8)
+        )
+        assert rel_h < 0.03, f"T={verify_t} hidden rel={rel_h:.5f}"
+        for ai, (ma, ra) in enumerate(zip(mk_aux, ref_aux, strict=True)):
+            rel_a = float(
+                torch.norm(ma[:verify_t].float() - ra.float())
+                / (torch.norm(ra.float()) + 1e-8)
+            )
+            assert rel_a < 0.03, f"T={verify_t} aux[{ai}] rel={rel_a:.5f}"
+        mk_lg = lm.compute_logits(mk_h[:verify_t])
+        assert torch.equal(torch.argmax(mk_lg, dim=-1), torch.argmax(ref_lg, dim=-1))
+
+        # q_len > T cleanly falls back to stock.
+        runner.query_start_loc_np[:2] = [0, verify_t + 1]
+        assert not drv.try_forward(runner, StepContext(tok_in, pos_in))[0]
