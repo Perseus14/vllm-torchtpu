@@ -34,6 +34,7 @@ TPU changes:
   ``--enable-expert-parallel``.
 """
 
+import re
 from collections.abc import Iterable
 from typing import cast
 
@@ -66,6 +67,9 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 from .config import ErgoConfig
 from .layers import ErgoResidualGate, ErgoRMSNorm
 from .moe import ErgoMLP, ErgoMoE
+from .placement import load_ergo_ep_placement
+
+_STACKED_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 # Checkpoint tensors stored [in_features, out_features].
 _IN_OUT_SUFFIXES = (".gate_kernel", ".shared_up_proj", ".shared_down_proj")
@@ -187,6 +191,7 @@ class ErgoDecoderLayer(nn.Module):
                 f"{prefix}.feed_forward",
                 use_ep=vllm_config.parallel_config.enable_expert_parallel,
                 quantization=vllm_config.model_config.quantization,
+                moe_layer_idx=layer_idx - config.num_dense_blocks,
             )
         else:
             self.feed_forward = ErgoMLP(config, f"{prefix}.feed_forward")
@@ -390,7 +395,36 @@ class ErgoForCausalLM(nn.Module):
                 "Ergo TPU serves the BF16 and MXFP4 checkpoints only, got "
                 f"quantization={quant}"
             )
+        placement = load_ergo_ep_placement()
+        if placement is not None:
+            expected_moe_layers = config.num_hidden_layers - config.num_dense_blocks
+            if placement.num_moe_layers != expected_moe_layers:
+                raise ValueError(
+                    f"Ergo EP placement expects {placement.num_moe_layers} MoE "
+                    f"layers, model has {expected_moe_layers}"
+                )
+            if placement.num_experts != config.num_experts:
+                raise ValueError(
+                    f"Ergo EP placement expects {placement.num_experts} experts, "
+                    f"model has {config.num_experts}"
+                )
+            ep_size = tp_size * parallel.data_parallel_size if use_ep else 1
+            if (
+                use_ep
+                and placement.ep_size is not None
+                and placement.ep_size != ep_size
+            ):
+                raise ValueError(
+                    f"Ergo EP placement expects ep_size={placement.ep_size}, "
+                    f"got {ep_size}"
+                )
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        self._layer_expert_orders: dict[int, tuple[int, ...]] = {
+            layer_idx: layer.feed_forward.experts.local_expert_order
+            for layer_idx, layer in enumerate(self.model.layers)
+            if isinstance(layer.feed_forward, ErgoMoE)
+            and layer.feed_forward.experts.local_expert_order is not None
+        }
         self.lm_head = ParallelLMHead(
             config.vocab_size, config.hidden_size, prefix=f"{prefix}lm_head"
         )
@@ -424,6 +458,15 @@ class ErgoForCausalLM(nn.Module):
         """Whether checkpoint tensor ``name`` stacks one row per routed expert,
         so that an EP rank needs only its own rows of it."""
         return name.endswith(_STACKED_EXPERT_SUFFIXES)
+
+    def stacked_expert_row_order(self, name: str) -> tuple[int, ...] | None:
+        """Return slot-ordered global expert ids for stacked tensor ``name``."""
+        if not self._layer_expert_orders or not self.is_stacked_expert_weight(name):
+            return None
+        match = _STACKED_LAYER_RE.search(name)
+        if match is None:
+            return None
+        return self._layer_expert_orders.get(int(match.group(1)))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def vllm_layout(weights: Iterable[tuple[str, torch.Tensor]]):

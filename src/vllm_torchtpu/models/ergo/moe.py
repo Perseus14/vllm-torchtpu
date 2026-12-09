@@ -90,7 +90,8 @@ from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 from .config import ErgoConfig
 from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, _rms_normalize, relu2
-from .ops.ep_all_to_all import prebuild_ergo_ep_all_to_all
+from .ops.ep_all_to_all import build_slot_map_buffer, prebuild_ergo_ep_all_to_all
+from .placement import load_ergo_ep_placement
 
 _ACTIVATION = "relu2_no_mul"
 
@@ -210,6 +211,7 @@ class ErgoRoutedExperts(nn.Module):
         ep_rank: int,
         quantization: str | None = None,
         norm_eps: float | None = None,
+        moe_layer_idx: int | None = None,
     ):
         super().__init__()
         if quantization not in (None, "mxfp4"):
@@ -220,12 +222,27 @@ class ErgoRoutedExperts(nn.Module):
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.use_ep = ep_size > 1
+        self.ep_size = ep_size
+        self.ep_rank = ep_rank
         local_ids = compute_local_expert_ids(self.num_experts, ep_size, ep_rank)
         owned = range(self.num_experts) if local_ids is None else sorted(local_ids)
         # fused_moe_func maps global to local ids by subtracting the first one.
         assert list(owned) == list(range(owned[0], owned[-1] + 1))
         self.first_expert = owned[0]
         local_experts = len(owned)
+        placement = load_ergo_ep_placement()
+        self.local_expert_order: tuple[int, ...] | None = None
+        self.logical_expert_to_slot: tuple[int, ...] | None = None
+        if placement is not None and moe_layer_idx is not None:
+            if placement.num_experts != self.num_experts:
+                raise ValueError(
+                    f"Ergo EP placement expects num_experts={placement.num_experts}, "
+                    f"got {self.num_experts}"
+                )
+            self.local_expert_order = placement.rank_expert_order(
+                moe_layer_idx, ep_size, ep_rank if self.use_ep else 0
+            )
+            self.logical_expert_to_slot = placement.expert_to_slot[moe_layer_idx]
         hidden, inter = config.hidden_size, config.moe_intermediate_size
         if self.is_mxfp4:
             if hidden % MXFP4_BLOCK_SIZE or inter % MXFP4_BLOCK_SIZE:
@@ -278,6 +295,7 @@ class ErgoRoutedExperts(nn.Module):
         self.norm_eps = 1e-6 if norm_eps is None else norm_eps
         self._ep_a2a_op: Callable[..., torch.Tensor] | None = None
         self._ep_a2a_rank: torch.Tensor | None = None
+        self._ep_a2a_slot_map: torch.Tensor | None = None
         # Build the MoE custom op outside torch.compile tracing.
         prebuild_fused_moe_kernel(
             topk=self.top_k,
@@ -297,8 +315,17 @@ class ErgoRoutedExperts(nn.Module):
         loaded: set[str] = set()
         for name, tensor in weights:
             param = params[name]
-            if tensor.shape[0] == self.num_experts:
-                tensor = tensor[self.first_expert : self.first_expert + param.shape[0]]
+            if tensor.shape[0] == self.num_experts and (
+                param.shape[0] != self.num_experts
+                or self.first_expert != 0
+                or self.local_expert_order is not None
+            ):
+                if self.local_expert_order is not None:
+                    tensor = tensor[list(self.local_expert_order)]
+                else:
+                    tensor = tensor[
+                        self.first_expert : self.first_expert + param.shape[0]
+                    ]
             if tensor.shape != param.shape:
                 raise ValueError(
                     f"Ergo expert tensor {name} has shape {tuple(tensor.shape)}; "
@@ -346,9 +373,17 @@ class ErgoRoutedExperts(nn.Module):
                 expert_output_norm_eps=self.norm_eps,
                 has_scales=self.is_mxfp4,
                 device=self.up_proj.device,
+                use_slot_map_input=self.logical_expert_to_slot is not None,
             )
             if built is not None:
                 self._ep_a2a_op, self._ep_a2a_rank = built
+                if self.logical_expert_to_slot is not None:
+                    self._ep_a2a_slot_map = build_slot_map_buffer(
+                        self.ep_size,
+                        self.num_experts,
+                        self.logical_expert_to_slot,
+                        self.up_proj.device,
+                    )
 
     def forward(
         self,
@@ -524,6 +559,16 @@ def _dp_ring_process_group(
     return local_pg
 
 
+def _remap_expert_ids(ids: torch.Tensor, slot_map: torch.Tensor | None) -> torch.Tensor:
+    """Map global expert ids to logical slot ids, preserving negative padding."""
+    if slot_map is None:
+        return ids
+    n = slot_map.shape[0]
+    valid = (ids >= 0) & (ids < n)
+    remapped = slot_map[ids.clamp(0, n - 1).long()].to(ids.dtype)
+    return torch.where(valid, remapped, ids)
+
+
 class ErgoMoE(nn.Module):
     """Routed experts plus the shared expert every token goes through."""
 
@@ -535,6 +580,7 @@ class ErgoMoE(nn.Module):
         *,
         use_ep: bool,
         quantization: str | None = None,
+        moe_layer_idx: int | None = None,
     ):
         super().__init__()
         self.tp_size = tp_size = get_tensor_model_parallel_world_size()
@@ -597,6 +643,7 @@ class ErgoMoE(nn.Module):
             ep_rank=ep_rank if use_ep else 0,
             quantization=quantization,
             norm_eps=config.rms_norm_eps,
+            moe_layer_idx=moe_layer_idx,
         )
         self.expert_output_norm = ErgoExpertOutputNorm(
             config.num_experts,
@@ -604,6 +651,13 @@ class ErgoMoE(nn.Module):
             config.rms_norm_eps,
             first_expert=self.experts.first_expert,
             local_num_experts=self.experts.up_proj.shape[0],
+            local_expert_order=self.experts.local_expert_order,
+        )
+        slot_map = self.experts.logical_expert_to_slot
+        self.register_buffer(
+            "_logical_slot_map",
+            torch.tensor(slot_map, dtype=torch.int32) if slot_map is not None else None,
+            persistent=False,
         )
         self.shared_up_proj = ColumnParallelLinear(
             config.hidden_size,
@@ -701,6 +755,11 @@ class ErgoMoE(nn.Module):
                 "VLLM_TPU_ERGO_EP_ALL_TO_ALL requires "
                 "ErgoRoutedExperts.process_weights_after_loading() before forward"
             )
+        extra = (
+            (self.experts._ep_a2a_slot_map,)
+            if self.experts._ep_a2a_slot_map is not None
+            else ()
+        )
         if self.experts.is_mxfp4:
             return op(
                 x_shard,
@@ -712,6 +771,7 @@ class ErgoMoE(nn.Module):
                 ids,
                 self.expert_output_norm.scale,
                 rank_buf,
+                *extra,
             )
         return op(
             x_shard,
@@ -721,6 +781,7 @@ class ErgoMoE(nn.Module):
             ids,
             self.expert_output_norm.scale,
             rank_buf,
+            *extra,
         )
 
     def _cpu_ep_all_to_all(
@@ -731,6 +792,10 @@ class ErgoMoE(nn.Module):
     ) -> torch.Tensor:
         """CPU All-to-All reference over ``get_ep_group().cpu_group``."""
         from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        ids = _remap_expert_ids(
+            ids, cast("torch.Tensor | None", self._logical_slot_map)
+        )
 
         ep_group = get_ep_group()
         cpu_group = (
@@ -938,6 +1003,9 @@ class ErgoMoE(nn.Module):
         # gathered batch, avoiding two extra DP collectives for weights/ids.
         routed_x = self._dp_all_gather(full_x) if self.dp_group is not None else full_x
         weights, ids = self.route(routed_x)
+        ids = _remap_expert_ids(
+            ids, cast("torch.Tensor | None", self._logical_slot_map)
+        )
         routed = self.experts(
             routed_x,
             weights,

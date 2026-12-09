@@ -78,11 +78,18 @@ class ErgoExpertOutputNorm(nn.Module):
         *,
         first_expert: int = 0,
         local_num_experts: int | None = None,
+        local_expert_order: tuple[int, ...] | None = None,
     ):
         super().__init__()
         self.num_experts = num_experts
         self.first_expert = first_expert
+        self.local_expert_order = local_expert_order
         count = num_experts if local_num_experts is None else local_num_experts
+        if local_expert_order is not None and len(local_expert_order) != count:
+            raise ValueError(
+                f"local_expert_order length ({len(local_expert_order)}) must equal "
+                f"local_num_experts ({count})"
+            )
         self.eps = eps
         self.scale = nn.Parameter(
             torch.empty(count, hidden_size, dtype=torch.float32),
@@ -96,11 +103,16 @@ class ErgoExpertOutputNorm(nn.Module):
             if name != "scale":
                 raise ValueError(f"Unexpected ErgoExpertOutputNorm weight {name!r}")
             if tensor.shape[0] == self.num_experts and (
-                self.scale.shape[0] != self.num_experts or self.first_expert != 0
+                self.scale.shape[0] != self.num_experts
+                or self.first_expert != 0
+                or self.local_expert_order is not None
             ):
-                tensor = tensor[
-                    self.first_expert : self.first_expert + self.scale.shape[0]
-                ]
+                if self.local_expert_order is not None:
+                    tensor = tensor[list(self.local_expert_order)]
+                else:
+                    tensor = tensor[
+                        self.first_expert : self.first_expert + self.scale.shape[0]
+                    ]
             if tensor.shape != self.scale.shape:
                 raise ValueError(
                     f"Ergo expert_output_norm.scale has shape {tuple(tensor.shape)}; "

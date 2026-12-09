@@ -172,10 +172,19 @@ _unused_weight_predicate: Callable[[str], bool] | None = None
 # stack one row per routed expert (``[experts, ...]``, no expert id in the
 # name), of which an EP rank reads only its own rows.
 _stacked_expert_predicate: Callable[[str], bool] | None = None
+_stacked_expert_row_order_predicate: Callable[[str], tuple[int, ...] | None] | None = (
+    None
+)
 
 
 def _is_stacked_expert_weight(name: str) -> bool:
     return _stacked_expert_predicate is not None and _stacked_expert_predicate(name)
+
+
+def _stacked_expert_row_order(name: str) -> tuple[int, ...] | None:
+    if _stacked_expert_row_order_predicate is None:
+        return None
+    return _stacked_expert_row_order_predicate(name)
 
 
 def _local_expert_rows(local_expert_ids: set[int]) -> tuple[int, int]:
@@ -431,6 +440,11 @@ def _sharded_runai_weights_iterator(
     )
     if is_stacked is None:
         is_stacked = _stacked_expert_predicate
+    get_row_order = (
+        getattr(model, "stacked_expert_row_order", None) if model is not None else None
+    )
+    if get_row_order is None:
+        get_row_order = _stacked_expert_row_order_predicate
     stacked_rows: tuple[int, int] | None = None
 
     with SafetensorsStreamer() as streamer:
@@ -481,24 +495,64 @@ def _sharded_runai_weights_iterator(
                     kept += 1
                     zero_size_tensors.append(tensor_meta)
                 elif is_stacked is not None and is_stacked(tensor_meta.name):
-                    if stacked_rows is None:
-                        stacked_rows = _local_expert_rows(local_expert_ids)
-                    start, stop = stacked_rows
-                    sliced_meta, row_offset, slice_size = _slice_stacked_tensor_meta(
-                        sp, tensor_meta, size, start, stop
+                    row_order = (
+                        get_row_order(tensor_meta.name)
+                        if get_row_order is not None
+                        else None
                     )
-                    num_experts = tensor_meta.shape[0]
-                    if start > 0:
-                        _flush(path)
-                    kept += 1
-                    kept_bytes += slice_size
-                    skipped_bytes += size - slice_size
-                    if run_start is None:
-                        run_start = pos + row_offset
-                    run_sizes.append(slice_size)
-                    run_tensors.append(sliced_meta)
-                    if stop < num_experts:
-                        _flush(path)
+                    if row_order is not None:
+                        num_experts = tensor_meta.shape[0]
+                        indexed = sorted(
+                            (int(eid), slot) for slot, eid in enumerate(row_order)
+                        )
+                        if not indexed:
+                            raise ValueError(
+                                f"Stacked expert tensor {tensor_meta.name!r} "
+                                "got empty row_order"
+                            )
+                        prev_eid: int | None = None
+                        for eid, slot in indexed:
+                            row_meta, row_offset, row_size = _slice_stacked_tensor_meta(
+                                sp, tensor_meta, size, eid, eid + 1
+                            )
+                            if prev_eid is None:
+                                if eid > 0:
+                                    _flush(path)
+                            elif eid != prev_eid + 1:
+                                _flush(path)
+                            if run_start is None:
+                                run_start = pos + row_offset
+                            run_sizes.append(row_size)
+                            run_tensors.append(
+                                (row_meta, tensor_meta.name, slot, len(indexed))
+                            )
+                            prev_eid = eid
+                        kept += 1
+                        kept_bytes += len(indexed) * (size // num_experts)
+                        skipped_bytes += size - len(indexed) * (size // num_experts)
+                        if indexed[-1][0] + 1 < num_experts:
+                            _flush(path)
+                    else:
+                        if stacked_rows is None:
+                            stacked_rows = _local_expert_rows(local_expert_ids)
+                        start, stop = stacked_rows
+                        sliced_meta, row_offset, slice_size = (
+                            _slice_stacked_tensor_meta(
+                                sp, tensor_meta, size, start, stop
+                            )
+                        )
+                        num_experts = tensor_meta.shape[0]
+                        if start > 0:
+                            _flush(path)
+                        kept += 1
+                        kept_bytes += slice_size
+                        skipped_bytes += size - slice_size
+                        if run_start is None:
+                            run_start = pos + row_offset
+                        run_sizes.append(slice_size)
+                        run_tensors.append(sliced_meta)
+                        if stop < num_experts:
+                            _flush(path)
                 else:
                     kept += 1
                     kept_bytes += size
@@ -521,9 +575,16 @@ def _sharded_runai_weights_iterator(
 
         finisher = None
         if model is not None:
-            names = [t.name for group in tensors_by_request for t in group]
-            names.extend(t.name for t in zero_size_tensors)
-            finisher = _OnlineFp8LayerFinisher(model, names)
+            names_set: list[str] = []
+            seen_names: set[str] = set()
+            for group in tensors_by_request:
+                for item in group:
+                    tname = item[1] if isinstance(item, tuple) else item.name
+                    if tname not in seen_names:
+                        seen_names.add(tname)
+                        names_set.append(tname)
+            names_set.extend(t.name for t in zero_size_tensors)
+            finisher = _OnlineFp8LayerFinisher(model, names_set)
 
         fs.stream_files(requests, credentials=None, device="cpu", is_distributed=False)
 
@@ -563,18 +624,39 @@ def _sharded_runai_weights_iterator(
                 if finisher is not None:
                     finisher.consumed(tensor_meta.name)
                 progress.update(1)
-            for yielded, (request_id, chunk_index, buffer) in enumerate(
-                fs.get_chunks(), start=1
-            ):
-                tensor_meta = tensors_by_request[request_id][chunk_index]
-                yield (
-                    tensor_meta.name,
-                    sp.create_torch_tensor(buffer, tensor_meta).clone(),
-                )
+            pending_scattered: dict[str, list[torch.Tensor | None]] = {}
+            pending_counts: dict[str, int] = {}
+            yielded_tensors = 0
+            for request_id, chunk_index, buffer in fs.get_chunks():
+                entry = tensors_by_request[request_id][chunk_index]
+                if isinstance(entry, tuple):
+                    row_meta, orig_name, slot_idx, total_slots = entry
+                    slots = pending_scattered.setdefault(
+                        orig_name, [None] * total_slots
+                    )
+                    slots[slot_idx] = sp.create_torch_tensor(buffer, row_meta).clone()
+                    cnt = pending_counts.get(orig_name, 0) + 1
+                    if cnt < total_slots:
+                        pending_counts[orig_name] = cnt
+                        continue
+                    del pending_counts[orig_name]
+                    assembled = torch.cat(
+                        [
+                            typing.cast(torch.Tensor, s)
+                            for s in pending_scattered.pop(orig_name)
+                        ],
+                        dim=0,
+                    )
+                    out_name, out_tensor = orig_name, assembled
+                else:
+                    out_name = entry.name
+                    out_tensor = sp.create_torch_tensor(buffer, entry).clone()
+                yielded_tensors += 1
+                yield (out_name, out_tensor)
                 if finisher is not None:
-                    finisher.consumed(tensor_meta.name)
+                    finisher.consumed(out_name)
                 progress.update(1)
-                if sync_every and yielded % sync_every == 0:
+                if sync_every and yielded_tensors % sync_every == 0:
                     _device_sync()
         finally:
             progress.close()
@@ -927,14 +1009,19 @@ def patch_default_loader_ep_weight_filter() -> None:
 
     @functools.wraps(original_load_weights)
     def load_weights(self, model, model_config):
-        global _stacked_expert_predicate
+        global _stacked_expert_predicate, _stacked_expert_row_order_predicate
         prev = _stacked_expert_predicate
+        prev_row_order = _stacked_expert_row_order_predicate
         # An optional hook of the model class, like is_unused_checkpoint_weight.
         _stacked_expert_predicate = getattr(model, "is_stacked_expert_weight", None)
+        _stacked_expert_row_order_predicate = getattr(
+            model, "stacked_expert_row_order", None
+        )
         try:
             return original_load_weights(self, model, model_config)
         finally:
             _stacked_expert_predicate = prev
+            _stacked_expert_row_order_predicate = prev_row_order
 
     weight_utils.safetensors_weights_iterator = safetensors_weights_iterator
     default_loader.safetensors_weights_iterator = safetensors_weights_iterator
@@ -961,7 +1048,8 @@ def _iter_local_expert_rows(
     """
     from safetensors import safe_open
 
-    start, stop = _local_expert_rows(local_expert_ids)
+    start, stop = (0, 0)
+    has_default_rows = False
     sliced_bytes = 0
     for st_file in sorted_files:
         with safe_open(st_file, framework="pt") as f:
@@ -971,14 +1059,22 @@ def _iter_local_expert_rows(
                 if not _is_stacked_expert_weight(name):
                     yield name, f.get_tensor(name)
                     continue
-                rows = f.get_slice(name)[start:stop]
+                row_order = _stacked_expert_row_order(name)
+                if row_order is not None:
+                    sl = f.get_slice(name)
+                    rows = torch.cat(
+                        [sl[int(idx) : int(idx) + 1] for idx in row_order], dim=0
+                    )
+                else:
+                    if not has_default_rows:
+                        start, stop = _local_expert_rows(local_expert_ids)
+                        has_default_rows = True
+                    rows = f.get_slice(name)[start:stop]
                 sliced_bytes += rows.numel() * rows.element_size()
                 yield name, rows
     logger.info(
-        "[sharded-ep-load] read expert rows [%d, %d) of the stacked expert "
-        "tensors: %.1f GiB from %d files",
-        start,
-        stop,
+        "[sharded-ep-load] read local rows of stacked expert tensors: "
+        "%.1f GiB from %d files",
         sliced_bytes / 2**30,
         len(sorted_files),
     )
@@ -999,6 +1095,12 @@ def _local_tensor_ranges(
         lo, hi = v["data_offsets"]
         if _is_stacked_expert_weight(name):
             row_bytes = (hi - lo) // v["shape"][0]
+            row_order = _stacked_expert_row_order(name)
+            if row_order is not None:
+                for idx in row_order:
+                    r_lo = lo + int(idx) * row_bytes
+                    spans.append((base + r_lo, base + r_lo + row_bytes))
+                continue
             start, stop = _local_expert_rows(local_expert_ids)
             lo, hi = lo + start * row_bytes, lo + stop * row_bytes
         spans.append((base + lo, base + hi))

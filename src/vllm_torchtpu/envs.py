@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_SHARDED_MARKOV: bool = True
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
+    VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1423,6 +1424,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
         "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
     ),
+    # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
+    # permutations for Ergo EP load balancing (off when empty).
+    "VLLM_TPU_ERGO_EP_PLACEMENT_PATH": env_str("VLLM_TPU_ERGO_EP_PLACEMENT_PATH", ""),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }
 

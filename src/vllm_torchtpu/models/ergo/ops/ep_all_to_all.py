@@ -14,7 +14,7 @@
 """All-to-All EP dispatch/combine custom op for ErgoMoE on TPU."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import jax
@@ -76,13 +76,15 @@ def build_expert_to_slot_map(
     ep_size: int,
     num_experts: int,
     mesh_rank_order: tuple[int, ...] | None,
+    logical_expert_to_slot: Sequence[int] | None = None,
 ) -> tuple[int, ...]:
     """Map global expert id ``g`` to ``mesh_idx * e_local + local_e``.
 
     When ``ep_mesh`` is ordered by ascending TPU device id, mesh position ``m``
-    holds the experts of EP rank ``mesh_rank_order[m]``. Sending to slot
-    ``m * e_local + local_e`` delivers rows directly to the mesh index owning
-    that expert without remapping expert ids on the receiver.
+    holds the experts of EP rank ``mesh_rank_order[m]``. When
+    ``logical_expert_to_slot`` is provided, ``g`` first maps to logical slot
+    ``s = logical_expert_to_slot[g]`` (with rank ``s // e_local`` and local
+    slot ``s % e_local``), then composes with ``mesh_rank_order``.
     """
     if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size != 0:
         raise ValueError(
@@ -92,11 +94,21 @@ def build_expert_to_slot_map(
     order = tuple(range(ep_size)) if mesh_rank_order is None else tuple(mesh_rank_order)
     if tuple(sorted(order)) != tuple(range(ep_size)):
         raise ValueError(f"EP rank order must permute range({ep_size}); got {order}")
+    if logical_expert_to_slot is None:
+        logical_slots = tuple(range(num_experts))
+    else:
+        logical_slots = tuple(int(s) for s in logical_expert_to_slot)
+        if len(logical_slots) != num_experts or sorted(logical_slots) != list(
+            range(num_experts)
+        ):
+            raise ValueError(
+                f"logical_expert_to_slot must permute range({num_experts})"
+            )
     ep_to_mesh = [0] * ep_size
     for mesh_idx, ep_r in enumerate(order):
         ep_to_mesh[ep_r] = mesh_idx
     return tuple(
-        ep_to_mesh[g // e_local] * e_local + (g % e_local) for g in range(num_experts)
+        ep_to_mesh[s // e_local] * e_local + (s % e_local) for s in logical_slots
     )
 
 
@@ -646,6 +658,7 @@ def ergo_ep_all_to_all_local(
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
     axis_name: str = EP_AXIS_NAME,
+    slot_map_override: jax.Array | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -656,7 +669,11 @@ def ergo_ep_all_to_all_local(
     e_local = num_experts // ep_size
     n_routes = t_shard * topk
     me = rank[0, 0]
-    slot_map = jnp.asarray(expert_to_slot, dtype=jnp.int32)
+    slot_map = (
+        slot_map_override.reshape((num_experts,))
+        if slot_map_override is not None
+        else jnp.asarray(expert_to_slot, dtype=jnp.int32)
+    )
 
     (
         perm,
@@ -815,10 +832,12 @@ def ergo_ep_all_to_all(
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
     axis_name: str = EP_AXIS_NAME,
+    slot_map_override: jax.Array | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
     has_scales = w1_scale is not None and w2_scale is not None
+    has_slot_map = slot_map_override is not None
     common_kw = dict(
         ep_size=ep_size,
         num_experts=num_experts,
@@ -831,55 +850,8 @@ def ergo_ep_all_to_all(
         axis_name=axis_name,
     )
 
-    def body_bf16(
-        xs: jax.Array,
-        w1_l: jax.Array,
-        w2_l: jax.Array,
-        tw: jax.Array,
-        ti: jax.Array,
-        eos: jax.Array,
-        r: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all_local(
-            xs,
-            w1_l,
-            w2_l,
-            None,
-            None,
-            tw,
-            ti,
-            eos,
-            r,
-            **common_kw,
-        )
-
-    def body_mxfp4(
-        xs: jax.Array,
-        w1_l: jax.Array,
-        w2_l: jax.Array,
-        w1s_l: jax.Array,
-        w2s_l: jax.Array,
-        tw: jax.Array,
-        ti: jax.Array,
-        eos: jax.Array,
-        r: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all_local(
-            xs,
-            w1_l,
-            w2_l,
-            w1s_l,
-            w2s_l,
-            tw,
-            ti,
-            eos,
-            r,
-            **common_kw,
-        )
-
-    if has_scales:
-        assert w1_scale is not None and w2_scale is not None
-        args: tuple[jax.Array, ...] = (
+    base_args: tuple[jax.Array, ...] = (
+        (
             x_shard,
             w1,
             w2,
@@ -890,9 +862,8 @@ def ergo_ep_all_to_all(
             expert_output_scale,
             rank,
         )
-        body = body_mxfp4
-    else:
-        args = (
+        if has_scales
+        else (
             x_shard,
             w1,
             w2,
@@ -901,7 +872,33 @@ def ergo_ep_all_to_all(
             expert_output_scale,
             rank,
         )
-        body = body_bf16
+    )
+    if has_scales:
+        assert w1_scale is not None and w2_scale is not None
+    args = (
+        (*base_args, slot_map_override) if slot_map_override is not None else base_args
+    )
+
+    def body(*shard_args: jax.Array) -> jax.Array:
+        if has_scales:
+            xs, w1_l, w2_l, w1s_l, w2s_l, tw, ti, eos, r = shard_args[:9]
+        else:
+            xs, w1_l, w2_l, tw, ti, eos, r = shard_args[:7]
+            w1s_l = w2s_l = None
+        sm_override = shard_args[-1] if has_slot_map else None
+        return ergo_ep_all_to_all_local(
+            xs,
+            w1_l,
+            w2_l,
+            w1s_l,
+            w2s_l,
+            tw,
+            ti,
+            eos,
+            r,
+            slot_map_override=sm_override,
+            **common_kw,
+        )
 
     sm = jax.shard_map(
         body,
@@ -925,6 +922,7 @@ def _build_ergo_ep_a2a_op(
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
     has_scales: bool,
+    use_slot_map_input: bool = False,
 ) -> Callable[..., torch.Tensor]:
     key = (
         ep_size,
@@ -936,6 +934,7 @@ def _build_ergo_ep_a2a_op(
         topk_weights_float32,
         expert_output_norm_eps,
         has_scales,
+        use_slot_map_input,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -976,6 +975,30 @@ def _build_ergo_ep_a2a_op(
             **kw,
         )
 
+    def run_bf16_slot_map(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        slot_map: jax.Array,
+    ) -> jax.Array:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            slot_map_override=slot_map,
+            **kw,
+        )
+
     def run_mxfp4(
         x_shard: jax.Array,
         w1: jax.Array,
@@ -1000,11 +1023,41 @@ def _build_ergo_ep_a2a_op(
             **kw,
         )
 
+    def run_mxfp4_slot_map(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        slot_map: jax.Array,
+    ) -> jax.Array:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            slot_map_override=slot_map,
+            **kw,
+        )
+
     spec = PartitionSpec(EP_AXIS_NAME)
-    num_inputs = 9 if has_scales else 7
+    num_inputs = (9 if has_scales else 7) + (1 if use_slot_map_input else 0)
+    if has_scales:
+        op_fn: Any = run_mxfp4_slot_map if use_slot_map_input else run_mxfp4
+    else:
+        op_fn = run_bf16_slot_map if use_slot_map_input else run_bf16
     op = jax_op(
         name,
-        run_mxfp4 if has_scales else run_bf16,
+        op_fn,
         mesh=mesh,
         input_partition_specs=cast(Any, (spec,) * num_inputs),
         output_partition_specs=cast(Any, spec),
@@ -1024,6 +1077,22 @@ def get_rank_buffer(mesh_index: int, device: torch.device) -> torch.Tensor:
     return buf
 
 
+def build_slot_map_buffer(
+    ep_size: int,
+    num_experts: int,
+    logical_expert_to_slot: Sequence[int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a ``(1, num_experts)`` int32 tensor mapping global id -> mesh slot."""
+    slot_map = build_expert_to_slot_map(
+        ep_size,
+        num_experts,
+        ep_rank_order(),
+        logical_expert_to_slot=logical_expert_to_slot,
+    )
+    return torch.tensor([list(slot_map)], dtype=torch.int32, device=device)
+
+
 def prebuild_ergo_ep_all_to_all(
     *,
     num_experts: int,
@@ -1034,6 +1103,7 @@ def prebuild_ergo_ep_all_to_all(
     expert_output_norm_eps: float,
     has_scales: bool,
     device: torch.device,
+    use_slot_map_input: bool = False,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1055,13 +1125,16 @@ def prebuild_ergo_ep_all_to_all(
         topk_weights_float32=topk_weights_float32,
         expert_output_norm_eps=expert_output_norm_eps,
         has_scales=has_scales,
+        use_slot_map_input=use_slot_map_input,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
-        "Ergo EP all-to-all armed | ep=%d | experts=%d | topk=%d | mxfp4=%s",
+        "Ergo EP all-to-all armed | ep=%d | experts=%d | topk=%d | mxfp4=%s"
+        " | slot_map=%s",
         ep_size,
         num_experts,
         topk,
         has_scales,
+        use_slot_map_input,
     )
     return op, rank_buf
