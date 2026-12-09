@@ -848,6 +848,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Route DP requests first to the engine with the fewest client-tracked
     # in-prefill prompt tokens before breaking ties on total inflight/queued load.
     "TPU_DP_LB_LEAST_PREFILL": env_bool("TPU_DP_LB_LEAST_PREFILL"),
+    # Optional soft request-load ceiling for TPU_DP_LB_LEAST_PREFILL (0 = off).
+    # While at least one engine has total_load < cap, prefers under-cap engines
+    # ahead of pending prefill tokens to prevent single-rank bucket spillover.
+    "TPU_DP_LB_LEAST_PREFILL_MAX_LOAD": lambda: max(
+        0, int(os.getenv("TPU_DP_LB_LEAST_PREFILL_MAX_LOAD", "0"))
+    ),
     # Anti-starvation cap (in steps) to hold a waiting request at a DP decode
     # bucket boundary while peers have spare slots in the current bucket.
     "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS": lambda: max(

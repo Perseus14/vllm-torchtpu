@@ -108,8 +108,8 @@ def patch_dp_lb_least_prefill() -> None:
         ) is None:
             current_counts = self.lb_engines
             num_engines = len(current_counts)
-            min_score: tuple[float, float] | None = None
-            eng_index = 0
+            max_load = int(envs.TPU_DP_LB_LEAST_PREFILL_MAX_LOAD)
+            candidates: list[tuple[int, float, float]] = []
             for i in range(num_engines):
                 idx = (self.eng_start_index + i) % num_engines
                 waiting, running, kv_cache_usage = current_counts[idx]
@@ -119,10 +119,18 @@ def patch_dp_lb_least_prefill() -> None:
                 if waiting:
                     total_load += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
                 prefill_load = float(self.client_count * engine_prefill[engine_id])
-                score = (prefill_load, total_load)
-                if min_score is None or score < min_score:
-                    min_score = score
-                    eng_index = idx
+                candidates.append((idx, prefill_load, total_load))
+            has_under_cap = max_load > 0 and any(
+                total_load < max_load for _, _, total_load in candidates
+            )
+            eng_index, _, _ = min(
+                candidates,
+                key=lambda cand: (
+                    1 if (has_under_cap and cand[2] >= max_load) else 0,
+                    cand[1],
+                    cand[2],
+                ),
+            )
             current_counts[eng_index][0] += self.client_count
             self.eng_start_index = (self.eng_start_index + 1) % num_engines
 

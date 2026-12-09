@@ -342,3 +342,57 @@ def test_least_pf_with_dp4_barrier_keeps_ranks_balanced_under_stats_lag(
 
     imb_off, _, _ = _run_sim(least_pf=False)
     assert imb_off > imb_on
+
+
+def test_least_pf_max_load_guards_bucket_spill_without_distorting_under_cap(
+    monkeypatch,
+):
+    """TPU_DP_LB_LEAST_PREFILL_MAX_LOAD avoids >=cap engines only when one is <cap."""
+    assert envs.TPU_DP_LB_LEAST_PREFILL_MAX_LOAD == 0
+    assert "TPU_DP_LB_LEAST_PREFILL_MAX_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    monkeypatch.setenv("TPU_DP_LB_LEAST_PREFILL_MAX_LOAD", "-5")
+    assert envs.TPU_DP_LB_LEAST_PREFILL_MAX_LOAD == 0
+
+    monkeypatch.setattr(envs, "TPU_DP_LB_LEAST_PREFILL", True)
+    _install_clean_patch(monkeypatch)
+    client = _make_lb_client(dp_size=4)
+
+    # Seed 8192 pending prefill tokens on eng1..3, 0 on eng0.
+    client._tpu_least_pf_state = (
+        {
+            "s1": (b"eng1", 8192),
+            "s2": (b"eng2", 8192),
+            "s3": (b"eng3", 8192),
+        },
+        Counter({b"eng1": 8192, b"eng2": 8192, b"eng3": 8192}),
+    )
+
+    # Case 1 (c=64 skew): eng0 is at 16 (>=cap=16) with prefill=0, eng2 is at 13
+    # (<cap=16) with prefill=8192 -> cap=16 avoids pushing eng0 into bkt=256!
+    monkeypatch.setattr(envs, "TPU_DP_LB_LEAST_PREFILL_MAX_LOAD", 16)
+    client.lb_engines = [[0, 16, 0.1], [0, 19, 0.1], [0, 13, 0.1], [0, 16, 0.1]]
+    for idx, n in enumerate((16, 19, 13, 16)):
+        client.engine_inflight[client.core_engines[idx]] = n
+    assert client.get_core_engine_for_request(_req("r_cap", 8192)) == b"eng2"
+
+    # Case 2 (c=16..48): all engines < cap=16 -> pure least_pf stays untouched
+    # (picks eng0 at total=12, prefill=0 over eng2 at total=4, prefill=8192).
+    client.lb_engines = [[0, 12, 0.1], [0, 8, 0.1], [0, 4, 0.1], [0, 8, 0.1]]
+    for idx, n in enumerate((12, 8, 4, 8)):
+        client.engine_inflight[client.core_engines[idx]] = n
+    assert client.get_core_engine_for_request(_req("r_under", 8192)) == b"eng0"
+
+    # Case 3: once r_under finishes prefill and all engines >= cap=16
+    # (has_under_cap=False), pure least_pf resumes (eng0 at 18, prefill=0 beats
+    # eng2 at 16, prefill=16384 and eng3 at 17, prefill=8192).
+    asyncio.run(
+        client.process_engine_outputs(
+            EngineCoreOutputs(
+                outputs=[EngineCoreOutput(request_id="r_under", new_token_ids=[1])]
+            )
+        )
+    )
+    client.lb_engines = [[0, 18, 0.1], [0, 19, 0.1], [0, 16, 0.1], [0, 17, 0.1]]
+    for idx, n in enumerate((18, 19, 16, 17)):
+        client.engine_inflight[client.core_engines[idx]] = n
+    assert client.get_core_engine_for_request(_req("r_all_over", 8192)) == b"eng0"
