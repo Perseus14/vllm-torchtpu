@@ -34,6 +34,13 @@ logger = init_logger(__name__)
 ERGO_EP_LOG_COUNTS_NUM_TOKENS = 1024
 ERGO_EP_LOG_COUNTS_MAX_STEPS = 50
 _LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+_WARMUP_REQ_PREFIX = "__"
+
+
+def _has_warmup_request(req_ids: Sequence[str] | None) -> bool:
+    return bool(req_ids) and any(
+        str(rid).startswith(_WARMUP_REQ_PREFIX) for rid in req_ids
+    )
 
 
 def _parse_layer_id(prefix: str, fallback: int) -> int:
@@ -138,6 +145,7 @@ class EpCountsCapturer:
             or buf is None
             or self._steps_logged >= self.max_steps
             or self.tp_rank != 0
+            or _has_warmup_request(req_ids)
         ):
             return None
 

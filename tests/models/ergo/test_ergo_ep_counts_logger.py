@@ -201,7 +201,26 @@ def test_ergo_ep_log_counts_dump_format_filters_and_cap(monkeypatch, tmp_path):
     assert capturer.counts_buffer is None
     assert list(tmp_path.iterdir()) == []
 
-    # 3) On, 1024 tokens across 3 steps (max_steps=2): dumps first 2 only.
+    # 3) On, synthetic warmup steps ("__*") at 1024 tokens must not dump or eat cap.
+    for warmup_ids in (
+        ["__mtp_prefill_warmup__"],
+        ["__spec_warmup_6__"],
+        ["__spec_warmup_b64_0__", "__spec_warmup_b64_1__"],
+    ):
+        assert torch.equal(compiled_on(x_1024, base_counts), expected_out)
+        assert (
+            capturer.maybe_dump_step(
+                1024,
+                num_valid_tokens=1024,
+                num_reqs=len(warmup_ids),
+                req_ids=warmup_ids,
+            )
+            is None
+        )
+        assert capturer.counts_buffer is None
+    assert list(tmp_path.iterdir()) == []
+
+    # 4) On, 1024 tokens across 3 real steps (max_steps=2): dumps first 2 only.
     for step_idx in range(3):
         out_on = compiled_on(x_1024, base_counts + step_idx)
         assert torch.equal(out_on, expected_out)
