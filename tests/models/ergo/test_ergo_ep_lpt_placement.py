@@ -798,6 +798,7 @@ def _run_jax_shard_map_slot_map_case(
     *,
     dp_interleave: bool = False,
     t_shard: int = 3,
+    fuse_combine_reduce: bool = False,
 ) -> None:
     ep, num_experts, topk = 4, 16, 4
     replicated = mode == "v2_replica"
@@ -829,6 +830,7 @@ def _run_jax_shard_map_slot_map_case(
                 mode,
                 str(int(dp_interleave)),
                 str(t_shard),
+                str(int(fuse_combine_reduce)),
             ],
             env=env,
             capture_output=True,
@@ -841,7 +843,7 @@ def _run_jax_shard_map_slot_map_case(
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    hidden, inter = 32, 32
+    hidden, inter = (256 if fuse_combine_reduce else 32), 32
     e_local = num_slots // ep
     rng = torch.Generator().manual_seed(700 + int(use_mxfp4))
     x_all = (torch.randn(ep, t_shard, hidden, generator=rng) / 2).bfloat16()
@@ -1002,6 +1004,7 @@ def _run_jax_shard_map_slot_map_case(
             topk_weights_float32=False,
             expert_output_norm_eps=1e-6,
             num_slots=num_slots,
+            fuse_combine_reduce=fuse_combine_reduce,
         )
         jitted_idp = jax.jit(
             lambda *a: a2a_ops.ergo_ep_all_to_all(
@@ -1090,6 +1093,17 @@ def test_jax_shard_map_dp_interleave_guards(t_shard: int):
     """``t_shard <= 8`` and ``t_shard % dp_size != 0`` skip DP interleave."""
     _run_jax_shard_map_slot_map_case(
         False, mode="v1", dp_interleave=True, t_shard=t_shard
+    )
+
+
+def test_jax_shard_map_stack2_all_flags_on_parity():
+    """CPU ``shard_map`` parity: MXFP4 + v2 replicas + idp + fused combine."""
+    _run_jax_shard_map_slot_map_case(
+        True,
+        mode="v2_replica",
+        dp_interleave=True,
+        t_shard=12,
+        fuse_combine_reduce=True,
     )
 
 
@@ -1540,10 +1554,211 @@ def test_ergo_for_causal_lm_mixed_replica_shared_ops(monkeypatch, tmp_path):
     assert buf_shapes == [(1, 2, 16), (1, 2, 16), (1, 2, 16)]
 
 
+def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
+    """Unified ergo-8k-stack2 flags, ``_OPS`` cache/forwarding, and TPU lowering."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    for name in (
+        "TPU_DP_SCHED_PREFILL_BARRIER",
+        "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS",
+        "TPU_DP_LB_LEAST_PREFILL",
+        "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE",
+        "VLLM_TPU_ERGO_EP_PLACEMENT_PATH",
+        "VLLM_TPU_ERGO_EP_DP_INTERLEAVE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert envs.TPU_DP_SCHED_PREFILL_BARRIER is False
+    assert envs.TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS == 64
+    assert envs.TPU_DP_LB_LEAST_PREFILL is False
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE is False
+    assert envs.VLLM_TPU_ERGO_EP_PLACEMENT_PATH == ""
+    assert envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE is False
+
+    for sched_flag in (
+        "TPU_DP_SCHED_PREFILL_BARRIER",
+        "TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS",
+        "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS",
+        "TPU_DP_LB_LEAST_PREFILL",
+    ):
+        assert sched_flag in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    for moe_flag in (
+        "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE",
+        "VLLM_TPU_ERGO_EP_PLACEMENT_PATH",
+        "VLLM_TPU_ERGO_EP_DP_INTERLEAVE",
+    ):
+        assert moe_flag not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    built_ops: list[tuple[str, object]] = []
+    forwarded_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name, fn, *, mesh, input_partition_specs, output_partition_specs
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 2, 1, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+        mp.setattr(
+            a2a_ops,
+            "ergo_ep_all_to_all",
+            lambda *args, **kwargs: forwarded_calls.append((args, kwargs)),
+        )
+
+        seen_ops = []
+        for use_smap in (False, True):
+            for idp in (False, True):
+                for fuse in (False, True):
+                    mp.setattr(envs, "VLLM_TPU_ERGO_EP_DP_INTERLEAVE", idp)
+                    mp.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE", fuse)
+                    built = a2a_ops.prebuild_ergo_ep_all_to_all(
+                        num_experts=16,
+                        topk=4,
+                        activation="relu2_no_mul",
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        has_scales=True,
+                        device=torch.device("cpu"),
+                        use_slot_map_input=use_smap,
+                        num_slots=20 if use_smap else 16,
+                        slot_map_copies=2 if use_smap else 1,
+                        dp_size=2,
+                    )
+                    assert built is not None
+                    seen_ops.append(built[0])
+
+        assert len(built_ops) == 8
+        assert len({id(op) for op in seen_ops}) == 8
+
+        # Verify all-ON op forwards slot_map_override, num_slots, dp_groups, fuse.
+        all_on_op = seen_ops[-1]
+        sentinels = tuple(f"a{i}" for i in range(10))
+        all_on_op.fn(*sentinels)
+        assert len(forwarded_calls) == 1
+        args, kwargs = forwarded_calls[0]
+        assert args == sentinels[:9]
+        assert kwargs["slot_map_override"] == "a9"
+        assert kwargs["num_slots"] == 20
+        assert kwargs["dp_groups"] == ((0, 1), (2, 3))
+        assert kwargs["fuse_combine_reduce"] is True
+        assert kwargs["rhs_quant_dtype"] == jnp.float4_e2m1fn
+
+    # Verify AbstractMesh("TPU7x") lowering emits DP A2A and Pallas combine kernel.
+    ep, dp, num_experts, num_slots, topk, t_shard = 4, 2, 16, 20, 2, 16
+    hidden, inter = 256, 64
+    e_local = num_slots // ep
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+    dp_groups = a2a_ops.build_dp_peer_groups(ep, dp, (0, 2, 1, 3))
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    abstract_args = (
+        _aval((ep * t_shard, hidden), jnp.bfloat16),
+        _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+        _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+        _aval((ep * e_local, hidden // 32, 1, inter), jnp.float32),
+        _aval((ep * e_local, inter // 32, 1, hidden), jnp.float32),
+        _aval((ep * t_shard, topk), jnp.bfloat16),
+        _aval((ep * t_shard, topk), jnp.int32),
+        _aval((ep * e_local, hidden), jnp.bfloat16),
+        _aval((ep, 1), jnp.int32),
+        _aval((ep, 2, num_experts), jnp.int32),
+    )
+    expert_to_slot = tuple(range(num_experts))
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+        hlo_all_on = (
+            jax.jit(
+                lambda *a: a2a_ops.ergo_ep_all_to_all(
+                    *a[:-1],
+                    mesh=abstract_mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=expert_to_slot,
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    topk_weights_float32=False,
+                    expert_output_norm_eps=1e-6,
+                    slot_map_override=a[-1],
+                    num_slots=num_slots,
+                    dp_groups=dp_groups,
+                    dp_interleave=True,
+                    fuse_combine_reduce=True,
+                ),
+                out_shardings=NamedSharding(abstract_mesh, spec),
+            )
+            .trace(*abstract_args)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        abstract_off_args = (
+            _aval((ep * t_shard, hidden), jnp.bfloat16),
+            _aval((num_experts, hidden, inter), jnp.float4_e2m1fn),
+            _aval((num_experts, inter, hidden), jnp.float4_e2m1fn),
+            _aval((num_experts, hidden // 32, 1, inter), jnp.float32),
+            _aval((num_experts, inter // 32, 1, hidden), jnp.float32),
+            _aval((ep * t_shard, topk), jnp.bfloat16),
+            _aval((ep * t_shard, topk), jnp.int32),
+            _aval((num_experts, hidden), jnp.bfloat16),
+            _aval((ep, 1), jnp.int32),
+        )
+        hlo_all_off = (
+            jax.jit(
+                lambda *a: a2a_ops.ergo_ep_all_to_all(
+                    *a,
+                    mesh=abstract_mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=expert_to_slot,
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    topk_weights_float32=False,
+                    expert_output_norm_eps=1e-6,
+                    slot_map_override=None,
+                    num_slots=num_experts,
+                    dp_groups=None,
+                    dp_interleave=False,
+                    fuse_combine_reduce=False,
+                ),
+                out_shardings=NamedSharding(abstract_mesh, spec),
+            )
+            .trace(*abstract_off_args)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+
+    assert hlo_all_on.count("stablehlo.all_to_all") == 4
+    assert "_combine_reduce_kernel" in hlo_all_on
+    assert "stablehlo.all_to_all" not in hlo_all_off
+    assert "_combine_reduce_kernel" not in hlo_all_off
+
+
 if __name__ == "__main__":
     _run_jax_shard_map_slot_map_case(
         bool(int(sys.argv[1])),
         sys.argv[2] if len(sys.argv) > 2 else "v1",
         dp_interleave=bool(int(sys.argv[3])) if len(sys.argv) > 3 else False,
         t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
+        fuse_combine_reduce=bool(int(sys.argv[5])) if len(sys.argv) > 5 else False,
     )
