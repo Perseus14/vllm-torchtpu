@@ -31,11 +31,14 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import io
 import json
 import os
 import statistics
+import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -697,6 +700,417 @@ def _build_default_cases(
     return cases
 
 
+def _read_uri_bytes(uri: str) -> bytes:
+    if uri.startswith("gs://"):
+        return subprocess.run(
+            ["gcloud", "storage", "cat", uri],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        ).stdout
+    with open(uri, "rb") as f:
+        return f.read()
+
+
+def _load_replay_counts(
+    npz_uri: str,
+) -> tuple[np.ndarray, tuple[int, ...] | None]:
+    """Load true ``(layers, ep_size, num_experts)`` counts and mesh rank order.
+
+    ``ep_counts_logger.py`` originally indexed ``all_counts`` with
+    ``argsort(expert_to_slot)`` instead of ``expert_to_slot``; when raw
+    ``all_counts`` and ``expert_to_slot`` are present in the ``.npz``, derive
+    the exact ground-truth per-expert counts directly via pullback
+    ``all_counts[:, :, expert_to_slot]``.
+    """
+    with np.load(io.BytesIO(_read_uri_bytes(npz_uri)), allow_pickle=False) as d:
+        if "all_counts" in d and "expert_to_slot" in d:
+            slot_map = np.asarray(d["expert_to_slot"], dtype=np.int64)
+            counts_by_expert = np.asarray(d["all_counts"], dtype=np.int32)[
+                :, :, slot_map
+            ]
+        elif "all_counts_by_expert" in d:
+            counts_by_expert = np.asarray(d["all_counts_by_expert"], dtype=np.int32)
+        else:
+            raise ValueError(
+                f"{npz_uri}: missing 'all_counts'+'expert_to_slot' and "
+                "'all_counts_by_expert'"
+            )
+        rank_order = (
+            tuple(int(x) for x in d["ep_rank_order"].tolist())
+            if "ep_rank_order" in d
+            else None
+        )
+    return counts_by_expert, rank_order
+
+
+def _resolve_layer_slot_table(
+    placement: Any | None,
+    *,
+    layer_idx: int,
+    ep_size: int,
+    num_experts: int,
+    mesh_rank_order: tuple[int, ...],
+) -> tuple[tuple[tuple[int, ...], ...], int]:
+    """Return ``(physical_slot_table, num_slots)`` for one MoE layer."""
+    ep_to_mesh = [0] * ep_size
+    for mesh_idx, ep_r in enumerate(mesh_rank_order):
+        ep_to_mesh[ep_r] = mesh_idx
+
+    def _to_phys(logical_row: Sequence[int], e_local: int) -> tuple[int, ...]:
+        return tuple(
+            ep_to_mesh[int(s) // e_local] * e_local + (int(s) % e_local)
+            for s in logical_row
+        )
+
+    if placement is None:
+        e_local = num_experts // ep_size
+        return (_to_phys(range(num_experts), e_local),), num_experts
+
+    if isinstance(placement, dict):
+        if placement.get("ep_rank_order_applied", False):
+            raise ValueError(
+                "Placement JSON with ep_rank_order_applied=true is not supported"
+            )
+        if (
+            placement.get("ep_size") is not None
+            and int(placement["ep_size"]) != ep_size
+        ):
+            raise ValueError(
+                f"Placement ep_size={placement['ep_size']} != mesh ep_size={ep_size}"
+            )
+        if (
+            placement.get("num_experts") is not None
+            and int(placement["num_experts"]) != num_experts
+        ):
+            raise ValueError(
+                f"Placement num_experts={placement['num_experts']} != {num_experts}"
+            )
+        table = placement["expert_to_slot"]
+    else:
+        table = placement
+
+    if not (0 <= layer_idx < len(table)):
+        raise ValueError(f"layer_idx={layer_idx} out of range [0, {len(table)})")
+
+    is_v2 = isinstance(placement, dict) and (
+        placement.get("schema_version") == 2 or "slot_to_expert" in placement
+    )
+    if is_v2:
+        assert isinstance(placement, dict)
+        num_slots = len(placement["slot_to_expert"][layer_idx])
+        if num_slots % ep_size != 0:
+            raise ValueError(
+                f"Layer {layer_idx}: num_slots={num_slots} not divisible by {ep_size}"
+            )
+        e_local = num_slots // ep_size
+        copies = tuple(_to_phys(row, e_local) for row in table[layer_idx])
+        return copies, num_slots
+
+    e_local = num_experts // ep_size
+    return (_to_phys(table[layer_idx], e_local),), num_experts
+
+
+def _build_all_counts_from_expert_counts(
+    counts_by_expert_layer: np.ndarray,
+    slot_table: tuple[tuple[int, ...], ...],
+    num_slots: int,
+) -> np.ndarray:
+    """Project ``(ep_size, num_experts)`` counts onto ``(ep_size, num_slots)``."""
+    ep_size, num_experts = counts_by_expert_layer.shape
+    all_counts = np.zeros((ep_size, num_slots), dtype=np.int32)
+    num_copies = len(slot_table)
+    if num_copies == 1:
+        phys = np.asarray(slot_table[0], dtype=np.int64)
+        np.add.at(all_counts.T, phys, counts_by_expert_layer.T)
+        return all_counts
+
+    slots_mat = np.asarray(slot_table, dtype=np.int64)
+    for src in range(ep_size):
+        odd_phase = src & 1
+        for g in range(num_experts):
+            cnt = int(counts_by_expert_layer[src, g])
+            if cnt <= 0:
+                continue
+            targets = slots_mat[:, g]
+            if int(targets.min()) == int(targets.max()):
+                all_counts[src, int(targets[0])] += cnt
+                continue
+            q, rem = divmod(cnt, num_copies)
+            if q:
+                for c in range(num_copies):
+                    all_counts[src, int(targets[c])] += q
+            for j in range(rem):
+                all_counts[src, int(targets[(odd_phase + j) % num_copies])] += 1
+            if rem:
+                odd_phase += 1
+    return all_counts
+
+
+def _routing_tables_from_all_counts(
+    mesh: Mesh, all_counts: np.ndarray
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Compute sharded dispatch/combine ``ragged_all_to_all`` offset/size tables."""
+    ep_size, num_slots = all_counts.shape
+    e_local = num_slots // ep_size
+    all_send_offsets = np.cumsum(all_counts, axis=1, dtype=np.int32) - all_counts
+    counts_by_dst_e_src = np.transpose(
+        all_counts.reshape((ep_size, ep_size, e_local)), (1, 2, 0)
+    )
+    flat_dst = counts_by_dst_e_src.reshape((ep_size, e_local * ep_size))
+    dst_offsets_by_dst_e_src = (
+        np.cumsum(flat_dst, axis=1, dtype=np.int32) - flat_dst
+    ).reshape((ep_size, e_local, ep_size))
+
+    in_off_1 = all_send_offsets.copy()
+    send_sz_1 = all_counts.copy()
+    out_off_1 = np.empty((ep_size, num_slots), dtype=np.int32)
+    recv_sz_1 = np.empty((ep_size, num_slots), dtype=np.int32)
+    in_off_2 = np.empty((ep_size, num_slots), dtype=np.int32)
+    out_off_2 = np.empty((ep_size, num_slots), dtype=np.int32)
+    for me in range(ep_size):
+        out_off_1[me] = dst_offsets_by_dst_e_src[:, :, me].reshape((num_slots,))
+        recv_sz_1[me] = all_counts[:, me * e_local : (me + 1) * e_local].reshape(
+            (num_slots,)
+        )
+        in_off_2[me] = dst_offsets_by_dst_e_src[me, :, :].T.reshape((num_slots,))
+        out_off_2[me] = all_send_offsets[:, me * e_local : (me + 1) * e_local].reshape(
+            (num_slots,)
+        )
+
+    sharding = NamedSharding(mesh, P(EP_AXIS_NAME))
+    tensors = tuple(
+        jax.device_put(arr.reshape((-1,)), sharding)
+        for arr in (in_off_1, send_sz_1, out_off_1, recv_sz_1, in_off_2, out_off_2)
+    )
+    jax.block_until_ready(tensors)
+    send_by_core = all_counts.sum(axis=1, dtype=np.int32)
+    recv_by_core = all_counts.reshape((ep_size, ep_size, e_local)).sum(
+        axis=(0, 2), dtype=np.int32
+    )
+    return (*tensors, send_by_core, recv_by_core)
+
+
+def _benchmark_tables(
+    mesh: Mesh,
+    *,
+    group: str,
+    label: str,
+    rows_per_sender: int,
+    recv_cap: int,
+    skew_factor: float,
+    transfer_mode: str,
+    hidden_size: int,
+    tables: tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        np.ndarray,
+        np.ndarray,
+    ],
+    warmup: int,
+    steps: int,
+    use_cpu_ref: bool,
+    xprof_dir: str | None,
+    xprof_steps: int,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    in1, ss1, out1, rs1, in2, out2, send_by_core, recv_by_core = tables
+    eff_cap = max(recv_cap, int(recv_by_core.max()))
+    split_two = transfer_mode == "two_1x4096"
+
+    disp_sm, comb_sm = _compile_direction_pair(
+        mesh,
+        rows_per_sender=rows_per_sender,
+        recv_cap=eff_cap,
+        hidden_size=hidden_size,
+        transfer_mode=transfer_mode,
+        use_cpu_ref=use_cpu_ref,
+    )
+    disp_inputs = _allocate_random_bf16(
+        mesh,
+        rows=rows_per_sender,
+        hidden_size=hidden_size,
+        split_two=split_two,
+        seed=101,
+    )
+    comb_inputs = _allocate_random_bf16(
+        mesh,
+        rows=eff_cap,
+        hidden_size=hidden_size,
+        split_two=split_two,
+        seed=202,
+    )
+
+    disp_args = (*disp_inputs, in1, ss1, out1, rs1)
+    comb_args = (*comb_inputs, in2, rs1, out2, ss1)
+
+    tc0 = time.perf_counter()
+    disp_c = disp_sm.lower(*disp_args).compile()
+    disp_compile_s = time.perf_counter() - tc0
+
+    tc1 = time.perf_counter()
+    comb_c = comb_sm.lower(*comb_args).compile()
+    comb_compile_s = time.perf_counter() - tc1
+
+    # Single un-timed round-trip identity check over each rank's sent prefix.
+    disp_probe = disp_c(*disp_args)
+    disp_probe_tuple = disp_probe if isinstance(disp_probe, tuple) else (disp_probe,)
+    comb_probe = comb_c(*disp_probe_tuple, in2, rs1, out2, ss1)
+    comb_probe_tuple = comb_probe if isinstance(comb_probe, tuple) else (comb_probe,)
+    jax.block_until_ready(comb_probe_tuple)
+    roundtrip_exact = True
+    for exp_arr, got_arr in zip(disp_inputs, comb_probe_tuple, strict=True):
+        for s_exp, s_got in zip(
+            exp_arr.addressable_shards, got_arr.addressable_shards, strict=True
+        ):
+            shard_idx = s_exp.index[0].start // rows_per_sender
+            sent_n = int(send_by_core[shard_idx])
+            if not np.array_equal(
+                np.asarray(s_exp.data, dtype=np.float32)[:sent_n],
+                np.asarray(s_got.data, dtype=np.float32)[:sent_n],
+            ):
+                roundtrip_exact = False
+                break
+        if not roundtrip_exact:
+            break
+    for obj in (*disp_probe_tuple, *comb_probe_tuple):
+        obj.delete()
+    if jax.process_count() > 1:
+        gathered_exact = multihost_utils.process_allgather(
+            np.asarray([int(roundtrip_exact)], dtype=np.int32),
+            tiled=True,
+        )
+        roundtrip_exact = bool(np.all(np.asarray(gathered_exact) == 1))
+    if not roundtrip_exact:
+        raise AssertionError(f"{label}: dispatch -> combine round-trip mismatch")
+
+    disp_stats = _time_fn(
+        disp_c,
+        disp_args,
+        warmup=warmup,
+        steps=steps,
+        sync_tag=f"disp_{label}",
+    )
+    comb_stats = _time_fn(
+        comb_c,
+        comb_args,
+        warmup=warmup,
+        steps=steps,
+        sync_tag=f"comb_{label}",
+    )
+
+    if xprof_dir is not None:
+        case_xp_dir = os.path.join(xprof_dir, label)
+        if not case_xp_dir.startswith("gs://"):
+            os.makedirs(case_xp_dir, exist_ok=True)
+        started = False
+        try:
+            _sync_all(f"pre_xprof_{label}")
+            if jax.process_index() == 0:
+                jax.profiler.start_trace(case_xp_dir)
+                started = True
+            _sync_all(f"xprof_started_{label}")
+            for x_idx in range(xprof_steps):
+                with jax.profiler.StepTraceAnnotation("dispatch", step_num=x_idx):
+                    d_out = disp_c(*disp_args)
+                    jax.block_until_ready(d_out)
+                with jax.profiler.StepTraceAnnotation("combine", step_num=x_idx):
+                    c_out = comb_c(*comb_args)
+                    jax.block_until_ready(c_out)
+                for obj in (d_out, c_out):
+                    if isinstance(obj, tuple):
+                        for t in obj:
+                            t.delete()
+                    else:
+                        obj.delete()
+            _sync_all(f"xprof_done_{label}")
+            if started:
+                jax.profiler.stop_trace()
+            _log(f"[xprof] captured {xprof_steps} steps for {label} -> {case_xp_dir}")
+        except Exception as exc:  # noqa: BLE001
+            if started:
+                with suppress(Exception):
+                    jax.profiler.stop_trace()
+            _log(f"[xprof] capture failed for {label}: {exc}")
+
+    # Release device arrays cleanly before next case.
+    for arr in (*disp_inputs, *comb_inputs, in1, ss1, out1, rs1, in2, out2):
+        arr.delete()
+
+    row_bytes = hidden_size * 2  # BF16 payload per routed row
+    own_bytes = rows_per_sender * row_bytes
+    max_recv_rows = int(recv_by_core.max())
+    hot_bytes = max_recv_rows * row_bytes
+    disp_gbs_own = (
+        (own_bytes / (disp_stats["p50_us"] * 1e-6)) / 1e9
+        if disp_stats["p50_us"] > 0
+        else 0.0
+    )
+    comb_gbs_own = (
+        (own_bytes / (comb_stats["p50_us"] * 1e-6)) / 1e9
+        if comb_stats["p50_us"] > 0
+        else 0.0
+    )
+    comb_gbs_hot = (
+        (hot_bytes / (comb_stats["p50_us"] * 1e-6)) / 1e9
+        if comb_stats["p50_us"] > 0
+        else 0.0
+    )
+
+    rec: dict[str, Any] = {
+        "group": group,
+        "label": label,
+        "transfer_mode": transfer_mode,
+        "rows_per_sender": rows_per_sender,
+        "recv_cap": eff_cap,
+        "skew_factor": skew_factor,
+        "total_global_rows": int(send_by_core.sum()),
+        "send_rows_per_core": send_by_core.tolist(),
+        "recv_rows_per_core": recv_by_core.tolist(),
+        "send_rows_summary": {
+            "min": int(send_by_core.min()),
+            "p50": float(np.median(send_by_core)),
+            "max": int(send_by_core.max()),
+        },
+        "recv_rows_summary": {
+            "min": int(recv_by_core.min()),
+            "p50": float(np.median(recv_by_core)),
+            "max": max_recv_rows,
+        },
+        "compile_s": {"dispatch": disp_compile_s, "combine": comb_compile_s},
+        "dispatch_us": disp_stats,
+        "combine_us": comb_stats,
+        "roundtrip_exact": roundtrip_exact,
+        "disp_eff_gbs_own": disp_gbs_own,
+        "comb_eff_gbs_own": comb_gbs_own,
+        "comb_eff_gbs_hot_sender": comb_gbs_hot,
+    }
+    if extra_meta:
+        rec.update(extra_meta)
+    _log(
+        f"[{group}] {label}: "
+        f"disp_p50={disp_stats['p50_us']:.1f}us ({disp_gbs_own:.1f} GB/s) | "
+        f"comb_p50={comb_stats['p50_us']:.1f}us (own={comb_gbs_own:.1f}, "
+        f"hot={comb_gbs_hot:.1f} GB/s) | exact={roundtrip_exact} | "
+        f"send_rows={send_by_core.tolist()} | "
+        f"recv_rows={recv_by_core.tolist()}"
+    )
+    return rec
+
+
 def _run_case(
     mesh: Mesh,
     case: SweepCase,
@@ -721,7 +1135,7 @@ def _run_case(
         hot_core=case.hot_core,
         slot_map=slot_map,
     )
-    in1, ss1, out1, rs1, in2, out2, send_by_core, recv_by_core = _compute_case_tables(
+    tables = _compute_case_tables(
         mesh,
         ep_size=ep_size,
         num_experts=num_experts,
@@ -729,189 +1143,89 @@ def _run_case(
         topk_ids_np=topk_ids_np,
         use_cpu_ref=use_cpu_ref,
     )
-    assert np.array_equal(recv_by_core, expected_recv), (
-        f"recv_by_core={recv_by_core.tolist()} != expected={expected_recv.tolist()}"
+    assert np.array_equal(tables[-1], expected_recv), (
+        f"recv_by_core={tables[-1].tolist()} != expected={expected_recv.tolist()}"
     )
-    eff_cap = max(case.recv_cap, int(recv_by_core.max()))
-    split_two = case.transfer_mode == "two_1x4096"
-
-    disp_sm, comb_sm = _compile_direction_pair(
+    return _benchmark_tables(
         mesh,
+        group=case.group,
+        label=case.label,
         rows_per_sender=case.rows_per_sender,
-        recv_cap=eff_cap,
-        hidden_size=hidden_size,
+        recv_cap=case.recv_cap,
+        skew_factor=case.skew_factor,
         transfer_mode=case.transfer_mode,
+        hidden_size=hidden_size,
+        tables=tables,
+        warmup=warmup,
+        steps=steps,
         use_cpu_ref=use_cpu_ref,
+        xprof_dir=xprof_dir,
+        xprof_steps=xprof_steps,
     )
-    disp_inputs = _allocate_random_bf16(
+
+
+def _run_replay_layer(
+    mesh: Mesh,
+    *,
+    layer_idx: int,
+    counts_by_expert_layer: np.ndarray,
+    placement: Any | None,
+    placement_tag: str,
+    ep_size: int,
+    num_experts: int,
+    hidden_size: int,
+    mesh_rank_order: tuple[int, ...],
+    rows_per_sender_floor: int,
+    recv_cap_override: int,
+    warmup: int,
+    steps: int,
+    use_cpu_ref: bool,
+    xprof_dir: str | None,
+    xprof_steps: int,
+) -> dict[str, Any]:
+    slot_table, num_slots = _resolve_layer_slot_table(
+        placement,
+        layer_idx=layer_idx,
+        ep_size=ep_size,
+        num_experts=num_experts,
+        mesh_rank_order=mesh_rank_order,
+    )
+    all_counts = _build_all_counts_from_expert_counts(
+        counts_by_expert_layer, slot_table, num_slots
+    )
+    tables = _routing_tables_from_all_counts(mesh, all_counts)
+    send_by_core, recv_by_core = tables[-2], tables[-1]
+    rows_per_sender = max(rows_per_sender_floor, int(send_by_core.max()))
+    recv_cap = (
+        recv_cap_override
+        if recv_cap_override > 0
+        else max(rows_per_sender, int(recv_by_core.max()))
+    )
+    max_recv = int(recv_by_core.max())
+    mean_recv = max(1.0, float(recv_by_core.mean()))
+    label = f"replay_L{layer_idx}_{placement_tag}_s{num_slots}"
+    return _benchmark_tables(
         mesh,
-        rows=case.rows_per_sender,
+        group="replay_counts",
+        label=label,
+        rows_per_sender=rows_per_sender,
+        recv_cap=recv_cap,
+        skew_factor=max_recv / mean_recv,
+        transfer_mode="single_2x4096",
         hidden_size=hidden_size,
-        split_two=split_two,
-        seed=101,
-    )
-    comb_inputs = _allocate_random_bf16(
-        mesh,
-        rows=eff_cap,
-        hidden_size=hidden_size,
-        split_two=split_two,
-        seed=202,
-    )
-
-    disp_args = (*disp_inputs, in1, ss1, out1, rs1)
-    comb_args = (*comb_inputs, in2, rs1, out2, ss1)
-
-    tc0 = time.perf_counter()
-    disp_c = disp_sm.lower(*disp_args).compile()
-    disp_compile_s = time.perf_counter() - tc0
-
-    tc1 = time.perf_counter()
-    comb_c = comb_sm.lower(*comb_args).compile()
-    comb_compile_s = time.perf_counter() - tc1
-
-    # Single un-timed round-trip identity check (dispatch -> combine == input).
-    disp_probe = disp_c(*disp_args)
-    disp_probe_tuple = disp_probe if isinstance(disp_probe, tuple) else (disp_probe,)
-    comb_probe = comb_c(*disp_probe_tuple, in2, rs1, out2, ss1)
-    comb_probe_tuple = comb_probe if isinstance(comb_probe, tuple) else (comb_probe,)
-    jax.block_until_ready(comb_probe_tuple)
-    roundtrip_exact = True
-    for exp_arr, got_arr in zip(disp_inputs, comb_probe_tuple, strict=True):
-        for s_exp, s_got in zip(
-            exp_arr.addressable_shards, got_arr.addressable_shards, strict=True
-        ):
-            if not np.array_equal(
-                np.asarray(s_exp.data, dtype=np.float32),
-                np.asarray(s_got.data, dtype=np.float32),
-            ):
-                roundtrip_exact = False
-                break
-        if not roundtrip_exact:
-            break
-    for obj in (*disp_probe_tuple, *comb_probe_tuple):
-        obj.delete()
-    if jax.process_count() > 1:
-        gathered_exact = multihost_utils.process_allgather(
-            np.asarray([int(roundtrip_exact)], dtype=np.int32),
-            tiled=True,
-        )
-        roundtrip_exact = bool(np.all(np.asarray(gathered_exact) == 1))
-    if not roundtrip_exact:
-        raise AssertionError(f"{case.label}: dispatch -> combine round-trip mismatch")
-
-    disp_stats = _time_fn(
-        disp_c,
-        disp_args,
+        tables=tables,
         warmup=warmup,
         steps=steps,
-        sync_tag=f"disp_{case.label}",
-    )
-    comb_stats = _time_fn(
-        comb_c,
-        comb_args,
-        warmup=warmup,
-        steps=steps,
-        sync_tag=f"comb_{case.label}",
-    )
-
-    if xprof_dir is not None:
-        case_xp_dir = os.path.join(xprof_dir, case.label)
-        if not case_xp_dir.startswith("gs://"):
-            os.makedirs(case_xp_dir, exist_ok=True)
-        started = False
-        try:
-            _sync_all(f"pre_xprof_{case.label}")
-            if jax.process_index() == 0:
-                jax.profiler.start_trace(case_xp_dir)
-                started = True
-            _sync_all(f"xprof_started_{case.label}")
-            for x_idx in range(xprof_steps):
-                with jax.profiler.StepTraceAnnotation("dispatch", step_num=x_idx):
-                    d_out = disp_c(*disp_args)
-                    jax.block_until_ready(d_out)
-                with jax.profiler.StepTraceAnnotation("combine", step_num=x_idx):
-                    c_out = comb_c(*comb_args)
-                    jax.block_until_ready(c_out)
-                for obj in (d_out, c_out):
-                    if isinstance(obj, tuple):
-                        for t in obj:
-                            t.delete()
-                    else:
-                        obj.delete()
-            _sync_all(f"xprof_done_{case.label}")
-            if started:
-                jax.profiler.stop_trace()
-            _log(
-                f"[xprof] captured {xprof_steps} steps for "
-                f"{case.label} -> {case_xp_dir}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            if started:
-                with suppress(Exception):
-                    jax.profiler.stop_trace()
-            _log(f"[xprof] capture failed for {case.label}: {exc}")
-
-    # Release device arrays cleanly before next case.
-    for arr in (*disp_inputs, *comb_inputs, in1, ss1, out1, rs1, in2, out2):
-        arr.delete()
-
-    row_bytes = hidden_size * 2  # BF16 payload per routed row
-    own_bytes = case.rows_per_sender * row_bytes
-    max_recv_rows = int(recv_by_core.max())
-    hot_bytes = max_recv_rows * row_bytes
-    disp_gbs_own = (
-        (own_bytes / (disp_stats["p50_us"] * 1e-6)) / 1e9
-        if disp_stats["p50_us"] > 0
-        else 0.0
-    )
-    comb_gbs_own = (
-        (own_bytes / (comb_stats["p50_us"] * 1e-6)) / 1e9
-        if comb_stats["p50_us"] > 0
-        else 0.0
-    )
-    comb_gbs_hot = (
-        (hot_bytes / (comb_stats["p50_us"] * 1e-6)) / 1e9
-        if comb_stats["p50_us"] > 0
-        else 0.0
-    )
-
-    rec = {
-        "group": case.group,
-        "label": case.label,
-        "transfer_mode": case.transfer_mode,
-        "rows_per_sender": case.rows_per_sender,
-        "recv_cap": eff_cap,
-        "skew_factor": case.skew_factor,
-        "total_global_rows": int(send_by_core.sum()),
-        "send_rows_per_core": send_by_core.tolist(),
-        "recv_rows_per_core": recv_by_core.tolist(),
-        "send_rows_summary": {
-            "min": int(send_by_core.min()),
-            "p50": float(np.median(send_by_core)),
-            "max": int(send_by_core.max()),
+        use_cpu_ref=use_cpu_ref,
+        xprof_dir=xprof_dir,
+        xprof_steps=xprof_steps,
+        extra_meta={
+            "moe_layer_idx": layer_idx,
+            "placement": placement_tag,
+            "num_slots": num_slots,
+            "num_copies": len(slot_table),
         },
-        "recv_rows_summary": {
-            "min": int(recv_by_core.min()),
-            "p50": float(np.median(recv_by_core)),
-            "max": max_recv_rows,
-        },
-        "compile_s": {"dispatch": disp_compile_s, "combine": comb_compile_s},
-        "dispatch_us": disp_stats,
-        "combine_us": comb_stats,
-        "roundtrip_exact": roundtrip_exact,
-        "disp_eff_gbs_own": disp_gbs_own,
-        "comb_eff_gbs_own": comb_gbs_own,
-        "comb_eff_gbs_hot_sender": comb_gbs_hot,
-    }
-    _log(
-        f"[{case.group}] {case.label}: "
-        f"disp_p50={disp_stats['p50_us']:.1f}us ({disp_gbs_own:.1f} GB/s) | "
-        f"comb_p50={comb_stats['p50_us']:.1f}us (own={comb_gbs_own:.1f}, "
-        f"hot={comb_gbs_hot:.1f} GB/s) | exact={roundtrip_exact} | "
-        f"send_rows={send_by_core.tolist()} | "
-        f"recv_rows={recv_by_core.tolist()}"
     )
-    return rec
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -932,6 +1246,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--capture-xprof", action="store_true")
     p.add_argument("--xprof-steps", type=int, default=5)
+    p.add_argument("--replay-counts-npz", type=str, default="")
+    p.add_argument("--layers", type=str, default="16,22,37,50")
+    p.add_argument("--placement-json", type=str, default="")
+    p.add_argument("--recv-cap", type=int, default=0)
     p.add_argument("--dry-run-cpu", action="store_true")
     p.add_argument("--cpu-devices", type=int, default=4)
     return p.parse_args(argv)
@@ -1000,20 +1318,6 @@ def main(argv: list[str] | None = None) -> int:
     if jax.process_count() > 1:
         multihost_utils.sync_global_devices("init")
 
-    slot_map = build_expert_to_slot_map(ep_size, num_experts, None)
-    cases = _build_default_cases(
-        uniform_rows=uniform_rows,
-        skew_rows=skew_rows,
-        skew_factors=skew_factors,
-        split_rows=split_rows,
-        include_split_skew=not args.skip_split_skew,
-    )
-    _log(
-        f"[init] backend={backend} ep_size={ep_size} hidden={hidden_size} "
-        f"experts={num_experts} topk={topk} cases={len(cases)} "
-        f"warmup={warmup} steps={steps} processes={jax.process_count()}"
-    )
-
     xprof_root: str | None = None
     if args.capture_xprof and not use_cpu:
         xprof_root = os.path.join(args.out_dir, "xprof")
@@ -1021,27 +1325,95 @@ def main(argv: list[str] | None = None) -> int:
             os.makedirs(xprof_root, exist_ok=True)
 
     results: list[dict[str, Any]] = []
-    for case in cases:
-        xp_dir = (
-            xprof_root
-            if (xprof_root is not None and case.rows_per_sender == skew_rows)
+    if args.replay_counts_npz:
+        counts_by_expert, npz_rank_order = _load_replay_counts(args.replay_counts_npz)
+        if counts_by_expert.shape[1] != ep_size:
+            raise ValueError(
+                f"Replay npz ep_size={counts_by_expert.shape[1]} != mesh {ep_size}"
+            )
+        num_experts = int(counts_by_expert.shape[2])
+        if npz_rank_order is not None and len(npz_rank_order) == ep_size:
+            mesh_rank_order = npz_rank_order
+        elif not use_cpu:
+            from vllm_torchtpu.distributed.ep_mesh import ep_rank_order
+
+            mesh_rank_order = ep_rank_order()
+        else:
+            mesh_rank_order = tuple(range(ep_size))
+
+        placement = (
+            json.loads(_read_uri_bytes(args.placement_json).decode("utf-8"))
+            if args.placement_json
             else None
         )
-        rec = _run_case(
-            mesh,
-            case,
-            ep_size=ep_size,
-            num_experts=num_experts,
-            topk=topk,
-            hidden_size=hidden_size,
-            slot_map=slot_map,
-            warmup=warmup,
-            steps=steps,
-            use_cpu_ref=use_cpu,
-            xprof_dir=xp_dir,
-            xprof_steps=args.xprof_steps,
+        placement_tag = (
+            os.path.splitext(os.path.basename(args.placement_json))[0]
+            if args.placement_json
+            else "base"
         )
-        results.append(rec)
+        replay_layers = [int(x) for x in args.layers.split(",") if x.strip()]
+        rows_floor = 0 if use_cpu else 1024
+        _log(
+            f"[init-replay] backend={backend} ep_size={ep_size} hidden={hidden_size} "
+            f"experts={num_experts} layers={replay_layers} placement={placement_tag} "
+            f"warmup={warmup} steps={steps} processes={jax.process_count()}"
+        )
+        for layer_idx in replay_layers:
+            xp_dir = xprof_root if xprof_root is not None else None
+            rec = _run_replay_layer(
+                mesh,
+                layer_idx=layer_idx,
+                counts_by_expert_layer=counts_by_expert[layer_idx],
+                placement=placement,
+                placement_tag=placement_tag,
+                ep_size=ep_size,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                mesh_rank_order=mesh_rank_order,
+                rows_per_sender_floor=rows_floor,
+                recv_cap_override=args.recv_cap,
+                warmup=warmup,
+                steps=steps,
+                use_cpu_ref=use_cpu,
+                xprof_dir=xp_dir,
+                xprof_steps=args.xprof_steps,
+            )
+            results.append(rec)
+    else:
+        slot_map = build_expert_to_slot_map(ep_size, num_experts, None)
+        cases = _build_default_cases(
+            uniform_rows=uniform_rows,
+            skew_rows=skew_rows,
+            skew_factors=skew_factors,
+            split_rows=split_rows,
+            include_split_skew=not args.skip_split_skew,
+        )
+        _log(
+            f"[init] backend={backend} ep_size={ep_size} hidden={hidden_size} "
+            f"experts={num_experts} topk={topk} cases={len(cases)} "
+            f"warmup={warmup} steps={steps} processes={jax.process_count()}"
+        )
+        for case in cases:
+            xp_dir = (
+                xprof_root
+                if (xprof_root is not None and case.rows_per_sender == skew_rows)
+                else None
+            )
+            rec = _run_case(
+                mesh,
+                case,
+                ep_size=ep_size,
+                num_experts=num_experts,
+                topk=topk,
+                hidden_size=hidden_size,
+                slot_map=slot_map,
+                warmup=warmup,
+                steps=steps,
+                use_cpu_ref=use_cpu,
+                xprof_dir=xp_dir,
+                xprof_steps=args.xprof_steps,
+            )
+            results.append(rec)
 
     if jax.process_index() == 0:
         out_path = os.path.join(args.out_dir, "ep_a2a_results.json")
