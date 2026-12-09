@@ -21,6 +21,8 @@ import os
 import struct
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 import vllm_torchtpu.compilation.tpu_compiler as tpu_compiler
 import vllm_torchtpu.envs as envs
@@ -396,11 +399,16 @@ def test_ergo_moe_placement_cpu_a2a_parity(
 
 
 def _write_safetensors(path, tensors: dict[str, torch.Tensor]) -> dict[str, list[int]]:
+    dtype_map = {
+        torch.bfloat16: "BF16",
+        torch.float32: "F32",
+        torch.uint8: "U8",
+    }
     header: dict[str, dict] = {}
     body = bytearray()
     for name, t in tensors.items():
-        raw = bytes(t.contiguous().view(torch.uint8).numpy())
-        dt = "BF16" if t.dtype == torch.bfloat16 else "U8"
+        raw = bytes(t.contiguous().view(torch.uint8).reshape(-1).numpy())
+        dt = dtype_map[t.dtype]
         lo = len(body)
         body.extend(raw)
         header[name] = {
@@ -711,8 +719,10 @@ def test_sharded_runai_scattered_row_reassembly(monkeypatch, tmp_path):
     torch.testing.assert_close(loaded["layers.1.attn.weight"], other)
 
 
-def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
+def _run_jax_shard_map_slot_map_case(use_mxfp4: bool, mode: str = "v1") -> None:
     ep, num_experts, t_shard, topk = 4, 16, 3, 4
+    replicated = mode == "v2_replica"
+    num_slots = 20 if replicated else num_experts
     devices = jax.devices("cpu")
     if len(devices) < ep:
         flags = [
@@ -733,7 +743,7 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
             ),
         )
         proc = subprocess.run(
-            [sys.executable, __file__, str(int(use_mxfp4))],
+            [sys.executable, __file__, str(int(use_mxfp4)), mode],
             env=env,
             capture_output=True,
             text=True,
@@ -746,14 +756,29 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
     from jax.sharding import PartitionSpec as P
 
     hidden, inter = 32, 32
-    e_local = num_experts // ep
+    e_local = num_slots // ep
     rng = torch.Generator().manual_seed(700 + int(use_mxfp4))
     x_all = (torch.randn(ep, t_shard, hidden, generator=rng) / 2).bfloat16()
     scores = torch.rand(ep, t_shard, num_experts, generator=rng)
     topk_vals, topk_ids = torch.topk(scores, topk, dim=-1)
     topk_weights = torch.softmax(topk_vals, dim=-1).bfloat16().float()
-    topk_ids[-1, -1] = -1
-    topk_weights[-1, -1] = 0.0
+    if replicated:
+        # Force hot expert 0 on every active route on rank 0, idle on ranks 1..3,
+        # exercising single-DP token+k parity splitting across both replicas.
+        topk_ids[0, :, 0] = 0
+        for t in range(t_shard):
+            seen = {0}
+            cand = 1
+            for k in range(1, topk):
+                while int(topk_ids[0, t, k].item()) in seen:
+                    topk_ids[0, t, k] = cand
+                    cand += 1
+                seen.add(int(topk_ids[0, t, k].item()))
+        topk_ids[1:] = -1
+        topk_weights[1:] = 0.0
+    else:
+        topk_ids[-1, -1] = -1
+        topk_weights[-1, -1] = 0.0
 
     expert_scale = (1.0 + 0.1 * torch.randn(num_experts, hidden, generator=rng)).float()
     if use_mxfp4:
@@ -794,17 +819,47 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
     ).reshape(ep, t_shard, hidden)
 
     mesh_order = (2, 0, 3, 1)
-    logical_slot = tuple(np.random.default_rng(88).permutation(num_experts).tolist())
-    placement = parse_ergo_ep_placement([list(logical_slot)])
-    # Arrange local experts per mesh device in LPT rank order for mesh_order[m].
-    perm_e = torch.tensor(
-        [g for ep_r in mesh_order for g in placement.rank_expert_order(0, ep, ep_r)],
-        dtype=torch.long,
-    )
-    slot_map = a2a_ops.build_expert_to_slot_map(
-        ep, num_experts, mesh_order, logical_expert_to_slot=logical_slot
-    )
-    assert len(slot_map) == num_experts
+    if replicated:
+        v2_payload = _make_v2_replica_payload(ep=ep, num_experts=num_experts, seed=42)
+        placement = parse_ergo_ep_placement(v2_payload)
+        slot_table = placement.slot_table_for_layer(1)
+        slot_rows = [
+            a2a_ops.build_expert_to_slot_map(
+                ep,
+                num_experts,
+                mesh_order,
+                logical_expert_to_slot=row,
+                num_slots=num_slots,
+            )
+            for row in slot_table
+        ]
+        slot_arr = jnp.asarray(slot_rows, dtype=jnp.int32)[None, :, :]
+        perm_e = torch.tensor(
+            [
+                g
+                for ep_r in mesh_order
+                for g in placement.rank_expert_order(1, ep, ep_r)
+            ],
+            dtype=torch.long,
+        )
+    else:
+        logical_slot = tuple(
+            np.random.default_rng(88).permutation(num_experts).tolist()
+        )
+        placement = parse_ergo_ep_placement([list(logical_slot)])
+        slot_map = a2a_ops.build_expert_to_slot_map(
+            ep, num_experts, mesh_order, logical_expert_to_slot=logical_slot
+        )
+        assert len(slot_map) == num_experts
+        slot_arr = jnp.asarray(slot_map, dtype=jnp.int32)[None, :]
+        perm_e = torch.tensor(
+            [
+                g
+                for ep_r in mesh_order
+                for g in placement.rank_expert_order(0, ep, ep_r)
+            ],
+            dtype=torch.long,
+        )
     mesh = Mesh(np.array(devices[:ep]), (a2a_ops.EP_AXIS_NAME,))
     sharding = NamedSharding(mesh, P(a2a_ops.EP_AXIS_NAME))
 
@@ -838,9 +893,7 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
     eos_j = to_sharded(expert_scale[perm_e], jnp.float32)
     rank_j = jax.device_put(jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1), sharding)
     slot_map_j = jax.device_put(
-        jnp.broadcast_to(
-            jnp.asarray(slot_map, dtype=jnp.int32)[None, :], (ep, num_experts)
-        ),
+        jnp.broadcast_to(slot_arr, (ep, *slot_arr.shape[1:])),
         sharding,
     )
     assert w1_j.addressable_shards[0].data.shape[0] == e_local
@@ -862,6 +915,7 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
                 topk_weights_float32=False,
                 expert_output_norm_eps=1e-6,
                 slot_map_override=a[-1],
+                num_slots=num_slots,
             )
         )(x_j, w1_j, w2_j, w1s_j, w2s_j, tw_j, ti_j, eos_j, rank_j, slot_map_j)
         actual_np = np.asarray(jax.device_get(actual_j), dtype=np.float32)
@@ -873,8 +927,463 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool) -> None:
 @pytest.mark.parametrize("use_mxfp4", [False, True], ids=["bf16", "mxfp4"])
 def test_jax_shard_map_slot_map_override_parity(use_mxfp4: bool):
     """Real JAX ``shard_map`` A2A with ``slot_map_override`` + permuted mesh."""
-    _run_jax_shard_map_slot_map_case(use_mxfp4)
+    _run_jax_shard_map_slot_map_case(use_mxfp4, mode="v1")
+
+
+@pytest.mark.parametrize("use_mxfp4", [False, True], ids=["bf16", "mxfp4"])
+def test_jax_shard_map_replica_parity(use_mxfp4: bool):
+    """Real JAX ``shard_map`` A2A with schema v2 2-copy replicas + permuted mesh."""
+    _run_jax_shard_map_slot_map_case(use_mxfp4, mode="v2_replica")
+
+
+def _make_v2_replica_payload(
+    *, ep: int, num_experts: int, seed: int
+) -> dict[str, object]:
+    """Build a 2-layer v2 table: layer 0 has e_local=base, layer 1 has base+1."""
+    rng = np.random.default_rng(seed)
+    base_e = num_experts // ep
+    p0 = rng.permutation(num_experts).tolist()
+    s2e_0 = [0] * num_experts
+    for g, s in enumerate(p0):
+        s2e_0[s] = g
+
+    # Layer 1: base LPT permutation + 1 replicated expert per rank from rank (r-1)%ep.
+    p1 = rng.permutation(num_experts).tolist()
+    s2e_base = [0] * num_experts
+    for g, s in enumerate(p1):
+        s2e_base[s] = g
+    rep_e_local = base_e + 1
+    num_slots_1 = ep * rep_e_local
+    s2e_1: list[int] = []
+    replicated_experts: list[int] = []
+    for r in range(ep):
+        base_rows = s2e_base[r * base_e : (r + 1) * base_e]
+        src_rank = (r - 1) % ep
+        extra_g = s2e_base[src_rank * base_e]
+        replicated_experts.append(extra_g)
+        s2e_1.extend([*base_rows, extra_g])
+
+    slots_by_g: list[list[int]] = [[] for _ in range(num_experts)]
+    for s, g in enumerate(s2e_1):
+        slots_by_g[g].append(s)
+    c0_1 = [slots_by_g[g][0] for g in range(num_experts)]
+    c1_1 = [
+        slots_by_g[g][1] if len(slots_by_g[g]) > 1 else slots_by_g[g][0]
+        for g in range(num_experts)
+    ]
+    return {
+        "schema_version": 2,
+        "ep_size": ep,
+        "num_moe_layers": 2,
+        "num_experts": num_experts,
+        "experts_per_rank_per_layer": [base_e, rep_e_local],
+        "num_slots_per_layer": [num_experts, num_slots_1],
+        "ep_rank_order_applied": False,
+        "expert_to_slot": [[p0, p0], [c0_1, c1_1]],
+        "slot_to_expert": [s2e_0, s2e_1],
+        "replicated_experts": replicated_experts,
+    }
+
+
+def test_parse_v2_replicas_validation():
+    """Validates schema v2 multi-copy tables and rejects intra-rank duplicates."""
+    payload = _make_v2_replica_payload(ep=4, num_experts=16, seed=11)
+    parsed = parse_ergo_ep_placement(payload)
+    assert parsed.num_moe_layers == 2
+    assert parsed.num_experts == 16
+    assert parsed.num_slots_for_layer(0) == 16
+    assert parsed.num_slots_for_layer(1) == 20
+    assert len(parsed.slot_table_for_layer(1)) == 2
+    for r in range(4):
+        order0 = parsed.rank_expert_order(0, 4, r)
+        order1 = parsed.rank_expert_order(1, 4, r)
+        assert len(order0) == 4 and len(set(order0)) == 4
+        assert len(order1) == 5 and len(set(order1)) == 5
+
+    # Intra-rank duplicate copy on rank 0 must fail.
+    bad_dup = json.loads(json.dumps(payload))
+    bad_dup["slot_to_expert"][1][4] = bad_dup["slot_to_expert"][1][0]
+    with pytest.raises(ValueError, match="duplicate expert copies"):
+        parse_ergo_ep_placement(bad_dup)
+
+    # Bad metadata mismatch must fail.
+    bad_meta = json.loads(json.dumps(payload))
+    bad_meta["num_slots_per_layer"][1] = 16
+    with pytest.raises(ValueError, match="num_slots_per_layer mismatch"):
+        parse_ergo_ep_placement(bad_meta)
+
+    # Unsupported schema_version must fail.
+    bad_sv = json.loads(json.dumps(payload))
+    bad_sv["schema_version"] = 3
+    with pytest.raises(ValueError, match="unsupported schema_version=3"):
+        parse_ergo_ep_placement(bad_sv)
+
+
+@pytest.mark.parametrize("quantization", [None, "mxfp4"], ids=["bf16", "mxfp4"])
+@torch.inference_mode()
+def test_ergo_moe_replicas_real_cpu_a2a_and_safetensors_load(
+    monkeypatch, tmp_path, quantization: str | None
+):
+    """End-to-end safetensors -> ``ErgoMoE.load_weights`` -> ``_cpu_ep_all_to_all``."""
+    from vllm.distributed import parallel_state
+
+    ep, num_experts, top_k = 4, 16, 4
+    cfg = _tiny_config(
+        hidden_size=32,
+        moe_intermediate_size=32,
+        shared_intermediate_size=24,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
+    )
+    tensors = _moe_ckpt(cfg, torch.bfloat16, seed=131, quantization=quantization)
+    payload = _make_v2_replica_payload(ep=ep, num_experts=num_experts, seed=42)
+    rep_expert = payload["replicated_experts"][0]  # type: ignore[index]
+    json_path = tmp_path / "replicas_v2.json"
+    json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    st_path = tmp_path / "moe_layer.safetensors"
+    _write_safetensors(
+        st_path, {f"layers.2.feed_forward.{k}": v for k, v in tensors.items()}
+    )
+
+    x_shards = [
+        torch.randn(
+            4, cfg.hidden_size, generator=torch.Generator().manual_seed(30 + r)
+        ).bfloat16()
+        for r in range(ep)
+    ]
+
+    def run_real_cpu_a2a(
+        placement_path: str, use_safetensors: bool
+    ) -> list[torch.Tensor]:
+        clear_ergo_ep_placement_cache()
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_PLACEMENT_PATH", placement_path)
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_ALL_TO_ALL", True)
+        moes = []
+        placement = load_ergo_ep_placement(placement_path) if placement_path else None
+        stacked_suffixes = (
+            ".up_proj",
+            ".down_proj",
+            ".up_proj_scale",
+            ".down_proj_scale",
+        )
+        for r in range(ep):
+            tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+            dp_group = SimpleNamespace(world_size=ep, rank_in_group=r)
+            monkeypatch.setattr(parallel_state, "_TP", tp_group)
+            monkeypatch.setattr(
+                moe_module, "get_tensor_model_parallel_world_size", lambda: 1
+            )
+            monkeypatch.setattr(moe_module, "get_tensor_model_parallel_rank", lambda: 0)
+            monkeypatch.setattr(moe_module, "get_dp_group", lambda dg=dp_group: dg)
+            monkeypatch.setattr(moe_module, "get_tp_group", lambda tg=tp_group: tg)
+            moe = _build(
+                moe_module.ErgoMoE,
+                torch.bfloat16,
+                cfg,
+                torch.bfloat16,
+                "layers.2.feed_forward",
+                use_ep=True,
+                quantization=quantization,
+                moe_layer_idx=1,
+            )
+            holder = torch.nn.Module()
+            holder.layer = torch.nn.Module()
+            holder.layer.feed_forward = moe
+            if use_safetensors and placement is not None:
+                order = placement.rank_expert_order(1, ep, r)
+                monkeypatch.setattr(
+                    model_loader_patches,
+                    "_stacked_expert_predicate",
+                    lambda name: name.endswith(stacked_suffixes),
+                )
+                monkeypatch.setattr(
+                    model_loader_patches,
+                    "_stacked_expert_row_order_predicate",
+                    lambda name, o=order: (
+                        o if name.endswith(stacked_suffixes) else None
+                    ),
+                )
+                monkeypatch.setattr(
+                    model_loader_patches, "_unused_weight_predicate", None
+                )
+                sliced = {
+                    k.removeprefix("layers.2.feed_forward."): v
+                    for k, v in model_loader_patches._iter_local_expert_rows(
+                        [str(st_path)], set(range(4))
+                    )
+                }
+                _load_moe(holder, sliced)
+            else:
+                _load_moe(holder, tensors)
+            moes.append(moe)
+
+        if placement_path:
+            for moe in moes:
+                assert moe.experts.up_proj.shape[0] == 5
+                assert moe.expert_output_norm.scale.shape[0] == 5
+                assert moe.experts.first_expert == moe.experts.ep_rank * 5
+
+        # Barrier-synchronized in-process exchange implementing dist.all_to_all_single
+        # so ErgoMoE._cpu_ep_all_to_all runs directly without duplicating A2A code.
+        tls = threading.local()
+        barrier = threading.Barrier(ep)
+        send_box: list[tuple[torch.Tensor, list[int]] | None] = [None] * ep
+        recv_counts_seen: list[torch.Tensor] = []
+
+        def fake_all_to_all_single(
+            output, input, output_split_sizes=None, input_split_sizes=None, group=None
+        ):
+            del group
+            r = tls.rank
+            splits = [1] * ep if input_split_sizes is None else list(input_split_sizes)
+            send_box[r] = (input.detach().clone(), splits)
+            barrier.wait()
+            chunks = []
+            for src in range(ep):
+                src_tensor, src_splits = send_box[src]  # type: ignore[misc]
+                off = sum(src_splits[:r])
+                cnt = src_splits[r]
+                if input_split_sizes is None:
+                    chunks.append(src_tensor[r : r + 1])
+                else:
+                    chunks.append(src_tensor[off : off + cnt])
+            out_cat = torch.cat(chunks, dim=0)
+            output.copy_(out_cat)
+            if input_split_sizes is not None and input.dtype == torch.int32:
+                recv_counts_seen.append(
+                    torch.bincount(output.long(), minlength=ep * 5)
+                    if placement_path
+                    else torch.empty(0)
+                )
+            barrier.wait()
+
+        from vllm_torchtpu.distributed import ep_mesh
+
+        monkeypatch.setattr(
+            ep_mesh, "get_ep_group", lambda: SimpleNamespace(cpu_group="mock")
+        )
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "all_to_all_single", fake_all_to_all_single)
+
+        def run_rank(r: int) -> torch.Tensor:
+            tls.rank = r
+            w, ids = moes[r].route(x_shards[r])
+            if placement_path and r == 0:
+                # Guarantee replicated expert runs on multiple (tok, k) parities.
+                ids[:, 0] = rep_expert
+                for t in range(ids.shape[0]):
+                    for k in range(1, ids.shape[1]):
+                        if int(ids[t, k].item()) == rep_expert:
+                            ids[t, k] = (rep_expert + k) % num_experts
+            if r == 0:
+                torch.manual_seed(0)
+            return moes[r]._cpu_ep_all_to_all(x_shards[r], w, ids)
+
+        # Keep inputs deterministic across both baseline and replica runs.
+        with ThreadPoolExecutor(max_workers=ep) as pool:
+            futs = [pool.submit(run_rank, r) for r in range(ep)]
+            outs = [f.result() for f in futs]
+
+        if placement_path:
+            # Verify both copies of rep_expert received routes.
+            slot_table = moes[0].experts.logical_expert_to_slot
+            assert slot_table is not None
+            c0, c1 = slot_table[0][rep_expert], slot_table[1][rep_expert]
+            assert c0 != c1
+            totals = sum(recv_counts_seen)
+            assert int(totals[c0].item()) > 0 and int(totals[c1].item()) > 0
+        return outs
+
+    # Run with exact forced rep_expert routing in both baseline and replica runs.
+    clear_ergo_ep_placement_cache()
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_PLACEMENT_PATH", str(json_path))
+    actual = run_real_cpu_a2a(str(json_path), use_safetensors=True)
+    # Build matching baseline with the same route override on r=0.
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_PLACEMENT_PATH", "")
+    clear_ergo_ep_placement_cache()
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_ALL_TO_ALL", True)
+    base_moes = []
+    for r in range(ep):
+        tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+        dp_group = SimpleNamespace(world_size=ep, rank_in_group=r)
+        monkeypatch.setattr(parallel_state, "_TP", tp_group)
+        monkeypatch.setattr(
+            moe_module, "get_tensor_model_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(moe_module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(moe_module, "get_dp_group", lambda dg=dp_group: dg)
+        monkeypatch.setattr(moe_module, "get_tp_group", lambda tg=tp_group: tg)
+        m = _build(
+            moe_module.ErgoMoE,
+            torch.bfloat16,
+            cfg,
+            torch.bfloat16,
+            "layers.2.feed_forward",
+            use_ep=True,
+            quantization=quantization,
+            moe_layer_idx=1,
+        )
+        h = torch.nn.Module()
+        h.layer = torch.nn.Module()
+        h.layer.feed_forward = m
+        _load_moe(h, tensors)
+        base_moes.append(m)
+
+    routes_0 = []
+    for r, m in enumerate(base_moes):
+        w, ids = m.route(x_shards[r])
+        if r == 0:
+            ids[:, 0] = rep_expert
+            for t in range(ids.shape[0]):
+                for k in range(1, ids.shape[1]):
+                    if int(ids[t, k].item()) == rep_expert:
+                        ids[t, k] = (rep_expert + k) % num_experts
+        routes_0.append((w, ids))
+    expected_full = moe_module.reference_compact_norm_moe(
+        torch.cat(x_shards, dim=0),
+        torch.cat([w for w, _ in routes_0], dim=0),
+        torch.cat([ids for _, ids in routes_0], dim=0),
+        tensors["up_proj"]
+        if quantization != "mxfp4"
+        else dequantize_mxfp4_packed(
+            tensors["up_proj"],
+            tensors["up_proj_scale"],
+            axis=-1,
+            out_dtype=torch.bfloat16,
+        ).transpose(1, 2),
+        tensors["down_proj"]
+        if quantization != "mxfp4"
+        else dequantize_mxfp4_packed(
+            tensors["down_proj"],
+            tensors["down_proj_scale"],
+            axis=-1,
+            out_dtype=torch.bfloat16,
+        ).transpose(1, 2),
+        0,
+        tensors["expert_output_norm.scale"],
+        cfg.rms_norm_eps,
+    ).reshape(ep, 4, cfg.hidden_size)
+    for r in range(ep):
+        torch.testing.assert_close(actual[r], expected_full[r], rtol=2e-2, atol=2**-4)
+
+
+def test_ergo_for_causal_lm_mixed_replica_shared_ops(monkeypatch, tmp_path):
+    """Mixed un-replicated + replicated MoE layers compile 2 distinct ``jax_op``s."""
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+
+    from tests.models.ergo.test_ergo import _EagerAttention
+
+    ep, num_experts, top_k = 4, 16, 4
+    cfg = _tiny_config(
+        hidden_size=16,
+        first_dense_intermediate_size=16,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
+        num_hidden_layers=4,
+        num_dense_blocks=1,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
+    )
+    v2 = _make_v2_replica_payload(ep=ep, num_experts=num_experts, seed=99)
+    # Extend 2 layers -> 3 layers: [e_local=4, e_local=5, e_local=4].
+    v2["num_moe_layers"] = 3
+    v2["experts_per_rank_per_layer"] = [4, 5, 4]
+    v2["num_slots_per_layer"] = [16, 20, 16]
+    v2["expert_to_slot"] = [
+        v2["expert_to_slot"][0],  # type: ignore[index]
+        v2["expert_to_slot"][1],  # type: ignore[index]
+        v2["expert_to_slot"][0],  # type: ignore[index]
+    ]
+    v2["slot_to_expert"] = [
+        v2["slot_to_expert"][0],  # type: ignore[index]
+        v2["slot_to_expert"][1],  # type: ignore[index]
+        v2["slot_to_expert"][0],  # type: ignore[index]
+    ]
+    json_path = tmp_path / "mixed_v2.json"
+    json_path.write_text(json.dumps(v2), encoding="utf-8")
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_PLACEMENT_PATH", str(json_path))
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_ALL_TO_ALL", True)
+
+    ep_rank = 1
+    tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+    dp_group = SimpleNamespace(world_size=ep, rank_in_group=ep_rank)
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(ergo_model, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(moe_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(moe_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(moe_module, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(moe_module, "get_tp_group", lambda: tp_group)
+
+    vllm_cfg = _vllm_config(
+        cfg,
+        dtype=torch.bfloat16,
+        parallel=dict(enable_expert_parallel=True, data_parallel_size=ep),
+    )
+    with (
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))),
+        patch.object(ergo_model, "Attention", _EagerAttention),
+        patch.object(moe_module, "prebuild_fp32_matmul_op", lambda: None),
+        patch.object(moe_module, "prebuild_fused_moe_kernel", lambda **_kw: None),
+    ):
+        lm = _build(ergo_model.ErgoForCausalLM, torch.bfloat16, vllm_config=vllm_cfg)
+
+    assert lm.model.layers[1].feed_forward.experts.up_proj.shape[0] == 4
+    assert lm.model.layers[2].feed_forward.experts.up_proj.shape[0] == 5
+    assert lm.model.layers[3].feed_forward.experts.up_proj.shape[0] == 4
+
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: ep})
+    built_ops = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del fn, mesh, output_partition_specs
+        built_ops.append((name, len(input_partition_specs)))
+
+        class _Op:
+            def register_fake(self, _f):
+                return None
+
+        return _Op()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: ep_rank)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 2, 1, 3))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    buf_shapes = []
+    for decoder_idx in (1, 2, 3):
+        exp = lm.model.layers[decoder_idx].feed_forward.experts
+        a2a_ops.prebuild_ergo_ep_all_to_all(
+            num_experts=exp.num_experts,
+            topk=exp.top_k,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=exp.topk_weights_float32,
+            expert_output_norm_eps=exp.norm_eps,
+            has_scales=exp.is_mxfp4,
+            device=torch.device("cpu"),
+            use_slot_map_input=True,
+            num_slots=exp.num_slots,
+            slot_map_copies=len(exp.logical_expert_to_slot),
+        )
+        buf = a2a_ops.build_slot_map_buffer(
+            exp.ep_size,
+            exp.num_experts,
+            exp.logical_expert_to_slot,
+            torch.device("cpu"),
+            num_slots=exp.num_slots,
+        )
+        buf_shapes.append(tuple(buf.shape))
+
+    # Layer 1 & 3 share num_slots=16; layer 2 uses num_slots=20.
+    assert len(built_ops) == 2
+    assert buf_shapes == [(1, 2, 16), (1, 2, 16), (1, 2, 16)]
 
 
 if __name__ == "__main__":
-    _run_jax_shard_map_slot_map_case(bool(int(sys.argv[1])))
+    _run_jax_shard_map_slot_map_case(
+        bool(int(sys.argv[1])), sys.argv[2] if len(sys.argv) > 2 else "v1"
+    )

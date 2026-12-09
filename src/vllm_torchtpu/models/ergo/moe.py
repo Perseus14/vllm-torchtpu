@@ -228,21 +228,27 @@ class ErgoRoutedExperts(nn.Module):
         owned = range(self.num_experts) if local_ids is None else sorted(local_ids)
         # fused_moe_func maps global to local ids by subtracting the first one.
         assert list(owned) == list(range(owned[0], owned[-1] + 1))
-        self.first_expert = owned[0]
-        local_experts = len(owned)
         placement = load_ergo_ep_placement()
         self.local_expert_order: tuple[int, ...] | None = None
-        self.logical_expert_to_slot: tuple[int, ...] | None = None
+        self.logical_expert_to_slot: tuple[tuple[int, ...], ...] | None = None
+        self.num_slots = self.num_experts
         if placement is not None and moe_layer_idx is not None:
             if placement.num_experts != self.num_experts:
                 raise ValueError(
                     f"Ergo EP placement expects num_experts={placement.num_experts}, "
                     f"got {self.num_experts}"
                 )
+            effective_rank = ep_rank if self.use_ep else 0
             self.local_expert_order = placement.rank_expert_order(
-                moe_layer_idx, ep_size, ep_rank if self.use_ep else 0
+                moe_layer_idx, ep_size, effective_rank
             )
-            self.logical_expert_to_slot = placement.expert_to_slot[moe_layer_idx]
+            self.logical_expert_to_slot = placement.slot_table_for_layer(moe_layer_idx)
+            self.num_slots = placement.num_slots_for_layer(moe_layer_idx)
+            local_experts = len(self.local_expert_order)
+            self.first_expert = effective_rank * local_experts
+        else:
+            local_experts = len(owned)
+            self.first_expert = owned[0]
         hidden, inter = config.hidden_size, config.moe_intermediate_size
         if self.is_mxfp4:
             if hidden % MXFP4_BLOCK_SIZE or inter % MXFP4_BLOCK_SIZE:
@@ -364,6 +370,11 @@ class ErgoRoutedExperts(nn.Module):
                 ]
             )
         if self.use_ep and envs.VLLM_TPU_ERGO_EP_ALL_TO_ALL:
+            slot_copies = (
+                len(self.logical_expert_to_slot)
+                if self.logical_expert_to_slot is not None
+                else 1
+            )
             built = prebuild_ergo_ep_all_to_all(
                 num_experts=self.num_experts,
                 topk=self.top_k,
@@ -374,15 +385,23 @@ class ErgoRoutedExperts(nn.Module):
                 has_scales=self.is_mxfp4,
                 device=self.up_proj.device,
                 use_slot_map_input=self.logical_expert_to_slot is not None,
+                num_slots=self.num_slots,
+                slot_map_copies=slot_copies,
             )
             if built is not None:
                 self._ep_a2a_op, self._ep_a2a_rank = built
                 if self.logical_expert_to_slot is not None:
+                    slot_arg = (
+                        self.logical_expert_to_slot[0]
+                        if len(self.logical_expert_to_slot) == 1
+                        else self.logical_expert_to_slot
+                    )
                     self._ep_a2a_slot_map = build_slot_map_buffer(
                         self.ep_size,
                         self.num_experts,
-                        self.logical_expert_to_slot,
+                        slot_arg,
                         self.up_proj.device,
+                        num_slots=self.num_slots,
                     )
 
     def forward(
@@ -560,12 +579,28 @@ def _dp_ring_process_group(
 
 
 def _remap_expert_ids(ids: torch.Tensor, slot_map: torch.Tensor | None) -> torch.Tensor:
-    """Map global expert ids to logical slot ids, preserving negative padding."""
+    """Map global expert ids to logical slot ids, preserving negative padding.
+
+    ``slot_map`` has shape ``[num_experts]`` or ``[num_copies, num_experts]``.
+    When ``num_copies > 1``, routes select copy ``((tok + k) % num_copies)``.
+    """
     if slot_map is None:
         return ids
-    n = slot_map.shape[0]
+    if slot_map.ndim == 1 or slot_map.shape[0] == 1:
+        flat_map = slot_map.reshape(-1)
+        n = flat_map.shape[0]
+        valid = (ids >= 0) & (ids < n)
+        remapped = flat_map[ids.clamp(0, n - 1).long()].to(ids.dtype)
+        return torch.where(valid, remapped, ids)
+    num_copies, n = slot_map.shape
+    t_tokens, topk = ids.shape
+    tok_idx = torch.arange(t_tokens, device=ids.device, dtype=torch.long)[:, None]
+    k_idx = torch.arange(topk, device=ids.device, dtype=torch.long)[None, :]
+    parity = (
+        ((tok_idx + k_idx) & 1) if num_copies == 2 else ((tok_idx + k_idx) % num_copies)
+    )
     valid = (ids >= 0) & (ids < n)
-    remapped = slot_map[ids.clamp(0, n - 1).long()].to(ids.dtype)
+    remapped = slot_map[parity, ids.clamp(0, n - 1).long()].to(ids.dtype)
     return torch.where(valid, remapped, ids)
 
 
@@ -807,16 +842,17 @@ class ErgoMoE(nn.Module):
                 "EP cpu_group or test exchange hook"
             )
         ep_size = self.ep_size
-        e_local = self.experts.num_experts // ep_size
+        num_slots = self.experts.num_slots
+        e_local = self.experts.up_proj.shape[0]
         t_shard, hidden = x_shard.shape
         n_routes = t_shard * self.top_k
 
         flat_ids = ids.long().reshape(-1)
-        valid = (flat_ids >= 0) & (flat_ids < self.experts.num_experts)
+        valid = (flat_ids >= 0) & (flat_ids < num_slots)
         dst_rank = torch.where(
             valid,
             torch.div(
-                flat_ids.clamp(0, self.experts.num_experts - 1),
+                flat_ids.clamp(0, num_slots - 1),
                 e_local,
                 rounding_mode="floor",
             ),

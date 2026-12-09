@@ -77,6 +77,8 @@ def build_expert_to_slot_map(
     num_experts: int,
     mesh_rank_order: tuple[int, ...] | None,
     logical_expert_to_slot: Sequence[int] | None = None,
+    *,
+    num_slots: int | None = None,
 ) -> tuple[int, ...]:
     """Map global expert id ``g`` to ``mesh_idx * e_local + local_e``.
 
@@ -86,23 +88,42 @@ def build_expert_to_slot_map(
     ``s = logical_expert_to_slot[g]`` (with rank ``s // e_local`` and local
     slot ``s % e_local``), then composes with ``mesh_rank_order``.
     """
-    if ep_size <= 0 or num_experts <= 0 or num_experts % ep_size != 0:
+    effective_slots = num_experts if num_slots is None else num_slots
+    if (
+        ep_size <= 0
+        or num_experts <= 0
+        or effective_slots < num_experts
+        or effective_slots % ep_size != 0
+    ):
         raise ValueError(
-            f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size})"
+            f"num_slots ({effective_slots}) must be >= num_experts ({num_experts}) "
+            f"and divisible by ep_size ({ep_size})"
         )
-    e_local = num_experts // ep_size
+    e_local = effective_slots // ep_size
     order = tuple(range(ep_size)) if mesh_rank_order is None else tuple(mesh_rank_order)
     if tuple(sorted(order)) != tuple(range(ep_size)):
         raise ValueError(f"EP rank order must permute range({ep_size}); got {order}")
     if logical_expert_to_slot is None:
+        if effective_slots != num_experts:
+            raise ValueError(
+                "num_slots != num_experts requires explicit logical_expert_to_slot"
+            )
         logical_slots = tuple(range(num_experts))
     else:
         logical_slots = tuple(int(s) for s in logical_expert_to_slot)
-        if len(logical_slots) != num_experts or sorted(logical_slots) != list(
-            range(num_experts)
-        ):
+        if len(logical_slots) != num_experts:
             raise ValueError(
-                f"logical_expert_to_slot must permute range({num_experts})"
+                f"logical_expert_to_slot length ({len(logical_slots)}) "
+                f"must equal {num_experts}"
+            )
+        if num_slots is None:
+            if sorted(logical_slots) != list(range(num_experts)):
+                raise ValueError(
+                    f"logical_expert_to_slot must permute range({num_experts})"
+                )
+        elif any(not (0 <= s < effective_slots) for s in logical_slots):
+            raise ValueError(
+                f"logical_expert_to_slot entries must be in [0, {effective_slots})"
             )
     ep_to_mesh = [0] * ep_size
     for mesh_idx, ep_r in enumerate(order):
@@ -119,16 +140,33 @@ def compute_a2a_routing_tables(
     num_experts: int,
     axis_name: str,
     *,
+    num_slots: int | None = None,
+    topk: int | None = None,
     me: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sort local routes by destination slot and gather global send/recv tables."""
+    effective_slots = num_experts if num_slots is None else num_slots
     flat_ids = topk_ids.reshape(-1)
     n_routes = flat_ids.shape[0]
     valid_flat = (flat_ids >= 0) & (flat_ids < num_experts)
     clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
-    flat_slots = jnp.where(valid_flat, slot_map[clipped_ids], num_experts)
+    if slot_map.ndim == 2 and slot_map.shape[0] > 1:
+        num_copies = slot_map.shape[0]
+        k_eff = topk_ids.shape[1] if topk is None else topk
+        route_idx = jnp.arange(n_routes, dtype=jnp.int32)
+        parity = (
+            ((route_idx // k_eff) + (route_idx % k_eff)) & 1
+            if num_copies == 2
+            else ((route_idx // k_eff) + (route_idx % k_eff)) % num_copies
+        )
+        flat_slots = jnp.where(
+            valid_flat, slot_map[parity, clipped_ids], effective_slots
+        )
+    else:
+        slot_1d = slot_map.reshape((num_experts,))
+        flat_slots = jnp.where(valid_flat, slot_1d[clipped_ids], effective_slots)
     slot_counts = (
-        flat_slots[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+        flat_slots[:, None] == jnp.arange(effective_slots, dtype=jnp.int32)[None, :]
     ).sum(axis=0, dtype=jnp.int32)
 
     # Use 2D ragged_all_to_all instead of all_gather so ep_counts always lowers
@@ -138,7 +176,7 @@ def compute_a2a_routing_tables(
     ones = jnp.ones((ep_size,), dtype=jnp.int32)
     all_counts = lax.ragged_all_to_all(
         slot_counts[None, :],
-        jnp.empty((ep_size, num_experts), dtype=jnp.int32),
+        jnp.empty((ep_size, effective_slots), dtype=jnp.int32),
         jnp.zeros((ep_size,), dtype=jnp.int32),
         ones,
         jnp.full((ep_size,), rank_idx, dtype=jnp.int32),
@@ -150,7 +188,7 @@ def compute_a2a_routing_tables(
     inv_perm = jnp.empty_like(perm).at[perm].set(jnp.arange(n_routes, dtype=jnp.int32))
     all_send_offsets = jnp.cumsum(all_counts, axis=1, dtype=jnp.int32) - all_counts
 
-    e_local = num_experts // ep_size
+    e_local = effective_slots // ep_size
     counts_by_dst_e_src = jnp.transpose(
         all_counts.reshape((ep_size, ep_size, e_local)), (1, 2, 0)
     )
@@ -659,6 +697,7 @@ def ergo_ep_all_to_all_local(
     expert_output_norm_eps: float,
     axis_name: str = EP_AXIS_NAME,
     slot_map_override: jax.Array | None = None,
+    num_slots: int | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -666,11 +705,12 @@ def ergo_ep_all_to_all_local(
             f"Ergo EP all-to-all supports relu2_no_mul only, got {activation!r}"
         )
     t_shard, hidden_size = x_shard.shape
-    e_local = num_experts // ep_size
+    effective_slots = num_experts if num_slots is None else num_slots
+    e_local = effective_slots // ep_size
     n_routes = t_shard * topk
     me = rank[0, 0]
     slot_map = (
-        slot_map_override.reshape((num_experts,))
+        slot_map_override.reshape((-1, num_experts))
         if slot_map_override is not None
         else jnp.asarray(expert_to_slot, dtype=jnp.int32)
     )
@@ -683,24 +723,31 @@ def ergo_ep_all_to_all_local(
         all_send_offsets,
         dst_offsets_by_dst_e_src,
     ) = compute_a2a_routing_tables(
-        topk_ids, slot_map, ep_size, num_experts, axis_name, me=me
+        topk_ids,
+        slot_map,
+        ep_size,
+        num_experts,
+        axis_name,
+        num_slots=effective_slots,
+        topk=topk,
+        me=me,
     )
 
     input_offsets_1 = lax.dynamic_slice(
-        all_send_offsets, (me, 0), (1, num_experts)
-    ).reshape((num_experts,))
-    send_sizes_1 = lax.dynamic_slice(all_counts, (me, 0), (1, num_experts)).reshape(
-        (num_experts,)
+        all_send_offsets, (me, 0), (1, effective_slots)
+    ).reshape((effective_slots,))
+    send_sizes_1 = lax.dynamic_slice(all_counts, (me, 0), (1, effective_slots)).reshape(
+        (effective_slots,)
     )
     output_offsets_1 = lax.dynamic_slice(
         dst_offsets_by_dst_e_src, (0, 0, me), (ep_size, e_local, 1)
-    ).reshape((num_experts,))
+    ).reshape((effective_slots,))
     recv_sizes_1 = lax.dynamic_slice(
         all_counts, (0, me * e_local), (ep_size, e_local)
-    ).reshape((num_experts,))
+    ).reshape((effective_slots,))
 
-    # Distinct top-k experts per token bound any rank's received rows to
-    # global_tokens * min(topk, e_local) without dropping tokens.
+    # Distinct top-k experts per token (and at most one copy per rank) bound any
+    # rank's received rows to global_tokens * min(topk, e_local) without dropping.
     full_recv_capacity = ep_size * t_shard * min(topk, e_local)
     split_dispatch = (
         full_recv_capacity > _PREFIX_TILE_M
@@ -729,11 +776,11 @@ def ergo_ep_all_to_all_local(
     input_offsets_2 = (
         lax.dynamic_slice(dst_offsets_by_dst_e_src, (me, 0, 0), (1, e_local, ep_size))
         .reshape((e_local, ep_size))
-        .T.reshape((num_experts,))
+        .T.reshape((effective_slots,))
     )
     output_offsets_2 = lax.dynamic_slice(
         all_send_offsets, (0, me * e_local), (ep_size, e_local)
-    ).reshape((num_experts,))
+    ).reshape((effective_slots,))
 
     def run_tier(_unused: None = None, *, tier_cap: int) -> jax.Array:
         recv_buf = lax.ragged_all_to_all(
@@ -833,6 +880,7 @@ def ergo_ep_all_to_all(
     expert_output_norm_eps: float,
     axis_name: str = EP_AXIS_NAME,
     slot_map_override: jax.Array | None = None,
+    num_slots: int | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -848,6 +896,7 @@ def ergo_ep_all_to_all(
         topk_weights_float32=topk_weights_float32,
         expert_output_norm_eps=expert_output_norm_eps,
         axis_name=axis_name,
+        num_slots=num_slots,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -923,10 +972,15 @@ def _build_ergo_ep_a2a_op(
     expert_output_norm_eps: float,
     has_scales: bool,
     use_slot_map_input: bool = False,
+    num_slots: int | None = None,
+    slot_map_copies: int = 1,
 ) -> Callable[..., torch.Tensor]:
+    effective_slots = num_experts if num_slots is None else num_slots
+    copies_key = slot_map_copies if use_slot_map_input else 0
     key = (
         ep_size,
         num_experts,
+        effective_slots,
         topk,
         activation,
         expert_to_slot,
@@ -935,6 +989,7 @@ def _build_ergo_ep_a2a_op(
         expert_output_norm_eps,
         has_scales,
         use_slot_map_input,
+        copies_key,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -951,6 +1006,7 @@ def _build_ergo_ep_a2a_op(
         rhs_quant_dtype=rhs_quant_dtype,
         topk_weights_float32=topk_weights_float32,
         expert_output_norm_eps=expert_output_norm_eps,
+        num_slots=effective_slots,
     )
 
     def run_bf16(
@@ -1080,15 +1136,33 @@ def get_rank_buffer(mesh_index: int, device: torch.device) -> torch.Tensor:
 def build_slot_map_buffer(
     ep_size: int,
     num_experts: int,
-    logical_expert_to_slot: Sequence[int],
+    logical_expert_to_slot: Sequence[int] | Sequence[Sequence[int]],
     device: torch.device,
+    *,
+    num_slots: int | None = None,
 ) -> torch.Tensor:
-    """Build a ``(1, num_experts)`` int32 tensor mapping global id -> mesh slot."""
+    """Build ``(1, num_experts)`` or ``(1, num_copies, num_experts)`` slot map."""
+    order = ep_rank_order()
+    if logical_expert_to_slot and isinstance(logical_expert_to_slot[0], Sequence):
+        rows = [
+            list(
+                build_expert_to_slot_map(
+                    ep_size,
+                    num_experts,
+                    order,
+                    cast(Sequence[int], row),
+                    num_slots=num_slots,
+                )
+            )
+            for row in logical_expert_to_slot
+        ]
+        return torch.tensor([rows], dtype=torch.int32, device=device)
     slot_map = build_expert_to_slot_map(
         ep_size,
         num_experts,
-        ep_rank_order(),
-        logical_expert_to_slot=logical_expert_to_slot,
+        order,
+        cast(Sequence[int], logical_expert_to_slot),
+        num_slots=num_slots,
     )
     return torch.tensor([list(slot_map)], dtype=torch.int32, device=device)
 
@@ -1104,6 +1178,8 @@ def prebuild_ergo_ep_all_to_all(
     has_scales: bool,
     device: torch.device,
     use_slot_map_input: bool = False,
+    num_slots: int | None = None,
+    slot_map_copies: int = 1,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1114,6 +1190,7 @@ def prebuild_ergo_ep_all_to_all(
     assert mesh_index is not None
     order = ep_rank_order()
     expert_to_slot = build_expert_to_slot_map(ep_size, num_experts, order)
+    effective_slots = num_experts if num_slots is None else num_slots
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -1126,13 +1203,16 @@ def prebuild_ergo_ep_all_to_all(
         expert_output_norm_eps=expert_output_norm_eps,
         has_scales=has_scales,
         use_slot_map_input=use_slot_map_input,
+        num_slots=effective_slots,
+        slot_map_copies=slot_map_copies,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
-        "Ergo EP all-to-all armed | ep=%d | experts=%d | topk=%d | mxfp4=%s"
-        " | slot_map=%s",
+        "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
+        " | mxfp4=%s | slot_map=%s",
         ep_size,
         num_experts,
+        effective_slots,
         topk,
         has_scales,
         use_slot_map_input,
