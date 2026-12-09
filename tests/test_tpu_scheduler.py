@@ -425,9 +425,6 @@ def test_cadence_prefill_splits_budget_and_restores_threshold(
         waiting=[_req(f"w{i}") for i in range(num_waiting)],
         num_spec_tokens=7,
     )
-    # Even if dp_running_reqs_bounds would hold at a decode bucket boundary,
-    # cadence prefill alignment does not block admission on cadence ticks.
-    _report_dp_bounds(scheduler, max(0, len(running) - 1), len(running))
     scheduler.scheduler_config.long_prefill_token_threshold = user_thresh
     seen = {}
 
@@ -451,6 +448,75 @@ def test_cadence_prefill_splits_budget_and_restores_threshold(
     ):
         scheduler.schedule(throttle_prefills=False)
     assert scheduler.scheduler_config.long_prefill_token_threshold == user_thresh
+
+
+def test_cadence_prefill_respects_bucket_admission_cap(monkeypatch):
+    """Cadence packing clamps admissions at the DP decode-bucket cap."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_CADENCE_PREFILL", True)
+    # 1) Full at c=16 edge (K=7 -> 8 tok/req, bkt=32 -> cap=4): holds overflow.
+    held = _make_scheduler(
+        running=[
+            SimpleNamespace(request_id=f"d{i}", is_prefill_chunk=False)
+            for i in range(4)
+        ],
+        waiting=[_req(f"w{i}") for i in range(4)],
+        compile_sizes=(16, 32, 64, 128, 256),
+        num_spec_tokens=7,
+    )
+    _report_dp_bounds(held, 3, 4)
+    seen = {}
+
+    def capture(sched):
+        def _fn(*args, **kwargs):
+            seen["max_num_active_reqs"] = sched.max_num_active_reqs
+            seen["threshold"] = sched.scheduler_config.long_prefill_token_threshold
+            return object()
+
+        return _fn
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture(held)):
+        held.schedule(throttle_prefills=False)
+    assert seen["max_num_active_reqs"] == 4
+    assert seen["threshold"] == 0
+    assert held._bucket_held_req_id == "w0"
+    assert held._bucket_hold_steps == 1
+
+    # Throttled steps advance hold counter; anti-starvation releases at limit.
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture(held)):
+        for _ in range(_MAX_BUCKET_HOLD_STEPS - 2):
+            held.schedule(throttle_prefills=True)
+        held.schedule(throttle_prefills=False)
+    assert seen["max_num_active_reqs"] == 32
+
+    # 2) Partial room at c=32 edge (bkt=64 -> cap=8, running=6 -> slot_room=2):
+    # cadence splits remaining budget across only the 2 seats that fit the bucket.
+    partial = _make_scheduler(
+        running=[
+            SimpleNamespace(request_id=f"d{i}", is_prefill_chunk=False)
+            for i in range(6)
+        ],
+        waiting=[_req(f"w{i}") for i in range(4)],
+        compile_sizes=(16, 32, 64, 128, 256),
+        num_spec_tokens=7,
+    )
+    _report_dp_bounds(partial, 5, 8)
+
+    def admit_up_to_cap(*args, **kwargs):
+        seen["max_num_active_reqs"] = partial.max_num_active_reqs
+        seen["threshold"] = partial.scheduler_config.long_prefill_token_threshold
+        while len(partial.running) < partial.max_num_active_reqs and partial.waiting:
+            partial.running.append(partial.waiting.pop(0))
+        return object()
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=admit_up_to_cap):
+        partial.schedule(throttle_prefills=False)
+    assert seen["max_num_active_reqs"] == 8
+    # avail = 1024 - 6*8 = 976; 2 remaining seats -> 976 // 2 = 488.
+    assert seen["threshold"] == 488
+    assert len(partial.running) == 8
+    assert [r.request_id for r in partial.waiting] == ["w2", "w3"]
+    assert partial._bucket_held_req_id == "w2"
+    assert partial._drain_prefill is False
 
 
 def _build_real_dp_scheduler(

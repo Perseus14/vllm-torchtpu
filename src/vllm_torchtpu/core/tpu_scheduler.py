@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from bisect import bisect_left
+from collections.abc import Callable
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -202,13 +203,42 @@ class TpuDpScheduler(AsyncScheduler):
             return None
         return max(1, avail_budget // total_prefill_reqs)
 
-    def _schedule_cadence_aligned(self, throttle_prefills: bool) -> SchedulerOutput:
-        """Admit new prefills only on synchronized cadence steps without decode-hold."""
-        self._drain_prefill = False
-        self._clear_bucket_hold()
-        if throttle_prefills:
-            return self._schedule_paused_new()
+    def _schedule_unthrottled(self) -> SchedulerOutput:
+        return super().schedule(False)
 
+    def _run_with_bucket_cap(
+        self, schedule_fn: Callable[[], SchedulerOutput]
+    ) -> SchedulerOutput:
+        """Clamp active requests via DP bucket cap and update hold state."""
+        cap = self._bucket_admission_cap()
+        if cap is None:
+            self._clear_bucket_hold()
+            return schedule_fn()
+
+        prev_max_active = self.max_num_active_reqs
+        effective_cap = min(prev_max_active, cap)
+        self.max_num_active_reqs = effective_cap
+        try:
+            output = schedule_fn()
+        finally:
+            self.max_num_active_reqs = prev_max_active
+
+        if (
+            effective_cap < prev_max_active
+            and self._has_pending_waiting()
+            and self._num_active_reqs() >= effective_cap
+        ):
+            head_key = self._waiting_head_key()
+            if head_key != self._bucket_held_req_id:
+                self._bucket_held_req_id = head_key
+                self._bucket_hold_steps = 1
+            self._drain_prefill = False
+        else:
+            self._clear_bucket_hold()
+        return output
+
+    def _schedule_cadence_unthrottled(self) -> SchedulerOutput:
+        """Run one cadence step with budget split across admissible new prefills."""
         chunk_cap = self._cadence_chunk_cap()
         if chunk_cap is None:
             return super().schedule(False)
@@ -226,11 +256,18 @@ class TpuDpScheduler(AsyncScheduler):
         finally:
             sched_cfg.long_prefill_token_threshold = prev_threshold
 
+    def _schedule_cadence_aligned(self, throttle_prefills: bool) -> SchedulerOutput:
+        """Admit new prefills only on synchronized cadence steps without decode-hold."""
+        self._drain_prefill = False
+        if throttle_prefills:
+            return self._schedule_paused_new()
+        return self._run_with_bucket_cap(self._schedule_cadence_unthrottled)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.prefill_capacity_bound = True
+        self._advance_bucket_hold()
         if envs.TPU_DP_SCHED_CADENCE_PREFILL:
             return self._schedule_cadence_aligned(throttle_prefills)
-        self._advance_bucket_hold()
         if not throttle_prefills:
             # Open window for draining accumulated prefills.
             self._drain_prefill = True
@@ -239,30 +276,4 @@ class TpuDpScheduler(AsyncScheduler):
             self._drain_prefill = False
         if not self._drain_prefill:
             return self._schedule_paused_new()
-
-        cap = self._bucket_admission_cap()
-        if cap is None:
-            self._clear_bucket_hold()
-            return super().schedule(False)
-
-        prev_max_active = self.max_num_active_reqs
-        effective_cap = min(prev_max_active, cap)
-        self.max_num_active_reqs = effective_cap
-        try:
-            output = super().schedule(False)
-        finally:
-            self.max_num_active_reqs = prev_max_active
-
-        if (
-            effective_cap < prev_max_active
-            and self._has_pending_waiting()
-            and self._num_active_reqs() >= effective_cap
-        ):
-            head_key = self._waiting_head_key()
-            if head_key != self._bucket_held_req_id:
-                self._bucket_held_req_id = head_key
-                self._bucket_hold_steps = 1
-            self._drain_prefill = False
-        else:
-            self._clear_bucket_hold()
-        return output
+        return self._run_with_bucket_cap(self._schedule_unthrottled)
