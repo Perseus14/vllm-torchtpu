@@ -1000,6 +1000,9 @@ class TPUModelRunner(GPUModelRunner):
         # DP-wide (min, max) active request count reported to TpuDpScheduler,
         # or None when DP lockstep coordination did not run.
         self._dp_step_running_reqs_bounds: tuple[int, int] | None = None
+        # DP-wide (all_have_prefill, max_wait_steps, any_decode_dp) barrier
+        # state reported to TpuDpScheduler when TPU_DP_SCHED_PREFILL_BARRIER=1.
+        self._dp_step_prefill_sync: tuple[bool, int, bool] | None = None
         self._dp_dummy_active = False
         self._dp_step_mk_pre_decision: tuple[bool, int | str] | None = None
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
@@ -4338,11 +4341,15 @@ class TPUModelRunner(GPUModelRunner):
         local_prompt_logprob_rows: int = 0,
         local_running_reqs: int = 0,
         local_mk_scheduler_output: Any = None,
+        local_has_prefill: int = 0,
+        local_prefill_wait_steps: int = 0,
+        local_has_decode: int = 0,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
         self._dp_step_running_reqs_bounds = None
+        self._dp_step_prefill_sync = None
         self._dp_step_mk_pre_decision = None
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
@@ -4378,6 +4385,9 @@ class TPUModelRunner(GPUModelRunner):
                 -running_reqs,
                 int(not mk_active),
                 int(mk_vote),
+                -int(bool(local_has_prefill)),
+                int(local_prefill_wait_steps),
+                int(bool(local_has_decode)),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4394,6 +4404,12 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
         self._dp_step_running_reqs_bounds = (-int(t[8].item()), int(t[7].item()))
+        if envs.TPU_DP_SCHED_PREFILL_BARRIER:
+            self._dp_step_prefill_sync = (
+                -int(t[11].item()) == 1,
+                int(t[12].item()),
+                bool(t[13].item()),
+            )
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
@@ -4590,6 +4606,11 @@ class TPUModelRunner(GPUModelRunner):
         local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
             scheduler_output
         )
+        dp_prefill_state = (
+            getattr(scheduler_output, "dp_prefill_state", (0, 0, 0))
+            if envs.TPU_DP_SCHED_PREFILL_BARRIER
+            else (0, 0, 0)
+        )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
             local_num_chunks,
@@ -4601,6 +4622,9 @@ class TPUModelRunner(GPUModelRunner):
             ),
             local_running_reqs=len(self.requests),
             local_mk_scheduler_output=scheduler_output,
+            local_has_prefill=int(dp_prefill_state[0]),
+            local_prefill_wait_steps=int(dp_prefill_state[1]),
+            local_has_decode=int(dp_prefill_state[2]),
         )
         try:
             self._dp_step_num_chunks = target_num_chunks
@@ -6556,6 +6580,10 @@ class TPUModelRunner(GPUModelRunner):
             # pyrefly: ignore[missing-attribute]
             model_runner_output.dp_running_reqs_bounds = getattr(
                 self, "_dp_step_running_reqs_bounds", None
+            )
+            # pyrefly: ignore[missing-attribute]
+            model_runner_output.dp_prefill_sync = getattr(
+                self, "_dp_step_prefill_sync", None
             )
 
             async_output = AsyncTPUModelRunnerOutput(

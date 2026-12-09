@@ -93,6 +93,8 @@ if TYPE_CHECKING:
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
     TPU_DP_SCHED_CADENCE_PREFILL: bool = False
+    TPU_DP_SCHED_PREFILL_BARRIER: bool = False
+    TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS: int = 64
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
     MIXED_NUM_QUERIES_PER_BLOCK: int | None = None
@@ -833,6 +835,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Align prefill starts onto synchronized DP cadence steps and allow
     # multi-prompt starts per cadence window in TpuDpScheduler.
     "TPU_DP_SCHED_CADENCE_PREFILL": env_bool("TPU_DP_SCHED_CADENCE_PREFILL"),
+    # Synchronize prefill steps across all DP ranks via a step-level DP barrier
+    # on _dp_coordinated_step (holds local prefills until all ranks have
+    # prefill work, no rank decodes, or MAX_WAIT_STEPS elapses).
+    "TPU_DP_SCHED_PREFILL_BARRIER": env_bool("TPU_DP_SCHED_PREFILL_BARRIER"),
+    "TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS": lambda: max(
+        0, int(os.getenv("TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS", "64"))
+    ),
     # Tile size for MLA transpose pipeline.
     "MLA_XPOSE_N_TILE_SIZE": lambda: int(os.getenv("MLA_XPOSE_N_TILE_SIZE", "160")),
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),

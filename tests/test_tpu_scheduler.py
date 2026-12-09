@@ -708,3 +708,232 @@ def test_cadence_prefill_admits_even_with_leftover_running_prefill(monkeypatch):
     admitted2, out2 = _step_real_scheduler(sched, throttle_prefills=False)
     assert admitted2 == ["queued_0", "queued_1"]
     assert set(out2.num_scheduled_tokens) == {"inflight_long", "queued_0", "queued_1"}
+
+
+def _step_dp4_barrier(ranks: list[tuple[TpuDpScheduler, object]]) -> list[tuple]:
+    """Run one DP4 lockstep barrier round across all 4 schedulers."""
+    outs = [sched.schedule(throttle_prefills=True) for sched, _ in ranks]
+    states = [out.dp_prefill_state for out in outs]
+    # Simulate int64 MAX all_reduce: (-all_pf, max_wait, any_decode).
+    reduced = (
+        all(bool(s[0]) for s in states),
+        max(int(s[1]) for s in states),
+        any(bool(s[2]) for s in states),
+    )
+    results = []
+    for (sched, _), out in zip(ranks, outs):
+        admitted = [r.req_id for r in out.scheduled_new_reqs]
+        req_ids = list(out.num_scheduled_tokens.keys())
+        runner_out = ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[
+                [] if sched.requests[rid].is_prefill_chunk else [42] for rid in req_ids
+            ],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None for _ in req_ids],
+        )
+        # pyrefly: ignore[missing-attribute]
+        runner_out.dp_prefill_sync = reduced
+        sched.update_from_output(out, runner_out)
+        results.append((admitted, out, reduced))
+    return results
+
+
+def test_prefill_barrier_default_off_and_compile_ignored():
+    """Barrier flags default off, ignore compile cache, and keep legacy path."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    assert envs.TPU_DP_SCHED_PREFILL_BARRIER is False
+    assert envs.TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS == 64
+    assert "TPU_DP_SCHED_PREFILL_BARRIER" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        "TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS"
+        in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+
+    scheduler = _make_scheduler(waiting=[object()])
+    expected = SimpleNamespace(total_num_scheduled_tokens=16)
+    with patch.object(AsyncScheduler, "schedule", return_value=expected) as schedule:
+        out = scheduler.schedule(throttle_prefills=False)
+    assert out is expected
+    schedule.assert_called_once_with(False)
+    assert not hasattr(out, "dp_prefill_state")
+
+
+def test_prefill_barrier_dp4_hold_open_wait_reset_and_async_dspark(monkeypatch):
+    """Barrier holds prefill chunks & waiting until all-prefill/no-decode/W_max."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER", True)
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS", 3)
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=2048
+    )
+    ranks = [_build_real_dp_scheduler(model_config) for _ in range(4)]
+
+    # 1) When no rank is decoding, a lone rank runs back-to-back prefill chunks.
+    ranks[0][0].add_request(
+        _make_real_request("lone_pf", 1800, ranks[0][1], max_tokens=16, seed=1)
+    )
+    r0_step0 = _step_dp4_barrier(ranks)
+    assert r0_step0[0][0] == ["lone_pf"]
+    assert r0_step0[0][1].total_num_scheduled_tokens == 1024
+    # Not decoding anywhere yet (any_decode_dp=False), so chunk 2 runs right away.
+    assert r0_step0[0][2][2] is False
+    r0_step1 = _step_dp4_barrier(ranks)
+    assert "lone_pf" in r0_step1[0][1].num_scheduled_tokens
+    assert ranks[0][0].requests["lone_pf"].is_prefill_chunk is False
+
+    # 2) Seed 1 decoding request on each of ranks 1..3 so any_decode_dp=True.
+    for dp_idx in range(1, 4):
+        ranks[dp_idx][0].add_request(
+            _make_real_request(
+                f"seed_d{dp_idx}",
+                128,
+                ranks[dp_idx][1],
+                max_tokens=64,
+                seed=10 + dp_idx,
+            )
+        )
+    # Run enough steps so all seed requests enter decode (sync opens on all/wait).
+    for _ in range(6):
+        _step_dp4_barrier(ranks)
+    for dp_idx in range(4):
+        assert any(not r.is_prefill_chunk for r in ranks[dp_idx][0].running)
+
+    # Clear leftover waiting/sync cleanly by doing one settled decode-only step.
+    settled = _step_dp4_barrier(ranks)
+    assert settled[0][2] == (False, 0, True)
+
+    # 3) Rank 0 gets a 2000-token prompt while all 4 ranks decode.
+    # For W_max=3 steps, barrier holds admission (wait ticks 1 -> 2 -> 3).
+    ranks[0][0].add_request(
+        _make_real_request("r0_skew", 2000, ranks[0][1], max_tokens=16, seed=20)
+    )
+    for expected_wait in (1, 2, 3):
+        step_res = _step_dp4_barrier(ranks)
+        assert step_res[0][0] == []
+        assert step_res[0][1].dp_prefill_state == (1, expected_wait, 1)
+        assert step_res[0][2] == (False, expected_wait, True)
+        # Async DSpark safety invariant: decodes never held beyond stagger=1.
+        for sched, _ in ranks:
+            for req in sched.running:
+                if not req.is_prefill_chunk:
+                    assert req.next_decode_eligible_step <= sched.current_step + 1
+
+    # Next step hits max_wait_steps >= 3 -> barrier opens and resets wait to 0!
+    open_wmax = _step_dp4_barrier(ranks)
+    assert open_wmax[0][0] == ["r0_skew"]
+    assert ranks[0][0].requests["r0_skew"].is_prefill_chunk is True
+    assert open_wmax[0][1].dp_prefill_state == (1, 0, 1)
+    assert open_wmax[0][2] == (False, 0, True)
+
+    # Now r0_skew has a running is_prefill_chunk while ranks 1..3 have none -> HELD!
+    held_chunk = _step_dp4_barrier(ranks)
+    assert "r0_skew" not in held_chunk[0][1].num_scheduled_tokens
+    assert "lone_pf" in held_chunk[0][1].num_scheduled_tokens
+    assert held_chunk[0][1].dp_prefill_state == (1, 1, 1)
+
+    # 4) Ranks 1..3 enqueue prompts: once all 4 report local_has_prefill=1, hold ticks
+    # once and then opens immediately on all_have_prefill=True before W_max!
+    for dp_idx in range(1, 4):
+        ranks[dp_idx][0].add_request(
+            _make_real_request(
+                f"peer_pf_{dp_idx}",
+                800,
+                ranks[dp_idx][1],
+                max_tokens=16,
+                seed=30 + dp_idx,
+            )
+        )
+    all_ready_sync = _step_dp4_barrier(ranks)
+    assert all_ready_sync[0][2][0] is True  # all_have_prefill == True, wait=2 < 3
+    opened_together = _step_dp4_barrier(ranks)
+    # Rank 0 runs r0_skew chunk 2 AND ranks 1..3 admit peer_pf_{1..3} together.
+    assert "r0_skew" in opened_together[0][1].num_scheduled_tokens
+    for dp_idx in range(1, 4):
+        assert opened_together[dp_idx][0] == [f"peer_pf_{dp_idx}"]
+    assert opened_together[0][1].dp_prefill_state[1] == 0
+
+
+def test_prefill_barrier_deadlock_guard_zero_local_decodes(monkeypatch):
+    """Holding with 0 local decodes falls back to open so scheduled tokens > 0."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER", True)
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS", 64)
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=2048
+    )
+    sched, hasher = _build_real_dp_scheduler(model_config)
+    sched.add_request(
+        _make_real_request("only_pf", 1800, hasher, max_tokens=16, seed=7)
+    )
+    # Force barrier closed as if peers are decoding with incomplete prefill.
+    sched._dp_prefill_sync = (False, 0, True)
+    sched._prefill_wait_steps = 5
+
+    out = sched.schedule(throttle_prefills=True)
+    # Deadlock guard re-ran unheld _schedule_barrier_open() -> scheduled > 0 tokens
+    # and reset wait state to 0 instead of returning a 0-token dummy step.
+    assert out.total_num_scheduled_tokens > 0
+    assert "only_pf" in out.num_scheduled_tokens
+    assert sched._prefill_wait_steps == 0
+    assert out.dp_prefill_state == (1, 0, 0)
+
+    # Also applies when only_pf is an in-progress is_prefill_chunk with 0 decodes.
+    sched._dp_prefill_sync = (False, 1, True)
+    sched._prefill_wait_steps = 2
+    out2 = sched.schedule(throttle_prefills=True)
+    assert out2.total_num_scheduled_tokens > 0
+    assert "only_pf" in out2.num_scheduled_tokens
+    assert sched._prefill_wait_steps == 0
+
+
+def test_prefill_barrier_bucket_cap_guard_and_antistarvation():
+    """Bucket-blocked waiting reports local_has_prefill=0 until anti-starvation."""
+    running = [
+        SimpleNamespace(request_id=f"d{i}", is_prefill_chunk=False) for i in range(16)
+    ]
+    sched = _make_scheduler(
+        waiting=[_req("w0")],
+        running=running,
+        compile_sizes=(16, 32, 64),
+        max_num_active_reqs=32,
+    )
+    _report_dp_bounds(sched, min_reqs=8, max_reqs=16)
+
+    # Blocked at bucket=16 (16 >= 16) with no running prefill chunk -> reports 0.
+    assert sched._bucket_admission_cap() == 16
+    assert sched._local_has_admissible_prefill() == 0
+
+    # Advancing hold steps releases anti-starvation cap -> reports 1.
+    sched._bucket_held_req_id = "w0"
+    sched._bucket_hold_steps = _MAX_BUCKET_HOLD_STEPS - 1
+    sched._advance_bucket_hold()
+    assert sched._bucket_admission_cap() is None
+    assert sched._local_has_admissible_prefill() == 1
+
+    # A rank with an already-running prefill chunk still reports 1 under bucket cap.
+    sched.running[0] = SimpleNamespace(request_id="pf0", is_prefill_chunk=True)
+    _report_dp_bounds(sched, min_reqs=8, max_reqs=16)
+    sched._clear_bucket_hold()
+    assert sched._bucket_admission_cap() == 16
+    assert sched._local_has_admissible_prefill() == 1
+
+
+def test_prefill_barrier_hold_restores_state_on_exception(monkeypatch):
+    """_schedule_barrier_hold restores running and limits in finally on error."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER", True)
+    pf_req = SimpleNamespace(request_id="pf0", is_prefill_chunk=True)
+    dec_req = SimpleNamespace(request_id="dec0", is_prefill_chunk=False)
+    sched = _make_scheduler(running=[pf_req, dec_req], max_num_active_reqs=32)
+    sched.max_num_running_reqs = 32
+    sched._dp_prefill_sync = (False, 0, True)
+
+    with (
+        patch.object(AsyncScheduler, "schedule", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        sched.schedule(throttle_prefills=True)
+
+    assert sched.max_num_active_reqs == 32
+    assert sched.max_num_running_reqs == 32
+    assert [r.request_id for r in sched.running] == ["dec0", "pf0"]

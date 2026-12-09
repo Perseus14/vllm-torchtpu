@@ -1537,16 +1537,20 @@ class TpuPlatform(Platform):
         apply_default_runai_streamer_memory_limit(vllm_config)
 
         if (
-            envs.DP_SCHED_ENABLED or envs.TPU_DP_SCHED_CADENCE_PREFILL
+            envs.DP_SCHED_ENABLED
+            or envs.TPU_DP_SCHED_CADENCE_PREFILL
+            or envs.TPU_DP_SCHED_PREFILL_BARRIER
         ) and parallel_config.data_parallel_size > 1:
             dp_sched_cls = "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
             if scheduler_config.scheduler_cls is None:
                 scheduler_config.scheduler_cls = dp_sched_cls
                 logger.info(
                     "Enabled TpuDpScheduler (DP_SCHED_ENABLED=%s, "
-                    "TPU_DP_SCHED_CADENCE_PREFILL=%s) for DP=%d.",
+                    "TPU_DP_SCHED_CADENCE_PREFILL=%s, "
+                    "TPU_DP_SCHED_PREFILL_BARRIER=%s) for DP=%d.",
                     envs.DP_SCHED_ENABLED,
                     envs.TPU_DP_SCHED_CADENCE_PREFILL,
+                    envs.TPU_DP_SCHED_PREFILL_BARRIER,
                     parallel_config.data_parallel_size,
                 )
             elif scheduler_config.scheduler_cls != dp_sched_cls:
@@ -1839,7 +1843,9 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         )
         return
     if (
-        envs.DP_SCHED_ENABLED or envs.TPU_DP_SCHED_CADENCE_PREFILL
+        envs.DP_SCHED_ENABLED
+        or envs.TPU_DP_SCHED_CADENCE_PREFILL
+        or envs.TPU_DP_SCHED_PREFILL_BARRIER
     ) and vllm_config.parallel_config.data_parallel_size > 1:
         logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
         return

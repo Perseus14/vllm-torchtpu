@@ -25,6 +25,7 @@ import pytest
 import torch
 from vllm.distributed import parallel_state
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 DP_SIZE = 4
@@ -156,3 +157,81 @@ def test_any_decode_means_a_request_past_its_prompt(
     )
     scheduler_output = SimpleNamespace(num_scheduled_tokens={"a": 8, "b": 1})
     assert runner._any_decode(scheduler_output) is expected
+
+
+def _step_prefill_sync(monkeypatch, runner, rank, state, all_reduce):
+    group = SimpleNamespace(rank_in_group=rank, world_size=DP_SIZE, cpu_group=None)
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    if state is None:
+        # Simulate execute_dummy_batch() calling _dp_coordinated_step(0, 0).
+        return runner._dp_coordinated_step(0, 0)
+    has_pf, wait, has_dec = state
+    return runner._dp_coordinated_step(
+        16,
+        1,
+        local_has_prefill=has_pf,
+        local_prefill_wait_steps=wait,
+        local_has_decode=has_dec,
+    )
+
+
+def test_prefill_sync_disabled_by_default(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER", False)
+    runner = _runner()
+    runner._dp_step_prefill_sync = (True, 4, True)
+    sent: list[torch.Tensor] = []
+    _step_prefill_sync(
+        monkeypatch,
+        runner,
+        0,
+        (1, 5, 1),
+        lambda t, op=None, group=None: sent.append(t.clone()),
+    )
+    assert sent[0].dtype == torch.int64
+    assert runner._dp_step_prefill_sync is None
+
+    runner._dp_lockstep_enabled = lambda: False
+    runner._dp_step_prefill_sync = (True, 4, True)
+    runner._dp_coordinated_step(
+        16, 1, local_has_prefill=1, local_prefill_wait_steps=4, local_has_decode=1
+    )
+    assert runner._dp_step_prefill_sync is None
+
+
+@pytest.mark.parametrize(
+    ("per_rank_states", "expected_sync"),
+    [
+        # All 4 ranks have prefill, none decoding -> all_have_prefill=True.
+        ([(1, 0, 0), (1, 2, 0), (1, 1, 0), (1, 0, 0)], (True, 2, False)),
+        # Rank 3 runs execute_dummy_batch(0, 0) -> all_have_prefill=False.
+        ([(1, 1, 1), (1, 3, 0), (1, 0, 0), None], (False, 3, True)),
+        # All dummy batches -> (False, 0, False).
+        ([None, None, None, None], (False, 0, False)),
+    ],
+)
+def test_each_rank_learns_dp_prefill_sync(monkeypatch, per_rank_states, expected_sync):
+    # Ensure local_has_decode reports independently of VLLM_TPU_SRPT_ATTN_WORK_CAP.
+    monkeypatch.setenv("VLLM_TPU_SRPT_ATTN_WORK_CAP", "0")
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_PREFILL_BARRIER", True)
+    runners = [_runner() for _ in range(DP_SIZE)]
+    sent: list[torch.Tensor] = []
+    for rank, (runner, state) in enumerate(zip(runners, per_rank_states)):
+        _step_prefill_sync(
+            monkeypatch,
+            runner,
+            rank,
+            state,
+            lambda t, op=None, group=None: sent.append(t.clone()),
+        )
+    assert all(t.dtype == torch.int64 for t in sent)
+    reduced = torch.stack(sent).amax(dim=0)
+    for rank, (runner, state) in enumerate(zip(runners, per_rank_states)):
+        _step_prefill_sync(
+            monkeypatch,
+            runner,
+            rank,
+            state,
+            lambda t, op=None, group=None: t.copy_(reduced),
+        )
+    assert [r._dp_step_prefill_sync for r in runners] == [expected_sync] * DP_SIZE

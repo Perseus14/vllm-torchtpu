@@ -57,6 +57,8 @@ class TpuDpScheduler(AsyncScheduler):
     _dp_max_running_reqs: int | None = None
     _bucket_held_req_id: object = None
     _bucket_hold_steps: int = 0
+    _dp_prefill_sync: tuple[bool, int, bool] | None = None
+    _prefill_wait_steps: int = 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -65,6 +67,8 @@ class TpuDpScheduler(AsyncScheduler):
         self._dp_max_running_reqs = None
         self._bucket_held_req_id = None
         self._bucket_hold_steps = 0
+        self._dp_prefill_sync = None
+        self._prefill_wait_steps = 0
         logger.info("TpuDpScheduler active")
 
     def update_from_output(
@@ -81,6 +85,12 @@ class TpuDpScheduler(AsyncScheduler):
             dp_min, dp_max = bounds  # type: ignore[misc]
             self._dp_min_running_reqs = int(dp_min)
             self._dp_max_running_reqs = int(dp_max)
+        prefill_sync = getattr(model_runner_output, "dp_prefill_sync", _MISSING)
+        if prefill_sync is None:
+            self._dp_prefill_sync = None
+        elif prefill_sync is not _MISSING:
+            all_pf, wait_steps, any_dec = prefill_sync  # type: ignore[misc]
+            self._dp_prefill_sync = (bool(all_pf), int(wait_steps), bool(any_dec))
         return super().update_from_output(scheduler_output, model_runner_output)
 
     def _compile_sizes(self) -> tuple[int, ...]:
@@ -263,9 +273,95 @@ class TpuDpScheduler(AsyncScheduler):
             return self._schedule_paused_new()
         return self._run_with_bucket_cap(self._schedule_cadence_unthrottled)
 
+    def _local_has_admissible_prefill(self) -> int:
+        """Whether this rank has running prefill chunks or admissible waiting work."""
+        running = getattr(self, "running", ())
+        if any(getattr(r, "is_prefill_chunk", False) for r in running):
+            return 1
+        if not self._has_pending_waiting():
+            return 0
+        n_active = self._num_active_reqs()
+        if n_active >= int(self.max_num_active_reqs):
+            return 0
+        cap = self._bucket_admission_cap()
+        if cap is not None and n_active >= cap:
+            return 0
+        return 1
+
+    def _attach_dp_prefill_state(
+        self, output: SchedulerOutput, *, held: bool
+    ) -> SchedulerOutput:
+        """Update wait counter and attach ``dp_prefill_state`` for the runner."""
+        local_has_prefill = self._local_has_admissible_prefill()
+        if held and local_has_prefill:
+            self._prefill_wait_steps += 1
+        else:
+            self._prefill_wait_steps = 0
+        running = getattr(self, "running", ())
+        local_has_decode = int(
+            any(not getattr(r, "is_prefill_chunk", False) for r in running)
+        )
+        wait = self._prefill_wait_steps if local_has_prefill else 0
+        # pyrefly: ignore[missing-attribute]
+        output.dp_prefill_state = (local_has_prefill, wait, local_has_decode)
+        return output
+
+    def _schedule_barrier_open(self) -> SchedulerOutput:
+        """Run an unheld prefill-enabled step within the DP bucket admission cap."""
+        target_fn = (
+            self._schedule_cadence_unthrottled
+            if envs.TPU_DP_SCHED_CADENCE_PREFILL
+            else self._schedule_unthrottled
+        )
+        output = self._run_with_bucket_cap(target_fn)
+        return self._attach_dp_prefill_state(output, held=False)
+
+    def _schedule_barrier_hold(self) -> SchedulerOutput:
+        """Defer prefill chunks and new admissions while keeping decodes running."""
+        running = self.running
+        held = [r for r in running if getattr(r, "is_prefill_chunk", False)]
+        if held:
+            held_ids = {r.request_id for r in held}
+            running[:] = [r for r in running if r.request_id not in held_ids]
+            if hasattr(self, "max_num_running_reqs"):
+                self.max_num_running_reqs -= len(held)
+            self.max_num_active_reqs -= len(held)
+        try:
+            output = self._schedule_paused_new()
+        finally:
+            if held:
+                if hasattr(self, "max_num_running_reqs"):
+                    self.max_num_running_reqs += len(held)
+                self.max_num_active_reqs += len(held)
+                running.extend(held)
+
+        # Never return a 0-token hold step when prefill work exists:
+        # execute_dummy_batch() would report zeros and drop wait state.
+        if getattr(output, "total_num_scheduled_tokens", 0) == 0:
+            return self._schedule_barrier_open()
+        return self._attach_dp_prefill_state(output, held=True)
+
+    def _schedule_prefill_barrier(self) -> SchedulerOutput:
+        """Coordinate DP-wide prefill execution and decode-only waits."""
+        self._drain_prefill = False
+        sync = self._dp_prefill_sync
+        max_wait = int(envs.TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS)
+        if sync is None:
+            open_step = True
+        else:
+            all_have_prefill, max_wait_steps, any_decode_dp = sync
+            open_step = (
+                (not any_decode_dp) or all_have_prefill or (max_wait_steps >= max_wait)
+            )
+        if open_step:
+            return self._schedule_barrier_open()
+        return self._schedule_barrier_hold()
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.prefill_capacity_bound = True
         self._advance_bucket_hold()
+        if envs.TPU_DP_SCHED_PREFILL_BARRIER:
+            return self._schedule_prefill_barrier()
         if envs.TPU_DP_SCHED_CADENCE_PREFILL:
             return self._schedule_cadence_aligned(throttle_prefills)
         if not throttle_prefills:

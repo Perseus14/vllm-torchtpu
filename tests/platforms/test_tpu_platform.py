@@ -1351,6 +1351,29 @@ class TestTpuPlatform:
             == "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
         )
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_prefill_barrier_enables_tpu_dp_scheduler(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        monkeypatch.setattr(tpu_platform.envs, "DP_SCHED_ENABLED", False)
+        monkeypatch.setattr(tpu_platform.envs, "TPU_DP_SCHED_CADENCE_PREFILL", False)
+        monkeypatch.setattr(tpu_platform.envs, "TPU_DP_SCHED_PREFILL_BARRIER", True)
+        vllm_config.cache_config.block_size = 16
+        vllm_config.parallel_config.data_parallel_size = 2
+        vllm_config.parallel_config.data_parallel_size_local = 2
+        vllm_config.parallel_config.data_parallel_master_ip = ""
+        vllm_config.scheduler_config.scheduler_cls = None
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert (
+            vllm_config.scheduler_config.scheduler_cls
+            == "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
+        )
+
     def test_get_tpu_multihost_topology(self, monkeypatch):
         # Test env override via TORCH_TPU_TOPOLOGY
         monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "4,4,1")
