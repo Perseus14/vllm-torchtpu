@@ -845,6 +845,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Route DP requests first to the engine with the fewest client-tracked
     # in-prefill prompt tokens before breaking ties on total inflight/queued load.
     "TPU_DP_LB_LEAST_PREFILL": env_bool("TPU_DP_LB_LEAST_PREFILL"),
+    # Anti-starvation cap (in steps) to hold a waiting request at a DP decode
+    # bucket boundary while peers have spare slots in the current bucket.
+    "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS": lambda: max(
+        0, int(os.getenv("TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS", "64"))
+    ),
     # Tile size for MLA transpose pipeline.
     "MLA_XPOSE_N_TILE_SIZE": lambda: int(os.getenv("MLA_XPOSE_N_TILE_SIZE", "160")),
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),

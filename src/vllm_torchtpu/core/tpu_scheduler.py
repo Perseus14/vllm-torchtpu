@@ -158,10 +158,11 @@ class TpuDpScheduler(AsyncScheduler):
                 return None
             return max(dp_cap + 1, next_bucket // decode_tokens)
         head_key = self._waiting_head_key()
+        max_hold_steps = int(envs.TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS)
         if (
             head_key is not None
             and head_key == self._bucket_held_req_id
-            and self._bucket_hold_steps >= _MAX_BUCKET_HOLD_STEPS
+            and self._bucket_hold_steps >= max_hold_steps
         ):
             return None
         return dp_cap

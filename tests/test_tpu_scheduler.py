@@ -937,3 +937,33 @@ def test_prefill_barrier_hold_restores_state_on_exception(monkeypatch):
     assert sched.max_num_active_reqs == 32
     assert sched.max_num_running_reqs == 32
     assert [r.request_id for r in sched.running] == ["dec0", "pf0"]
+
+
+def test_bucket_hold_max_steps_env_override(monkeypatch):
+    """TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS defaults to 64 and governs cap release."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    assert envs.TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS == _MAX_BUCKET_HOLD_STEPS == 64
+    assert "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    running = [
+        SimpleNamespace(request_id=f"d{i}", is_prefill_chunk=False) for i in range(16)
+    ]
+    sched = _make_scheduler(
+        waiting=[_req("w0")],
+        running=running,
+        compile_sizes=(16, 32, 64),
+        max_num_active_reqs=32,
+    )
+    _report_dp_bounds(sched, min_reqs=8, max_reqs=16)
+
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_BUCKET_HOLD_MAX_STEPS", 256)
+    sched._bucket_held_req_id = "w0"
+    sched._bucket_hold_steps = 64
+    assert sched._bucket_admission_cap() == 16
+    assert sched._local_has_admissible_prefill() == 0
+
+    sched._bucket_hold_steps = 255
+    sched._advance_bucket_hold()
+    assert sched._bucket_admission_cap() is None
+    assert sched._local_has_admissible_prefill() == 1
