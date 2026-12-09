@@ -20,11 +20,17 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import ModelRunnerOutput
 
+from vllm_torchtpu import envs
+
 logger = init_logger(__name__)
 
 # Maximum consecutive steps to hold a waiting head at a bucket boundary while
 # another DP rank has spare slots, bounding tail latency under skewed arrivals.
 _MAX_BUCKET_HOLD_STEPS = 64
+# Target minimum initial prefill chunk and max new prompts started together on
+# a single cadence step under TPU_DP_SCHED_CADENCE_PREFILL=1.
+_CADENCE_MIN_CHUNK_TOKENS = 192
+_MAX_CADENCE_PREFILL_STARTS = 4
 _MISSING = object()
 
 
@@ -92,6 +98,11 @@ class TpuDpScheduler(AsyncScheduler):
     def _has_pending_waiting(self) -> bool:
         return bool(self.waiting or getattr(self, "kv_holding_waiting", None))
 
+    def _num_pending_waiting(self) -> int:
+        """Return total requests queued across waiting and KV-holding queues."""
+        kv_holding = getattr(self, "kv_holding_waiting", None)
+        return len(self.waiting) + (len(kv_holding) if kv_holding else 0)
+
     def _waiting_head_key(self) -> object:
         for queue in (getattr(self, "kv_holding_waiting", None), self.waiting):
             if not queue:
@@ -154,8 +165,71 @@ class TpuDpScheduler(AsyncScheduler):
         finally:
             self._pause_state = prev_pause_state
 
+    def _cadence_chunk_cap(self) -> int | None:
+        """Compute per-prompt chunk cap to pack backlog starts on a cadence step."""
+        if self._pause_state != PauseState.UNPAUSED:
+            return None
+        sched_cfg = getattr(self, "scheduler_config", None)
+        if sched_cfg is None or not getattr(sched_cfg, "enable_chunked_prefill", True):
+            return None
+        n_waiting = self._num_pending_waiting()
+        if n_waiting <= 0:
+            return None
+        slot_room = max(0, int(self.max_num_active_reqs) - self._num_active_reqs())
+        if slot_room <= 0:
+            return None
+        budget = getattr(self, "max_num_scheduled_tokens", None) or getattr(
+            sched_cfg, "max_num_batched_tokens", 0
+        )
+        if budget <= 0:
+            return None
+        decode_cost = 1 + max(0, int(getattr(self, "num_spec_tokens", 0)))
+        running = getattr(self, "running", ())
+        n_running_prefill = sum(
+            1 for r in running if getattr(r, "is_prefill_chunk", False)
+        )
+        n_running_decode = len(running) - n_running_prefill
+        avail_budget = max(0, int(budget) - n_running_decode * decode_cost)
+        if avail_budget <= 0:
+            return None
+        max_starts = min(
+            _MAX_CADENCE_PREFILL_STARTS,
+            max(1, avail_budget // _CADENCE_MIN_CHUNK_TOKENS),
+        )
+        target_admits = min(n_waiting, slot_room, max_starts)
+        total_prefill_reqs = target_admits + n_running_prefill
+        if total_prefill_reqs < 2:
+            return None
+        return max(1, avail_budget // total_prefill_reqs)
+
+    def _schedule_cadence_aligned(self, throttle_prefills: bool) -> SchedulerOutput:
+        """Admit new prefills only on synchronized cadence steps without decode-hold."""
+        self._drain_prefill = False
+        self._clear_bucket_hold()
+        if throttle_prefills:
+            return self._schedule_paused_new()
+
+        chunk_cap = self._cadence_chunk_cap()
+        if chunk_cap is None:
+            return super().schedule(False)
+
+        sched_cfg = self.scheduler_config
+        prev_threshold = int(getattr(sched_cfg, "long_prefill_token_threshold", 0) or 0)
+        effective_threshold = (
+            min(prev_threshold, chunk_cap) if prev_threshold > 0 else chunk_cap
+        )
+        if effective_threshold == prev_threshold:
+            return super().schedule(False)
+        sched_cfg.long_prefill_token_threshold = effective_threshold
+        try:
+            return super().schedule(False)
+        finally:
+            sched_cfg.long_prefill_token_threshold = prev_threshold
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.prefill_capacity_bound = True
+        if envs.TPU_DP_SCHED_CADENCE_PREFILL:
+            return self._schedule_cadence_aligned(throttle_prefills)
         self._advance_bucket_hold()
         if not throttle_prefills:
             # Open window for draining accumulated prefills.

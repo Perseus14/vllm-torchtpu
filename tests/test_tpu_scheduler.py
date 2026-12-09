@@ -15,9 +15,31 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
+from vllm import SamplingParams
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
+from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core.tpu_scheduler import (
     _MAX_BUCKET_HOLD_STEPS,
     TpuDpScheduler,
@@ -46,6 +68,12 @@ def _make_scheduler(
     scheduler.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(compile_sizes=list(compile_sizes))
     )
+    scheduler.scheduler_config = SimpleNamespace(
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=0,
+    )
+    scheduler.max_num_scheduled_tokens = 1024
     return scheduler
 
 
@@ -342,3 +370,275 @@ def test_bucket_admission_preserves_smaller_user_max_active_reqs():
 
     assert seen["max_num_active_reqs"] == 2
     assert scheduler._bucket_held_req_id is None
+
+
+def test_cadence_prefill_default_off():
+    """TPU_DP_SCHED_CADENCE_PREFILL defaults off and preserves legacy drain."""
+    assert envs.TPU_DP_SCHED_CADENCE_PREFILL is False
+
+
+def test_cadence_prefill_throttled_step_pauses_new_and_clears_drain(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_CADENCE_PREFILL", True)
+    scheduler = _make_scheduler(waiting=[_req("w0")], drain_prefill=True)
+    seen = {}
+
+    def capture(*args, **kwargs):
+        seen["pause_state"] = scheduler._pause_state
+        return object()
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture) as schedule:
+        scheduler.schedule(throttle_prefills=True)
+
+    schedule.assert_called_once_with(False)
+    assert seen["pause_state"] is PauseState.PAUSED_NEW
+    assert scheduler._pause_state is PauseState.UNPAUSED
+    assert scheduler._drain_prefill is False
+
+
+@pytest.mark.parametrize(
+    ("num_decode", "num_prefill", "num_waiting", "user_thresh", "expected_thresh"),
+    [
+        # 4 queued, empty running, mb=1024 -> 1024 // 4 = 256 tokens/prompt.
+        (0, 0, 4, 0, 256),
+        # 8 decoding reqs at K=7 (8 tok/req = 64 tokens) -> 960 // 4 = 240.
+        (8, 0, 4, 0, 240),
+        # 1 leftover running prefill + 4 queued -> 1024 // 5 = 204.
+        (0, 1, 4, 0, 204),
+        # Single queued prompt with no running prefill -> leave threshold at 0.
+        (0, 0, 1, 0, 0),
+        # Smaller explicit user threshold is preserved.
+        (0, 0, 4, 128, 128),
+    ],
+)
+def test_cadence_prefill_splits_budget_and_restores_threshold(
+    monkeypatch, num_decode, num_prefill, num_waiting, user_thresh, expected_thresh
+):
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_CADENCE_PREFILL", True)
+    running = [_req(f"p{i}") for i in range(num_prefill)] + [
+        SimpleNamespace(request_id=f"d{i}", is_prefill_chunk=False)
+        for i in range(num_decode)
+    ]
+    for r in running[:num_prefill]:
+        r.is_prefill_chunk = True
+    scheduler = _make_scheduler(
+        running=running,
+        waiting=[_req(f"w{i}") for i in range(num_waiting)],
+        num_spec_tokens=7,
+    )
+    # Even if dp_running_reqs_bounds would hold at a decode bucket boundary,
+    # cadence prefill alignment does not block admission on cadence ticks.
+    _report_dp_bounds(scheduler, max(0, len(running) - 1), len(running))
+    scheduler.scheduler_config.long_prefill_token_threshold = user_thresh
+    seen = {}
+
+    def capture(*args, **kwargs):
+        seen["threshold"] = scheduler.scheduler_config.long_prefill_token_threshold
+        seen["max_num_active_reqs"] = scheduler.max_num_active_reqs
+        return object()
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=capture):
+        scheduler.schedule(throttle_prefills=False)
+
+    assert seen["threshold"] == expected_thresh
+    assert seen["max_num_active_reqs"] == 32
+    assert scheduler.scheduler_config.long_prefill_token_threshold == user_thresh
+    assert scheduler._drain_prefill is False
+
+    # Exception still restores long_prefill_token_threshold.
+    with (
+        patch.object(AsyncScheduler, "schedule", side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        scheduler.schedule(throttle_prefills=False)
+    assert scheduler.scheduler_config.long_prefill_token_threshold == user_thresh
+
+
+def _build_real_dp_scheduler(
+    model_config: ModelConfig,
+    *,
+    num_blocks: int = 1024,
+    max_num_seqs: int = 32,
+    max_num_batched_tokens: int = 1024,
+    num_spec_tokens: int = 7,
+) -> tuple[TpuDpScheduler, object]:
+    block_size = 16
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            watermark=0.0,
+            async_scheduling=True,
+            policy="fcfs",
+        ),
+        model_config=model_config,
+        cache_config=CacheConfig(
+            block_size=block_size,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=False,
+        ),
+        parallel_config=ParallelConfig(),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float16,
+                ),
+            )
+        ],
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    register_all_kvcache_specs(vllm_config)
+    scheduler = TpuDpScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=block_size,
+    )
+    # Simulate spec decode K without loading draft weights on CPU.
+    scheduler.num_spec_tokens = num_spec_tokens
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(block_size, sha256)
+    return scheduler, hasher
+
+
+def _make_real_request(
+    req_id: str, prompt_len: int, hasher, *, max_tokens: int = 16, seed: int = 0
+) -> Request:
+    params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    prompt = [seed * 100_000 + i for i in range(prompt_len)]
+    return Request(req_id, prompt, params, None, block_hasher=hasher)
+
+
+def _step_real_scheduler(
+    scheduler: TpuDpScheduler, throttle_prefills: bool
+) -> tuple[list[str], object]:
+    out = scheduler.schedule(throttle_prefills=throttle_prefills)
+    admitted = [r.req_id for r in out.scheduled_new_reqs]
+    req_ids = list(out.num_scheduled_tokens.keys())
+    if req_ids:
+        runner_out = ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[
+                [] if scheduler.requests[rid].is_prefill_chunk else [42]
+                for rid in req_ids
+            ],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None for _ in req_ids],
+        )
+        scheduler.update_from_output(out, runner_out)
+    return admitted, out
+
+
+def test_cadence_prefill_real_dp4_burst_and_backlog_alignment(monkeypatch):
+    """4 DP ranks start equal batches on cadence steps; backlog admits >1 cleanly."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_CADENCE_PREFILL", True)
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=2048
+    )
+    psi = 8
+    ranks = [_build_real_dp_scheduler(model_config) for _ in range(4)]
+
+    # Burst: 8 queued 1800-token prompts on each DP rank (32 prompts across DP4).
+    for dp_idx, (sched, hasher) in enumerate(ranks):
+        for p in range(8):
+            sched.add_request(
+                _make_real_request(
+                    f"dp{dp_idx}_r{p}",
+                    1800,
+                    hasher,
+                    max_tokens=16,
+                    seed=dp_idx * 10 + p,
+                )
+            )
+
+    admitted_per_step: list[list[list[str]]] = []
+    for step in range(psi + 1):
+        throttle = step % psi != 0
+        step_admitted = []
+        for sched, _ in ranks:
+            admitted, out = _step_real_scheduler(sched, throttle)
+            step_admitted.append(admitted)
+            if step == 0:
+                # 4 prompts * 256 tokens = 1024 tokens on cadence step 0.
+                assert out.total_num_scheduled_tokens == 1024
+                assert all(out.num_scheduled_tokens[rid] == 256 for rid in admitted)
+            # Async safety invariant: no completed prefill is ever held beyond
+            # normal decode_stagger=1 (never breaks DSpark _pre_async_results).
+            for req in sched.running:
+                if not req.is_prefill_chunk:
+                    assert req.next_decode_eligible_step <= sched.current_step + 1
+        admitted_per_step.append(step_admitted)
+
+    # Step 0 (cadence): all 4 ranks start the exact same count (4 prompts).
+    assert [len(a) for a in admitted_per_step[0]] == [4, 4, 4, 4]
+    # Steps 1..7 (throttled): zero off-cadence starts on any rank while chunks drain.
+    for s in range(1, psi):
+        assert [len(a) for a in admitted_per_step[s]] == [0, 0, 0, 0]
+    # Step 8 (next cadence): all 4 ranks start the remaining 4 prompts together.
+    assert [len(a) for a in admitted_per_step[psi]] == [4, 4, 4, 4]
+
+    # Asymmetric arrivals during throttled steps wait until the next cadence tick;
+    # a rank with a backlog (>1) starts more on that same cadence step.
+    ranks2 = [_build_real_dp_scheduler(model_config) for _ in range(4)]
+    counts = [1, 1, 1, 4]
+    for dp_idx, ((sched, hasher), cnt) in enumerate(zip(ranks2, counts)):
+        for p in range(cnt):
+            sched.add_request(
+                _make_real_request(
+                    f"skew_dp{dp_idx}_r{p}",
+                    1600,
+                    hasher,
+                    max_tokens=16,
+                    seed=100 + dp_idx * 10 + p,
+                )
+            )
+    # Throttled arrival step: all ranks defer admission.
+    assert [_step_real_scheduler(s, True)[0] for s, _ in ranks2] == [[], [], [], []]
+    # Next cadence step: ranks 0..2 start 1 each, rank 3 (backlog=4) starts 4.
+    cadence_admitted = [_step_real_scheduler(s, False)[0] for s, _ in ranks2]
+    assert [len(a) for a in cadence_admitted] == [1, 1, 1, 4]
+
+
+def test_cadence_prefill_admits_even_with_leftover_running_prefill(monkeypatch):
+    """A rank with a leftover prefill chunk still admits queued prompts on cadence."""
+    monkeypatch.setattr(envs, "TPU_DP_SCHED_CADENCE_PREFILL", True)
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float16", seed=42, max_model_len=2048
+    )
+    sched, hasher = _build_real_dp_scheduler(model_config, max_num_batched_tokens=512)
+    sched.add_request(
+        _make_real_request("inflight_long", 2000, hasher, max_tokens=16, seed=1)
+    )
+    # Cadence step 0: start inflight_long (512 tokens).
+    admitted0, _ = _step_real_scheduler(sched, throttle_prefills=False)
+    assert admitted0 == ["inflight_long"]
+    assert sched.requests["inflight_long"].is_prefill_chunk is True
+
+    # Add 2 queued requests during a throttled step: they must wait while
+    # inflight_long drains another 512-token chunk (976 tokens still remaining).
+    for p in range(2):
+        sched.add_request(
+            _make_real_request(f"queued_{p}", 1600, hasher, max_tokens=16, seed=10 + p)
+        )
+    admitted1, _ = _step_real_scheduler(sched, throttle_prefills=True)
+    assert admitted1 == []
+    assert sched.requests["inflight_long"].is_prefill_chunk is True
+
+    # Next cadence step: inflight_long (still prefilling) shares budget with queued_0/1.
+    admitted2, out2 = _step_real_scheduler(sched, throttle_prefills=False)
+    assert admitted2 == ["queued_0", "queued_1"]
+    assert set(out2.num_scheduled_tokens) == {"inflight_long", "queued_0", "queued_1"}
