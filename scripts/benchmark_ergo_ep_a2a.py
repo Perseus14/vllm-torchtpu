@@ -847,6 +847,143 @@ def _build_all_counts_from_expert_counts(
     return all_counts
 
 
+def _dp_peer_groups(
+    ep_size: int, dp_size: int, mesh_rank_order: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...]:
+    """Return ``tp_size`` mesh-index tuples pairing each TP rank across DP."""
+    if dp_size < 2 or ep_size % dp_size != 0:
+        raise ValueError(f"dp_size={dp_size} must be >= 2 and divide ep_size={ep_size}")
+    if len(mesh_rank_order) != ep_size:
+        raise ValueError(
+            f"len(mesh_rank_order)={len(mesh_rank_order)} != ep_size={ep_size}"
+        )
+    tp_size = ep_size // dp_size
+    ep_to_mesh = [0] * ep_size
+    for mesh_idx, ep_r in enumerate(mesh_rank_order):
+        ep_to_mesh[ep_r] = mesh_idx
+    return tuple(
+        tuple(ep_to_mesh[dp * tp_size + tp] for dp in range(dp_size))
+        for tp in range(tp_size)
+    )
+
+
+def _interleave_dp_counts(
+    counts_by_expert_layer: np.ndarray, dp_groups: Sequence[Sequence[int]]
+) -> np.ndarray:
+    """Average per-expert counts across DP peers at fixed TP rank.
+
+    Uses cyclic remainder apportionment so expert sums across DP peers are exact
+    and per-core routed row totals remain balanced (exact when inputs match).
+    """
+    ep_size, num_experts = counts_by_expert_layer.shape
+    out = np.zeros((ep_size, num_experts), dtype=np.int32)
+    dp_size = len(dp_groups[0])
+    for peers in dp_groups:
+        peer_idx = np.asarray(peers, dtype=np.int64)
+        totals = counts_by_expert_layer[peer_idx, :].sum(axis=0, dtype=np.int64)
+        cursor = 0
+        for e in range(num_experts):
+            q, rem = divmod(int(totals[e]), dp_size)
+            if q:
+                out[peer_idx, e] = q
+            if rem:
+                for r in range(rem):
+                    out[peer_idx[(cursor + r) % dp_size], e] += 1
+                cursor = (cursor + rem) % dp_size
+    return out
+
+
+def _xdp_slot_max(
+    all_counts: np.ndarray, *, dp_size: int, mesh_rank_order: tuple[int, ...]
+) -> int:
+    """Max routed rows sent from one remote DP host into a single expert slot."""
+    ep_size, num_slots = all_counts.shape
+    if dp_size < 2 or ep_size % dp_size != 0:
+        return int(all_counts.max())
+    tp_size = ep_size // dp_size
+    e_local = num_slots // ep_size
+    ep_to_mesh = [0] * ep_size
+    for mesh_idx, ep_r in enumerate(mesh_rank_order):
+        ep_to_mesh[ep_r] = mesh_idx
+    dp_slot = np.zeros((dp_size, num_slots), dtype=np.int32)
+    for dp in range(dp_size):
+        cores = [ep_to_mesh[dp * tp_size + tp] for tp in range(tp_size)]
+        dp_slot[dp] = all_counts[cores].sum(axis=0, dtype=np.int32)
+    best = 0
+    for dst_m in range(ep_size):
+        dst_dp = mesh_rank_order[dst_m] // tp_size
+        s0, s1 = dst_m * e_local, (dst_m + 1) * e_local
+        for src_dp in range(dp_size):
+            if src_dp != dst_dp:
+                val = int(dp_slot[src_dp, s0:s1].max())
+                if val > best:
+                    best = val
+    return best
+
+
+def _compile_dp_interleave(
+    mesh: Mesh,
+    *,
+    dp_groups: tuple[tuple[int, ...], ...],
+) -> Any:
+    """Build sharded 4-way DP-axis ``all_to_all`` over ``[token_rows, hidden]``."""
+    spec = P(EP_AXIS_NAME)
+    sharding = NamedSharding(mesh, spec)
+
+    def _dp_a2a(x: jax.Array) -> jax.Array:
+        return lax.all_to_all(
+            x,
+            axis_name=EP_AXIS_NAME,
+            split_axis=0,
+            concat_axis=0,
+            axis_index_groups=dp_groups,
+            tiled=True,
+        )
+
+    return jax.jit(
+        jax.shard_map(
+            _dp_a2a,
+            mesh=mesh,
+            in_specs=spec,
+            out_specs=spec,
+            check_vma=False,
+        ),
+        out_shardings=sharding,
+    )
+
+
+def _allocate_dp_interleave_bf16(
+    mesh: Mesh,
+    *,
+    token_rows: int,
+    hidden_size: int,
+    seed: int = 303,
+) -> jax.Array:
+    """Allocate sharded ``(token_rows, hidden_size)`` BF16 activations."""
+    spec = P(EP_AXIS_NAME)
+    sharding = NamedSharding(mesh, spec)
+
+    def _make_shard() -> jax.Array:
+        me = lax.axis_index(EP_AXIS_NAME)
+        key = jax.random.fold_in(jax.random.PRNGKey(seed), me)
+        return (
+            jax.random.normal(key, (token_rows, hidden_size), dtype=jnp.float32) * 0.02
+        ).astype(jnp.bfloat16)
+
+    arr = jax.jit(
+        jax.shard_map(
+            _make_shard,
+            mesh=mesh,
+            in_specs=(),
+            out_specs=spec,
+            check_vma=False,
+        ),
+        out_shardings=sharding,
+    )()
+    jax.block_until_ready(arr)
+    return arr
+
+
 def _routing_tables_from_all_counts(
     mesh: Mesh, all_counts: np.ndarray
 ) -> tuple[
@@ -900,6 +1037,30 @@ def _routing_tables_from_all_counts(
     return (*tensors, send_by_core, recv_by_core)
 
 
+def _verify_dp_interleave_roundtrip(dp_c: Any, dp_in: jax.Array) -> bool:
+    dp_mid = dp_c(dp_in)
+    dp_back = dp_c(dp_mid)
+    jax.block_until_ready(dp_back)
+    ok = True
+    for s_exp, s_got in zip(
+        dp_in.addressable_shards, dp_back.addressable_shards, strict=True
+    ):
+        if not np.array_equal(
+            np.asarray(s_exp.data, dtype=jnp.float32),
+            np.asarray(s_got.data, dtype=jnp.float32),
+        ):
+            ok = False
+            break
+    dp_mid.delete()
+    dp_back.delete()
+    if jax.process_count() > 1:
+        gathered = multihost_utils.process_allgather(
+            np.asarray([int(ok)], dtype=np.int32), tiled=True
+        )
+        ok = bool(np.all(np.asarray(gathered) == 1))
+    return ok
+
+
 def _benchmark_tables(
     mesh: Mesh,
     *,
@@ -926,6 +1087,8 @@ def _benchmark_tables(
     xprof_dir: str | None,
     xprof_steps: int,
     extra_meta: dict[str, Any] | None = None,
+    dp_groups: tuple[tuple[int, ...], ...] | None = None,
+    topk: int = _DEFAULT_TOPK,
 ) -> dict[str, Any]:
     in1, ss1, out1, rs1, in2, out2, send_by_core, recv_by_core = tables
     eff_cap = max(recv_cap, int(recv_by_core.max()))
@@ -964,6 +1127,34 @@ def _benchmark_tables(
     tc1 = time.perf_counter()
     comb_c = comb_sm.lower(*comb_args).compile()
     comb_compile_s = time.perf_counter() - tc1
+
+    dp_c: Any = None
+    dp_in: jax.Array | None = None
+    dp_compile_s = 0.0
+    dp_token_rows = 0
+    dp_size = len(dp_groups[0]) if dp_groups else 0
+    dp_roundtrip_exact = False
+    if dp_groups is not None:
+        if rows_per_sender <= 0 or rows_per_sender % topk != 0:
+            raise ValueError(
+                f"rows_per_sender={rows_per_sender} must be divisible by topk={topk} "
+                "for --interleave-dp"
+            )
+        dp_token_rows = rows_per_sender // topk
+        if dp_token_rows <= 0 or dp_token_rows % dp_size != 0:
+            raise ValueError(
+                f"dp_token_rows={dp_token_rows} must be divisible by dp_size={dp_size}"
+            )
+        dp_sm = _compile_dp_interleave(mesh, dp_groups=dp_groups)
+        dp_in = _allocate_dp_interleave_bf16(
+            mesh, token_rows=dp_token_rows, hidden_size=hidden_size
+        )
+        tc2 = time.perf_counter()
+        dp_c = dp_sm.lower(dp_in).compile()
+        dp_compile_s = time.perf_counter() - tc2
+        dp_roundtrip_exact = _verify_dp_interleave_roundtrip(dp_c, dp_in)
+        if not dp_roundtrip_exact:
+            raise AssertionError(f"{label}: DP interleave round-trip mismatch")
 
     # Single un-timed round-trip identity check over each rank's sent prefix.
     disp_probe = disp_c(*disp_args)
@@ -1011,6 +1202,15 @@ def _benchmark_tables(
         steps=steps,
         sync_tag=f"comb_{label}",
     )
+    dp_stats: dict[str, float] | None = None
+    if dp_c is not None and dp_in is not None:
+        dp_stats = _time_fn(
+            dp_c,
+            (dp_in,),
+            warmup=warmup,
+            steps=steps,
+            sync_tag=f"dp_a2a_{label}",
+        )
 
     if xprof_dir is not None:
         case_xp_dir = os.path.join(xprof_dir, label)
@@ -1024,6 +1224,13 @@ def _benchmark_tables(
                 started = True
             _sync_all(f"xprof_started_{label}")
             for x_idx in range(xprof_steps):
+                if dp_c is not None and dp_in is not None:
+                    with jax.profiler.StepTraceAnnotation(
+                        "dp_interleave", step_num=x_idx
+                    ):
+                        dp_out = dp_c(dp_in)
+                        jax.block_until_ready(dp_out)
+                    dp_out.delete()
                 with jax.profiler.StepTraceAnnotation("dispatch", step_num=x_idx):
                     d_out = disp_c(*disp_args)
                     jax.block_until_ready(d_out)
@@ -1049,6 +1256,8 @@ def _benchmark_tables(
     # Release device arrays cleanly before next case.
     for arr in (*disp_inputs, *comb_inputs, in1, ss1, out1, rs1, in2, out2):
         arr.delete()
+    if dp_in is not None:
+        dp_in.delete()
 
     row_bytes = hidden_size * 2  # BF16 payload per routed row
     own_bytes = rows_per_sender * row_bytes
@@ -1090,7 +1299,11 @@ def _benchmark_tables(
             "p50": float(np.median(recv_by_core)),
             "max": max_recv_rows,
         },
-        "compile_s": {"dispatch": disp_compile_s, "combine": comb_compile_s},
+        "compile_s": {
+            "dispatch": disp_compile_s,
+            "combine": comb_compile_s,
+            **({"dp_interleave": dp_compile_s} if dp_stats is not None else {}),
+        },
         "dispatch_us": disp_stats,
         "combine_us": comb_stats,
         "roundtrip_exact": roundtrip_exact,
@@ -1098,13 +1311,43 @@ def _benchmark_tables(
         "comb_eff_gbs_own": comb_gbs_own,
         "comb_eff_gbs_hot_sender": comb_gbs_hot,
     }
+    if dp_stats is not None:
+        dp_remote_bytes = (dp_token_rows * (dp_size - 1) // dp_size) * hidden_size * 2
+        dp_gbs = (
+            (dp_remote_bytes / (dp_stats["p50_us"] * 1e-6)) / 1e9
+            if dp_stats["p50_us"] > 0
+            else 0.0
+        )
+        net_p50 = disp_stats["p50_us"] + comb_stats["p50_us"] + 2.0 * dp_stats["p50_us"]
+        rec.update(
+            {
+                "interleave_dp": True,
+                "dp_size": dp_size,
+                "dp_interleave_token_rows": dp_token_rows,
+                "dp_interleave_remote_bytes_per_core": dp_remote_bytes,
+                "dp_interleave_1x_us": dp_stats,
+                "dp_interleave_2x_p50_us": 2.0 * dp_stats["p50_us"],
+                "dp_interleave_2x_mean_us": 2.0 * dp_stats["mean_us"],
+                "dp_interleave_eff_gbs": dp_gbs,
+                "dp_interleave_roundtrip_exact": dp_roundtrip_exact,
+                "net_disp_comb_plus_2x_dp_p50_us": net_p50,
+            }
+        )
     if extra_meta:
         rec.update(extra_meta)
+    dp_msg = ""
+    if dp_stats is not None:
+        net_p50_us = (
+            disp_stats["p50_us"] + comb_stats["p50_us"] + 2.0 * dp_stats["p50_us"]
+        )
+        dp_msg = (
+            f" | dp_2x_p50={2.0 * dp_stats['p50_us']:.1f}us (net={net_p50_us:.1f}us)"
+        )
     _log(
         f"[{group}] {label}: "
         f"disp_p50={disp_stats['p50_us']:.1f}us ({disp_gbs_own:.1f} GB/s) | "
         f"comb_p50={comb_stats['p50_us']:.1f}us (own={comb_gbs_own:.1f}, "
-        f"hot={comb_gbs_hot:.1f} GB/s) | exact={roundtrip_exact} | "
+        f"hot={comb_gbs_hot:.1f} GB/s){dp_msg} | exact={roundtrip_exact} | "
         f"send_rows={send_by_core.tolist()} | "
         f"recv_rows={recv_by_core.tolist()}"
     )
@@ -1182,7 +1425,16 @@ def _run_replay_layer(
     use_cpu_ref: bool,
     xprof_dir: str | None,
     xprof_steps: int,
+    interleave_dp: bool = False,
+    dp_size: int = 4,
+    topk: int = _DEFAULT_TOPK,
 ) -> dict[str, Any]:
+    dp_groups: tuple[tuple[int, ...], ...] | None = None
+    eff_counts = counts_by_expert_layer
+    if interleave_dp:
+        dp_groups = _dp_peer_groups(ep_size, dp_size, mesh_rank_order)
+        eff_counts = _interleave_dp_counts(counts_by_expert_layer, dp_groups)
+
     slot_table, num_slots = _resolve_layer_slot_table(
         placement,
         layer_idx=layer_idx,
@@ -1190,9 +1442,7 @@ def _run_replay_layer(
         num_experts=num_experts,
         mesh_rank_order=mesh_rank_order,
     )
-    all_counts = _build_all_counts_from_expert_counts(
-        counts_by_expert_layer, slot_table, num_slots
-    )
+    all_counts = _build_all_counts_from_expert_counts(eff_counts, slot_table, num_slots)
     tables = _routing_tables_from_all_counts(mesh, all_counts)
     send_by_core, recv_by_core = tables[-2], tables[-1]
     rows_per_sender = max(rows_per_sender_floor, int(send_by_core.max()))
@@ -1203,7 +1453,18 @@ def _run_replay_layer(
     )
     max_recv = int(recv_by_core.max())
     mean_recv = max(1.0, float(recv_by_core.mean()))
-    label = f"replay_L{layer_idx}_{placement_tag}_s{num_slots}"
+    idp_tag = f"_idp{dp_size}" if interleave_dp else ""
+    label = f"replay_L{layer_idx}_{placement_tag}{idp_tag}_s{num_slots}"
+    extra_meta: dict[str, Any] = {
+        "moe_layer_idx": layer_idx,
+        "placement": placement_tag,
+        "num_slots": num_slots,
+        "num_copies": len(slot_table),
+    }
+    if dp_size >= 2 and ep_size % dp_size == 0 and len(mesh_rank_order) == ep_size:
+        extra_meta["xdp_slot_max"] = _xdp_slot_max(
+            all_counts, dp_size=dp_size, mesh_rank_order=mesh_rank_order
+        )
     return _benchmark_tables(
         mesh,
         group="replay_counts",
@@ -1219,12 +1480,9 @@ def _run_replay_layer(
         use_cpu_ref=use_cpu_ref,
         xprof_dir=xprof_dir,
         xprof_steps=xprof_steps,
-        extra_meta={
-            "moe_layer_idx": layer_idx,
-            "placement": placement_tag,
-            "num_slots": num_slots,
-            "num_copies": len(slot_table),
-        },
+        extra_meta=extra_meta,
+        dp_groups=dp_groups,
+        topk=topk,
     )
 
 
@@ -1250,6 +1508,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--layers", type=str, default="16,22,37,50")
     p.add_argument("--placement-json", type=str, default="")
     p.add_argument("--recv-cap", type=int, default=0)
+    p.add_argument("--interleave-dp", action="store_true")
+    p.add_argument("--dp-size", type=int, default=4)
     p.add_argument("--dry-run-cpu", action="store_true")
     p.add_argument("--cpu-devices", type=int, default=4)
     return p.parse_args(argv)
@@ -1257,6 +1517,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.interleave_dp and not args.replay_counts_npz:
+        raise ValueError("--interleave-dp requires --replay-counts-npz")
     if args.num_processes > 1:
         if not args.coordinator_addr:
             raise ValueError("--coordinator-addr is required when --num-processes > 1")
@@ -1309,10 +1571,6 @@ def main(argv: list[str] | None = None) -> int:
         steps = args.steps
         warmup = args.warmup
 
-    if num_experts % ep_size != 0:
-        raise ValueError(
-            f"num_experts={num_experts} must be divisible by ep_size={ep_size}"
-        )
     if not args.out_dir.startswith("gs://"):
         os.makedirs(args.out_dir, exist_ok=True)
     if jax.process_count() > 1:
@@ -1320,9 +1578,10 @@ def main(argv: list[str] | None = None) -> int:
 
     xprof_root: str | None = None
     if args.capture_xprof and not use_cpu:
-        xprof_root = os.path.join(args.out_dir, "xprof")
-        if not xprof_root.startswith("gs://"):
-            os.makedirs(xprof_root, exist_ok=True)
+        xp_dir_candidate = os.path.join(args.out_dir, "xprof")
+        if not xp_dir_candidate.startswith("gs://"):
+            os.makedirs(xp_dir_candidate, exist_ok=True)
+        xprof_root = xp_dir_candidate
 
     results: list[dict[str, Any]] = []
     if args.replay_counts_npz:
@@ -1332,12 +1591,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"Replay npz ep_size={counts_by_expert.shape[1]} != mesh {ep_size}"
             )
         num_experts = int(counts_by_expert.shape[2])
+        if num_experts % ep_size != 0:
+            raise ValueError(
+                f"num_experts={num_experts} must be divisible by ep_size={ep_size}"
+            )
         if npz_rank_order is not None and len(npz_rank_order) == ep_size:
             mesh_rank_order = npz_rank_order
         elif not use_cpu:
             from vllm_torchtpu.distributed.ep_mesh import ep_rank_order
 
-            mesh_rank_order = ep_rank_order()
+            detected_order = ep_rank_order()
+            mesh_rank_order = (
+                detected_order if detected_order is not None else tuple(range(ep_size))
+            )
         else:
             mesh_rank_order = tuple(range(ep_size))
 
@@ -1356,10 +1622,10 @@ def main(argv: list[str] | None = None) -> int:
         _log(
             f"[init-replay] backend={backend} ep_size={ep_size} hidden={hidden_size} "
             f"experts={num_experts} layers={replay_layers} placement={placement_tag} "
+            f"interleave_dp={args.interleave_dp} dp_size={args.dp_size} "
             f"warmup={warmup} steps={steps} processes={jax.process_count()}"
         )
         for layer_idx in replay_layers:
-            xp_dir = xprof_root if xprof_root is not None else None
             rec = _run_replay_layer(
                 mesh,
                 layer_idx=layer_idx,
@@ -1375,11 +1641,18 @@ def main(argv: list[str] | None = None) -> int:
                 warmup=warmup,
                 steps=steps,
                 use_cpu_ref=use_cpu,
-                xprof_dir=xp_dir,
+                xprof_dir=xprof_root,
                 xprof_steps=args.xprof_steps,
+                interleave_dp=bool(args.interleave_dp),
+                dp_size=args.dp_size,
+                topk=topk,
             )
             results.append(rec)
     else:
+        if num_experts % ep_size != 0:
+            raise ValueError(
+                f"num_experts={num_experts} must be divisible by ep_size={ep_size}"
+            )
         slot_map = build_expert_to_slot_map(ep_size, num_experts, None)
         cases = _build_default_cases(
             uniform_rows=uniform_rows,

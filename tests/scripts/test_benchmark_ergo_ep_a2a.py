@@ -288,3 +288,153 @@ def test_benchmark_replay_dry_run_cpu_roundtrip(tmp_path: Path, mode: str):
             assert r["num_slots"] == 20 and r["num_copies"] == 2
         else:
             assert r["num_slots"] == 16 and r["num_copies"] == 1
+
+
+def test_interleave_dp_counts_conservation_and_xdp_reduction():
+    """Tests DP peer grouping, cyclic count averaging, and ``xdp_slot_max``."""
+    ep, dp_size, tp_size, num_experts = 32, 4, 8, 256
+    base_perm = [0, 1, 6, 7, 2, 3, 4, 5]
+    order = tuple(d * tp_size + p for d in range(dp_size) for p in base_perm)
+    dp_groups = bench._dp_peer_groups(ep, dp_size, order)
+    assert len(dp_groups) == tp_size
+    assert dp_groups[0] == (0, 8, 16, 24)
+    assert dp_groups[2] == (4, 12, 20, 28)
+
+    rng = np.random.default_rng(7)
+    counts = np.zeros((ep, num_experts), dtype=np.int32)
+    # Expert 105 lives on DP host 1 (ep_rank 13), so DP0 bursting to E105 is remote.
+    for core in range(ep):
+        if order[core] // tp_size == 0:
+            counts[core, 105] = 1024
+        else:
+            probs = np.ones(num_experts) / num_experts
+            counts[core] = rng.multinomial(1024, probs).astype(np.int32)
+
+    st, ns = bench._resolve_layer_slot_table(
+        None,
+        layer_idx=0,
+        ep_size=ep,
+        num_experts=num_experts,
+        mesh_rank_order=order,
+    )
+    ac_before = bench._build_all_counts_from_expert_counts(counts, st, ns)
+    xdp_before = bench._xdp_slot_max(ac_before, dp_size=dp_size, mesh_rank_order=order)
+    interleaved = bench._interleave_dp_counts(counts, dp_groups)
+    np.testing.assert_array_equal(interleaved.sum(axis=1), counts.sum(axis=1))
+    for peers in dp_groups:
+        np.testing.assert_array_equal(
+            interleaved[list(peers), :].sum(axis=0),
+            counts[list(peers), :].sum(axis=0),
+        )
+        per_e = counts[list(peers), :].sum(axis=0)
+        lo = (per_e // dp_size)[None, :]
+        assert np.all(interleaved[list(peers), :] >= lo)
+        assert np.all(interleaved[list(peers), :] <= lo + 1)
+
+    ac_after = bench._build_all_counts_from_expert_counts(interleaved, st, ns)
+    xdp_after = bench._xdp_slot_max(ac_after, dp_size=dp_size, mesh_rank_order=order)
+    assert xdp_before == 8192
+    assert xdp_after < 2100
+
+
+@pytest.mark.parametrize("mode", ["base", "v2"])
+def test_benchmark_replay_interleave_dp_dry_run_cpu(tmp_path: Path, mode: str):
+    """Runs ``--replay-counts-npz --interleave-dp`` end to end on CPU."""
+    ep, num_experts, topk = 4, 16, 4
+    order = (2, 0, 3, 1)
+    phys_map = _physical_slot_map(ep, num_experts, order)
+    true_counts = np.zeros((1, ep, num_experts), dtype=np.int32)
+    # Give each rank 16 routes (4 tokens at topk=4, 1 per DP peer).
+    true_counts[0, order.index(0), 0] = 16
+    true_counts[0, order.index(1), 5] = 16
+    true_counts[0, order.index(2), 9] = 16
+    true_counts[0, order.index(3), 13] = 16
+    all_counts = np.zeros_like(true_counts)
+    for g in range(num_experts):
+        all_counts[:, :, phys_map[g]] = true_counts[:, :, g]
+
+    npz_path = tmp_path / "step_idp.npz"
+    np.savez(
+        npz_path,
+        all_counts=all_counts,
+        expert_to_slot=phys_map,
+        ep_rank_order=np.asarray(order, dtype=np.int32),
+    )
+
+    extra_args: list[str] = []
+    if mode == "v2":
+        p_path = tmp_path / "v2.json"
+        s2e = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3]
+        c0 = [s2e.index(g) for g in range(num_experts)]
+        c1 = [len(s2e) - 1 - s2e[::-1].index(g) for g in range(num_experts)]
+        p_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "ep_size": ep,
+                    "num_experts": num_experts,
+                    "ep_rank_order_applied": False,
+                    "expert_to_slot": [[c0, c1]],
+                    "slot_to_expert": [s2e],
+                }
+            ),
+            encoding="utf-8",
+        )
+        extra_args = ["--placement-json", str(p_path)]
+
+    out_dir = tmp_path / f"out_idp_{mode}"
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(repo_root), str(repo_root / "src")]),
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "benchmark_ergo_ep_a2a.py"),
+            "--dry-run-cpu",
+            "--cpu-devices",
+            str(ep),
+            "--hidden-size",
+            "32",
+            "--topk",
+            str(topk),
+            "--replay-counts-npz",
+            str(npz_path),
+            "--layers",
+            "0",
+            "--interleave-dp",
+            "--dp-size",
+            str(ep),
+            "--steps",
+            "2",
+            "--warmup",
+            "1",
+            "--out-dir",
+            str(out_dir),
+            *extra_args,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    res = json.loads((out_dir / "ep_a2a_results.json").read_text(encoding="utf-8"))
+    assert len(res["results"]) == 1
+    r = res["results"][0]
+    assert r["roundtrip_exact"] is True
+    assert r["dp_interleave_roundtrip_exact"] is True
+    assert r["interleave_dp"] is True
+    assert r["dp_size"] == 4
+    assert r["dp_interleave_token_rows"] == 4
+    assert r["dp_interleave_2x_p50_us"] == pytest.approx(
+        2.0 * r["dp_interleave_1x_us"]["p50_us"]
+    )
+    assert r["net_disp_comb_plus_2x_dp_p50_us"] == pytest.approx(
+        r["dispatch_us"]["p50_us"]
+        + r["combine_us"]["p50_us"]
+        + r["dp_interleave_2x_p50_us"]
+    )
+    assert r["send_rows_per_core"] == [16, 16, 16, 16]
+    assert r["xdp_slot_max"] == 4
