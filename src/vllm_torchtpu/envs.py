@@ -223,6 +223,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
+    VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1429,6 +1430,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets (t_shard > 8 and t_shard % dp_size == 0) inside Ergo EP A2A.
     "VLLM_TPU_ERGO_EP_DP_INTERLEAVE": env_bool(
         "VLLM_TPU_ERGO_EP_DP_INTERLEAVE", default=False
+    ),
+    # Fuse Ergo EP post-combine unpermute and top-k weighted reduction into a
+    # column-tiled Pallas MXU kernel (eliminating HBM gather_fusion/copy).
+    "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE": env_bool(
+        "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

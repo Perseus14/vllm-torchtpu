@@ -73,6 +73,7 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `USE_MOE_SPARSE_CORE` | `True` | Enables TPU SparseCore offload for MoE token permutation and ragged gather/reduce. The SparseCore kernels are validated on TPU v5p, v6e, 7, and 7x; other chips fall back to TensorCore. |
+| `VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE` | `False` | Opt-in. Fuses the Ergo EP all-to-all post-combine unpermute and top-k weighted sum into a column-tiled Pallas TensorCore kernel on native combine buffers, eliminating HBM gather/layout-copy intermediates. |
 | `ONEHOT_MOE_PERMUTE_THRESHOLD` | `None` | Token threshold for switching between one-hot matmul and SparseCore sort/permute in MoE routing. |
 | `USE_MOE_FUSED_EP_KERNEL` | `False` | Enables the fused Expert-Parallel (`EP`) Pallas MoE kernel. |
 | `MOE_FUSED_EP_KERNEL_IMPL` | `None` | Selects a specific fused EP MoE kernel implementation (`"v2"` or `"adaptive"`); setting it also enables fused EP. |

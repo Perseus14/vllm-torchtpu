@@ -21,6 +21,8 @@ import jax
 import jax.numpy as jnp
 import torch
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
@@ -70,6 +72,11 @@ _GATHER_CHUNK_ROWS = 1024
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
 _DP_INTERLEAVE_MIN_T_SHARD = 8
+_COMBINE_T_CHUNK = 128
+_COMBINE_R_TILE = 1024
+_COMBINE_C_TILE_LARGE = 512
+_COMBINE_C_TILE_SMALL = 128
+_COMBINE_VMEM_FRACTION = 0.8
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -684,7 +691,179 @@ def _select_tier_branch_idx(max_recv: jax.Array, tiers: tuple[int, ...]) -> jax.
     return jnp.sum(max_recv > bounds, dtype=jnp.int32)
 
 
-def _reduce_combine_outputs(
+def _try_get_tpu_info() -> Any | None:
+    """Return active TPU hardware info (real or abstract mesh), or None on CPU."""
+    try:
+        return pltpu.get_tpu_info()
+    except ValueError:
+        return None
+
+
+def _build_combine_selector_chunk(
+    inv_2d_chunk: jax.Array,
+    valid_2d_chunk: jax.Array,
+    topk_weights_chunk: jax.Array,
+    *,
+    r_pad: int,
+    t_pad: int,
+    topk_weights_float32: bool,
+    in_dtype: jnp.dtype,
+    out_dtype: jnp.dtype,
+) -> tuple[tuple[jax.Array, ...], jax.Array]:
+    """Build selector matrix chunk(s) and valid source-row mask."""
+    weight_dtype = jnp.float32 if topk_weights_float32 else out_dtype
+    w = jnp.where(valid_2d_chunk, topk_weights_chunk.astype(weight_dtype), 0)
+    safe_inv = jnp.where(valid_2d_chunk, inv_2d_chunk, -1)
+    one_hot = jax.nn.one_hot(safe_inv, r_pad, dtype=jnp.float32)
+    sel = (one_hot * w.astype(jnp.float32)[:, :, None]).sum(axis=1)
+    row_valid = jnp.any(one_hot > 0, axis=(0, 1))
+    rows = inv_2d_chunk.shape[0]
+    if t_pad > rows:
+        sel = jnp.pad(sel, ((0, t_pad - rows), (0, 0)))
+
+    if in_dtype != jnp.bfloat16:
+        return (sel.astype(in_dtype),), row_valid
+    s_hi = sel.astype(jnp.bfloat16)
+    if not topk_weights_float32:
+        return (s_hi,), row_valid
+    # 3 BF16 passes span all 24 float32 mantissa bits without losing weight precision.
+    rem1 = sel - s_hi.astype(jnp.float32)
+    s_mid = rem1.astype(jnp.bfloat16)
+    s_lo = (rem1 - s_mid.astype(jnp.float32)).astype(jnp.bfloat16)
+    return (s_hi, s_mid, s_lo), row_valid
+
+
+def _matmul_selector_accum(
+    c_clean: jax.Array,
+    s_refs: tuple[Any, ...],
+    acc: jax.Array,
+) -> jax.Array:
+    """Accumulate ``sum_i (s_refs[i] @ c_clean)`` in float32."""
+    for s_ref in s_refs:
+        acc = acc + jnp.matmul(s_ref[...], c_clean, preferred_element_type=jnp.float32)
+    return acc
+
+
+def _combine_reduce_kernel(
+    *refs: Any,
+    is_split_3d: bool,
+    r_tile: int,
+    c_tile: int,
+    n_r: int,
+    n_sel: int,
+    half_cols: int,
+    out_dtype: jnp.dtype,
+) -> None:
+    """Stream native 2-D/3-D combine buffer tiles into ``(t_pad, hidden)``."""
+    n_halves = 2 if is_split_3d else 1
+    s_refs = refs[:n_sel]
+    rv_ref, c_ref, out_hbm_ref = refs[n_sel : n_sel + 3]
+    acc_refs = refs[n_sel + 3 : n_sel + 3 + n_halves]
+    out_refs = refs[n_sel + 3 + n_halves : n_sel + 3 + 2 * n_halves]
+    sem = refs[n_sel + 3 + 2 * n_halves]
+    ci, ri = pl.program_id(0), pl.program_id(1)
+
+    @pl.when(ri == 0)
+    def _zero() -> None:
+        for acc_ref in acc_refs:
+            acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    c_blk = c_ref[...]
+    rv = jnp.broadcast_to(rv_ref[:, 0:1], (r_tile, c_tile))
+    # Clear unused/invalid source rows in VMEM before MXU matmul so 0 * NaN
+    # cannot leak from uninitialized combine_out slots.
+    for h in range(n_halves):
+        c_half = c_blk[:, h, :] if is_split_3d else c_blk
+        c_clean = jnp.where(rv, c_half, 0)
+        acc_refs[h][...] = _matmul_selector_accum(c_clean, s_refs, acc_refs[h][...])
+
+    @pl.when(ri == n_r - 1)
+    def _store() -> None:
+        dmas = []
+        for h in range(n_halves):
+            out_refs[h][...] = acc_refs[h][...].astype(out_dtype)
+            dmas.append(
+                pltpu.make_async_copy(
+                    out_refs[h],
+                    out_hbm_ref.at[:, pl.ds(h * half_cols + ci * c_tile, c_tile)],
+                    sem.at[h],
+                )
+            )
+        for dma in dmas:
+            dma.start()
+        for dma in dmas:
+            dma.wait()
+
+
+def _run_pallas_combine_chunk(
+    combine_padded: jax.Array,
+    selectors: tuple[jax.Array, ...],
+    rv_2d: jax.Array,
+    *,
+    t_pad: int,
+    r_pad: int,
+    hidden_size: int,
+    out_dtype: jnp.dtype,
+    tpu_info: Any | None,
+) -> jax.Array:
+    """Run one Pallas combine-reduction chunk on native 3-D or 2-D layout."""
+    is_split_3d = combine_padded.ndim == 3
+    n_halves = 2 if is_split_3d else 1
+    minor_cols = hidden_size // n_halves
+    c_tile = (
+        _COMBINE_C_TILE_LARGE
+        if minor_cols % _COMBINE_C_TILE_LARGE == 0
+        else _COMBINE_C_TILE_SMALL
+    )
+    r_tile = min(_COMBINE_R_TILE, r_pad)
+    n_sel = len(selectors)
+    interpret = tpu_info is None
+
+    sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci, ri: (0, ri))
+    rv_spec = pl.BlockSpec((r_tile, 128), lambda ci, ri: (ri, 0))
+    c_shape = (r_tile, 2, c_tile) if is_split_3d else (r_tile, c_tile)
+    c_spec = pl.BlockSpec(
+        c_shape,
+        (lambda ci, ri: (ri, 0, ci)) if is_split_3d else (lambda ci, ri: (ri, ci)),
+    )
+    scratch_shapes: list[Any] = [
+        *(pltpu.VMEM((t_pad, c_tile), jnp.float32),) * n_halves,
+        *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * n_halves,
+        pltpu.SemaphoreType.DMA((n_halves,)),
+    ]
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary"),
+            vmem_limit_bytes=int(tpu_info.vmem_capacity_bytes * _COMBINE_VMEM_FRACTION),
+        )
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _combine_reduce_kernel,
+            is_split_3d=is_split_3d,
+            r_tile=r_tile,
+            c_tile=c_tile,
+            n_r=r_pad // r_tile,
+            n_sel=n_sel,
+            half_cols=minor_cols,
+            out_dtype=out_dtype,
+        ),
+        out_shape=jax.ShapeDtypeStruct((t_pad, hidden_size), out_dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(minor_cols // c_tile, r_pad // r_tile),
+            in_specs=[*(sel_spec,) * n_sel, rv_spec, c_spec],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=scratch_shapes,
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(*selectors, rv_2d, combine_padded)
+
+
+def _reduce_combine_mxu_fallback(
     combine_out: jax.Array,
     inv_perm: jax.Array,
     valid_2d: jax.Array,
@@ -696,7 +875,133 @@ def _reduce_combine_outputs(
     topk_weights_float32: bool,
     out_dtype: jnp.dtype,
 ) -> jax.Array:
+    """Pure-JAX one-hot contraction fallback for unaligned test shapes."""
+    selectors, row_valid = _build_combine_selector_chunk(
+        inv_perm.reshape((t_shard, topk)),
+        valid_2d,
+        topk_weights,
+        r_pad=t_shard * topk,
+        t_pad=t_shard,
+        topk_weights_float32=topk_weights_float32,
+        in_dtype=combine_out.dtype,
+        out_dtype=out_dtype,
+    )
+    bcast = (slice(None),) + (None,) * (combine_out.ndim - 1)
+    c_clean = jnp.where(row_valid[bcast], combine_out, 0)
+    eqn = "tr,rhc->thc" if combine_out.ndim == 3 else "tr,rc->tc"
+    dots = [
+        jnp.einsum(eqn, sel, c_clean, preferred_element_type=jnp.float32)
+        for sel in selectors
+    ]
+    acc = dots[0]
+    for dot in dots[1:]:
+        acc = acc + dot
+    return acc.astype(out_dtype).reshape((t_shard, hidden_size))
+
+
+def _reduce_combine_outputs_fused(
+    combine_out: jax.Array,
+    inv_perm: jax.Array,
+    valid_2d: jax.Array,
+    topk_weights: jax.Array,
+    *,
+    t_shard: int,
+    topk: int,
+    hidden_size: int,
+    topk_weights_float32: bool,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Fused column-tiled unpermute + weighted reduction directly off combine_out."""
+    is_split_3d = combine_out.ndim == 3
+    minor_cols = hidden_size // 2 if is_split_3d else hidden_size
+    if (
+        combine_out.dtype != jnp.bfloat16
+        or out_dtype != jnp.bfloat16
+        or minor_cols % _COMBINE_C_TILE_SMALL != 0
+    ):
+        return _reduce_combine_mxu_fallback(
+            combine_out,
+            inv_perm,
+            valid_2d,
+            topk_weights,
+            t_shard=t_shard,
+            topk=topk,
+            hidden_size=hidden_size,
+            topk_weights_float32=topk_weights_float32,
+            out_dtype=out_dtype,
+        )
+
+    n_routes = t_shard * topk
+    r_align = _COMBINE_R_TILE if n_routes > _COMBINE_R_TILE else 8
+    r_pad = ((n_routes + r_align - 1) // r_align) * r_align
+    if r_pad > n_routes:
+        pad_axes = (
+            ((0, r_pad - n_routes), (0, 0), (0, 0))
+            if is_split_3d
+            else ((0, r_pad - n_routes), (0, 0))
+        )
+        combine_padded = jnp.pad(combine_out, pad_axes)
+    else:
+        combine_padded = combine_out
+
+    inv_2d = inv_perm.reshape((t_shard, topk))
+    tpu_info = _try_get_tpu_info()
+    chunks: list[jax.Array] = []
+    for t_start in range(0, t_shard, _COMBINE_T_CHUNK):
+        t_end = min(t_start + _COMBINE_T_CHUNK, t_shard)
+        rows = t_end - t_start
+        t_pad = ((rows + 7) // 8) * 8
+        selectors, row_valid = _build_combine_selector_chunk(
+            inv_2d[t_start:t_end],
+            valid_2d[t_start:t_end],
+            topk_weights[t_start:t_end],
+            r_pad=r_pad,
+            t_pad=t_pad,
+            topk_weights_float32=topk_weights_float32,
+            in_dtype=combine_out.dtype,
+            out_dtype=out_dtype,
+        )
+        rv_2d = jnp.broadcast_to(row_valid[:, None], (r_pad, 128))
+        out_chunk = _run_pallas_combine_chunk(
+            combine_padded,
+            selectors,
+            rv_2d,
+            t_pad=t_pad,
+            r_pad=r_pad,
+            hidden_size=hidden_size,
+            out_dtype=out_dtype,
+            tpu_info=tpu_info,
+        )
+        chunks.append(out_chunk[:rows])
+    return chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0)
+
+
+def _reduce_combine_outputs(
+    combine_out: jax.Array,
+    inv_perm: jax.Array,
+    valid_2d: jax.Array,
+    topk_weights: jax.Array,
+    *,
+    t_shard: int,
+    topk: int,
+    hidden_size: int,
+    topk_weights_float32: bool,
+    out_dtype: jnp.dtype,
+    fuse_combine_reduce: bool = False,
+) -> jax.Array:
     """Unpermute combined rows in their native shape, weight, and sum in chunks."""
+    if fuse_combine_reduce:
+        return _reduce_combine_outputs_fused(
+            combine_out,
+            inv_perm,
+            valid_2d,
+            topk_weights,
+            t_shard=t_shard,
+            topk=topk,
+            hidden_size=hidden_size,
+            topk_weights_float32=topk_weights_float32,
+            out_dtype=out_dtype,
+        )
     out_tail = combine_out.shape[1:]
     bcast_tail = (1,) * len(out_tail)
     weight_dtype = jnp.float32 if topk_weights_float32 else out_dtype
@@ -752,6 +1057,7 @@ def ergo_ep_all_to_all_local(
     num_slots: int | None = None,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
+    fuse_combine_reduce: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -917,6 +1223,11 @@ def ergo_ep_all_to_all_local(
             None,
         )
 
+    use_fused_combine = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
+        if fuse_combine_reduce is None
+        else fuse_combine_reduce
+    )
     out_shard = _reduce_combine_outputs(
         combine_out,
         inv_perm,
@@ -927,6 +1238,7 @@ def ergo_ep_all_to_all_local(
         hidden_size=hidden_size,
         topk_weights_float32=topk_weights_float32,
         out_dtype=x_shard.dtype,
+        fuse_combine_reduce=use_fused_combine,
     )
     if use_dp_interleave:
         assert dp_groups is not None
@@ -959,6 +1271,7 @@ def ergo_ep_all_to_all(
     num_slots: int | None = None,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
+    fuse_combine_reduce: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -977,6 +1290,7 @@ def ergo_ep_all_to_all(
         num_slots=num_slots,
         dp_groups=dp_groups,
         dp_interleave=dp_interleave,
+        fuse_combine_reduce=fuse_combine_reduce,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -1055,6 +1369,7 @@ def _build_ergo_ep_a2a_op(
     num_slots: int | None = None,
     slot_map_copies: int = 1,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
+    fuse_combine_reduce: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -1072,6 +1387,7 @@ def _build_ergo_ep_a2a_op(
         use_slot_map_input,
         copies_key,
         dp_groups,
+        fuse_combine_reduce,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1090,6 +1406,7 @@ def _build_ergo_ep_a2a_op(
         expert_output_norm_eps=expert_output_norm_eps,
         num_slots=effective_slots,
         dp_groups=dp_groups,
+        fuse_combine_reduce=fuse_combine_reduce,
     )
 
     def run_bf16(
@@ -1265,6 +1582,7 @@ def prebuild_ergo_ep_all_to_all(
     slot_map_copies: int = 1,
     dp_interleave: bool | None = None,
     dp_size: int | None = None,
+    fuse_combine_reduce: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1287,6 +1605,11 @@ def prebuild_ergo_ep_all_to_all(
         if (use_idp and resolved_dp_size > 1)
         else None
     )
+    use_fused_combine = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
+        if fuse_combine_reduce is None
+        else fuse_combine_reduce
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -1302,11 +1625,12 @@ def prebuild_ergo_ep_all_to_all(
         num_slots=effective_slots,
         slot_map_copies=slot_map_copies,
         dp_groups=dp_groups,
+        fuse_combine_reduce=use_fused_combine,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
-        " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d)",
+        " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d) | fuse_combine=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -1315,5 +1639,6 @@ def prebuild_ergo_ep_all_to_all(
         use_slot_map_input,
         dp_groups is not None,
         resolved_dp_size,
+        use_fused_combine,
     )
     return op, rank_buf
