@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_SHARDED_MARKOV: bool = True
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
+    VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1423,6 +1424,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
         "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
+    ),
+    # Interleave MoE tokens across DP peer cores at fixed TP rank for prefill
+    # buckets (t_shard > 8 and t_shard % dp_size == 0) inside Ergo EP A2A.
+    "VLLM_TPU_ERGO_EP_DP_INTERLEAVE": env_bool(
+        "VLLM_TPU_ERGO_EP_DP_INTERLEAVE", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

@@ -209,6 +209,7 @@ class ErgoRoutedExperts(nn.Module):
         *,
         ep_size: int,
         ep_rank: int,
+        dp_size: int = 1,
         quantization: str | None = None,
         norm_eps: float | None = None,
         moe_layer_idx: int | None = None,
@@ -224,6 +225,7 @@ class ErgoRoutedExperts(nn.Module):
         self.use_ep = ep_size > 1
         self.ep_size = ep_size
         self.ep_rank = ep_rank
+        self.dp_size = dp_size
         local_ids = compute_local_expert_ids(self.num_experts, ep_size, ep_rank)
         owned = range(self.num_experts) if local_ids is None else sorted(local_ids)
         # fused_moe_func maps global to local ids by subtracting the first one.
@@ -387,6 +389,7 @@ class ErgoRoutedExperts(nn.Module):
                 use_slot_map_input=self.logical_expert_to_slot is not None,
                 num_slots=self.num_slots,
                 slot_map_copies=slot_copies,
+                dp_size=self.dp_size,
             )
             if built is not None:
                 self._ep_a2a_op, self._ep_a2a_rank = built
@@ -676,6 +679,7 @@ class ErgoMoE(nn.Module):
             dtype,
             ep_size=ep_size,
             ep_rank=ep_rank if use_ep else 0,
+            dp_size=dp_size if use_ep else 1,
             quantization=quantization,
             norm_eps=config.rms_norm_eps,
             moe_layer_idx=moe_layer_idx,

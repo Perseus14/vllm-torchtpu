@@ -84,6 +84,79 @@ def test_placement_env_default_off_and_compile_hashed(monkeypatch):
     )
 
 
+def test_dp_interleave_env_default_off_and_compile_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_DP_INTERLEAVE`` defaults False and is compile-hashed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE is False
+    assert "VLLM_TPU_ERGO_EP_DP_INTERLEAVE" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE", "1")
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"]
+        is True
+    )
+
+
+def test_build_dp_peer_groups_and_prebuild_ops_keying(monkeypatch):
+    """``build_dp_peer_groups`` pairs TP peers across DP and keys ``_OPS``."""
+    base_perm = (0, 1, 6, 7, 2, 3, 4, 5)
+    order = tuple(d * 8 + p for d in range(4) for p in base_perm)
+    groups = a2a_ops.build_dp_peer_groups(32, 4, order)
+    assert len(groups) == 8
+    assert groups[0] == (0, 8, 16, 24)
+    assert groups[2] == (4, 12, 20, 28)
+
+    with pytest.raises(ValueError, match="must be > 1 and divide ep_size"):
+        a2a_ops.build_dp_peer_groups(32, 1, order)
+    with pytest.raises(ValueError, match="must be > 1 and divide ep_size"):
+        a2a_ops.build_dp_peer_groups(32, 3, order)
+
+    ep = 4
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: ep})
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del fn, mesh, input_partition_specs, output_partition_specs
+
+        class _Op:
+            def register_fake(self, _f):
+                return None
+
+        return _Op()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (2, 0, 3, 1))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    common = dict(
+        num_experts=16,
+        topk=4,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=None,
+        topk_weights_float32=False,
+        expert_output_norm_eps=1e-6,
+        has_scales=False,
+        device=torch.device("cpu"),
+    )
+    op_off, _ = a2a_ops.prebuild_ergo_ep_all_to_all(
+        **common, dp_interleave=False, dp_size=4
+    )
+    op_dp1, _ = a2a_ops.prebuild_ergo_ep_all_to_all(
+        **common, dp_interleave=True, dp_size=1
+    )
+    op_on, _ = a2a_ops.prebuild_ergo_ep_all_to_all(
+        **common, dp_interleave=True, dp_size=4
+    )
+    assert op_dp1 is op_off
+    assert op_on is not op_off
+    assert len(a2a_ops._OPS) == 2
+
+
 def test_parse_placement_validation_and_bijection():
     """Validates 1-to-1 permutations, metadata fields, and rejects bad tables."""
     p0 = [2, 0, 3, 1]
@@ -719,8 +792,14 @@ def test_sharded_runai_scattered_row_reassembly(monkeypatch, tmp_path):
     torch.testing.assert_close(loaded["layers.1.attn.weight"], other)
 
 
-def _run_jax_shard_map_slot_map_case(use_mxfp4: bool, mode: str = "v1") -> None:
-    ep, num_experts, t_shard, topk = 4, 16, 3, 4
+def _run_jax_shard_map_slot_map_case(
+    use_mxfp4: bool,
+    mode: str = "v1",
+    *,
+    dp_interleave: bool = False,
+    t_shard: int = 3,
+) -> None:
+    ep, num_experts, topk = 4, 16, 4
     replicated = mode == "v2_replica"
     num_slots = 20 if replicated else num_experts
     devices = jax.devices("cpu")
@@ -743,7 +822,14 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool, mode: str = "v1") -> None:
             ),
         )
         proc = subprocess.run(
-            [sys.executable, __file__, str(int(use_mxfp4)), mode],
+            [
+                sys.executable,
+                __file__,
+                str(int(use_mxfp4)),
+                mode,
+                str(int(dp_interleave)),
+                str(t_shard),
+            ],
             env=env,
             capture_output=True,
             text=True,
@@ -898,27 +984,81 @@ def _run_jax_shard_map_slot_map_case(use_mxfp4: bool, mode: str = "v1") -> None:
     )
     assert w1_j.addressable_shards[0].data.shape[0] == e_local
 
+    dp_groups = (
+        a2a_ops.build_dp_peer_groups(ep, ep, mesh_order) if dp_interleave else None
+    )
     with (
         patch.object(jax.lax, "ragged_all_to_all", _semantic_ragged_all_to_all),
         patch.object(fused_moe_gmm, "gmm_wrapper", _semantic_gmm_wrapper),
     ):
-        actual_j = jax.jit(
+        fn_kw = dict(
+            mesh=mesh,
+            ep_size=ep,
+            num_experts=num_experts,
+            topk=topk,
+            activation="relu2_no_mul",
+            expert_to_slot=tuple(range(num_experts)),
+            rhs_quant_dtype=jnp.float4_e2m1fn if use_mxfp4 else None,
+            topk_weights_float32=False,
+            expert_output_norm_eps=1e-6,
+            num_slots=num_slots,
+        )
+        jitted_idp = jax.jit(
             lambda *a: a2a_ops.ergo_ep_all_to_all(
                 *a[:-1],
-                mesh=mesh,
-                ep_size=ep,
-                num_experts=num_experts,
-                topk=topk,
-                activation="relu2_no_mul",
-                expert_to_slot=tuple(range(num_experts)),
-                rhs_quant_dtype=jnp.float4_e2m1fn if use_mxfp4 else None,
-                topk_weights_float32=False,
-                expert_output_norm_eps=1e-6,
                 slot_map_override=a[-1],
-                num_slots=num_slots,
+                dp_groups=dp_groups,
+                dp_interleave=dp_interleave,
+                **fn_kw,
             )
-        )(x_j, w1_j, w2_j, w1s_j, w2s_j, tw_j, ti_j, eos_j, rank_j, slot_map_j)
+        )
+        call_args = (
+            x_j,
+            w1_j,
+            w2_j,
+            w1s_j,
+            w2s_j,
+            tw_j,
+            ti_j,
+            eos_j,
+            rank_j,
+            slot_map_j,
+        )
+        if dp_interleave:
+            hlo_text = jitted_idp.lower(*call_args).as_text()
+            expect_a2a = t_shard > a2a_ops._DP_INTERLEAVE_MIN_T_SHARD and (
+                t_shard % ep == 0
+            )
+            has_a2a = "stablehlo.all_to_all" in hlo_text
+            assert has_a2a == expect_a2a, (
+                f"t_shard={t_shard} expect_a2a={expect_a2a}, got {has_a2a}"
+            )
+        actual_j = jitted_idp(*call_args)
         actual_np = np.asarray(jax.device_get(actual_j), dtype=np.float32)
+
+        if dp_interleave:
+            # Verify exact parity with dp_interleave=False on identical inputs.
+            base_j = jax.jit(
+                lambda *a: a2a_ops.ergo_ep_all_to_all(
+                    *a[:-1],
+                    slot_map_override=a[-1],
+                    dp_groups=dp_groups,
+                    dp_interleave=False,
+                    **fn_kw,
+                )
+            )(*call_args)
+            base_np = np.asarray(jax.device_get(base_j), dtype=np.float32)
+            base_t = (
+                torch.from_numpy(base_np)
+                .to(torch.bfloat16)
+                .reshape(ep, t_shard, hidden)
+            )
+            actual = (
+                torch.from_numpy(actual_np)
+                .to(torch.bfloat16)
+                .reshape(ep, t_shard, hidden)
+            )
+            torch.testing.assert_close(actual, base_t, rtol=1e-3, atol=2**-6)
 
     actual = torch.from_numpy(actual_np).to(torch.bfloat16).reshape(ep, t_shard, hidden)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2**-4)
@@ -934,6 +1074,23 @@ def test_jax_shard_map_slot_map_override_parity(use_mxfp4: bool):
 def test_jax_shard_map_replica_parity(use_mxfp4: bool):
     """Real JAX ``shard_map`` A2A with schema v2 2-copy replicas + permuted mesh."""
     _run_jax_shard_map_slot_map_case(use_mxfp4, mode="v2_replica")
+
+
+@pytest.mark.parametrize("use_mxfp4", [False, True], ids=["bf16", "mxfp4"])
+@pytest.mark.parametrize("mode", ["v1", "v2_replica"], ids=["idp_only", "idp_v2"])
+def test_jax_shard_map_dp_interleave_parity(use_mxfp4: bool, mode: str):
+    """CPU ``shard_map`` parity for DP interleave alone and with v2 replicas."""
+    _run_jax_shard_map_slot_map_case(
+        use_mxfp4, mode=mode, dp_interleave=True, t_shard=12
+    )
+
+
+@pytest.mark.parametrize("t_shard", [8, 10], ids=["t8_verify", "t10_unaligned"])
+def test_jax_shard_map_dp_interleave_guards(t_shard: int):
+    """``t_shard <= 8`` and ``t_shard % dp_size != 0`` skip DP interleave."""
+    _run_jax_shard_map_slot_map_case(
+        False, mode="v1", dp_interleave=True, t_shard=t_shard
+    )
 
 
 def _make_v2_replica_payload(
@@ -1385,5 +1542,8 @@ def test_ergo_for_causal_lm_mixed_replica_shared_ops(monkeypatch, tmp_path):
 
 if __name__ == "__main__":
     _run_jax_shard_map_slot_map_case(
-        bool(int(sys.argv[1])), sys.argv[2] if len(sys.argv) > 2 else "v1"
+        bool(int(sys.argv[1])),
+        sys.argv[2] if len(sys.argv) > 2 else "v1",
+        dp_interleave=bool(int(sys.argv[3])) if len(sys.argv) > 3 else False,
+        t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
     )

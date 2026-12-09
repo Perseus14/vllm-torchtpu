@@ -24,6 +24,7 @@ from jax import lax
 from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -68,8 +69,59 @@ _GATHER_CHUNK_ROWS = 1024
 # buckets (full_cap > _MID_GMM_MAX_ROWS), avoiding 1 GiB+ HBM transfers when
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
+_DP_INTERLEAVE_MIN_T_SHARD = 8
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def build_dp_peer_groups(
+    ep_size: int,
+    dp_size: int,
+    mesh_rank_order: tuple[int, ...] | None,
+) -> tuple[tuple[int, ...], ...]:
+    """Return mesh-index peer groups pairing matching TP ranks across DP."""
+    if dp_size <= 1 or ep_size <= 0 or ep_size % dp_size != 0:
+        raise ValueError(
+            f"dp_size ({dp_size}) must be > 1 and divide ep_size ({ep_size})"
+        )
+    tp_size = ep_size // dp_size
+    order = tuple(range(ep_size)) if mesh_rank_order is None else tuple(mesh_rank_order)
+    if tuple(sorted(order)) != tuple(range(ep_size)):
+        raise ValueError(f"EP rank order must permute range({ep_size}); got {order}")
+    ep_to_mesh = [0] * ep_size
+    for mesh_idx, ep_r in enumerate(order):
+        ep_to_mesh[ep_r] = mesh_idx
+    return tuple(
+        tuple(ep_to_mesh[dp * tp_size + tp] for dp in range(dp_size))
+        for tp in range(tp_size)
+    )
+
+
+def _dp_all_to_all(
+    arr: jax.Array,
+    *,
+    axis_name: str,
+    dp_groups: tuple[tuple[int, ...], ...],
+) -> jax.Array:
+    """Self-inverse DP-axis ``all_to_all`` interleaving tokens across peers."""
+    return lax.all_to_all(
+        arr,
+        axis_name=axis_name,
+        split_axis=0,
+        concat_axis=0,
+        axis_index_groups=dp_groups,
+        tiled=True,
+    )
+
+
+def _resolve_dp_world_size() -> int:
+    try:
+        from vllm.distributed.parallel_state import get_dp_group
+
+        dp_group = get_dp_group()
+        return int(dp_group.world_size) if dp_group is not None else 1
+    except (AssertionError, AttributeError, ImportError, RuntimeError):
+        return 1
 
 
 def build_expert_to_slot_map(
@@ -698,13 +750,33 @@ def ergo_ep_all_to_all_local(
     axis_name: str = EP_AXIS_NAME,
     slot_map_override: jax.Array | None = None,
     num_slots: int | None = None,
+    dp_groups: tuple[tuple[int, ...], ...] | None = None,
+    dp_interleave: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
         raise NotImplementedError(
             f"Ergo EP all-to-all supports relu2_no_mul only, got {activation!r}"
         )
+    if dp_interleave is True and dp_groups is None:
+        raise ValueError("dp_interleave=True requires explicit dp_groups")
     t_shard, hidden_size = x_shard.shape
+    dp_size = len(dp_groups[0]) if dp_groups else 0
+    idp_active = bool(dp_groups) if dp_interleave is None else bool(dp_interleave)
+    use_dp_interleave = (
+        idp_active
+        and dp_groups is not None
+        and dp_size > 1
+        and t_shard > _DP_INTERLEAVE_MIN_T_SHARD
+        and t_shard % dp_size == 0
+    )
+    if use_dp_interleave:
+        assert dp_groups is not None
+        x_shard = _dp_all_to_all(x_shard, axis_name=axis_name, dp_groups=dp_groups)
+        topk_weights = _dp_all_to_all(
+            topk_weights, axis_name=axis_name, dp_groups=dp_groups
+        )
+        topk_ids = _dp_all_to_all(topk_ids, axis_name=axis_name, dp_groups=dp_groups)
     effective_slots = num_experts if num_slots is None else num_slots
     e_local = effective_slots // ep_size
     n_routes = t_shard * topk
@@ -845,7 +917,7 @@ def ergo_ep_all_to_all_local(
             None,
         )
 
-    return _reduce_combine_outputs(
+    out_shard = _reduce_combine_outputs(
         combine_out,
         inv_perm,
         valid_2d,
@@ -856,6 +928,10 @@ def ergo_ep_all_to_all_local(
         topk_weights_float32=topk_weights_float32,
         out_dtype=x_shard.dtype,
     )
+    if use_dp_interleave:
+        assert dp_groups is not None
+        out_shard = _dp_all_to_all(out_shard, axis_name=axis_name, dp_groups=dp_groups)
+    return out_shard
 
 
 def ergo_ep_all_to_all(
@@ -881,6 +957,8 @@ def ergo_ep_all_to_all(
     axis_name: str = EP_AXIS_NAME,
     slot_map_override: jax.Array | None = None,
     num_slots: int | None = None,
+    dp_groups: tuple[tuple[int, ...], ...] | None = None,
+    dp_interleave: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -897,6 +975,8 @@ def ergo_ep_all_to_all(
         expert_output_norm_eps=expert_output_norm_eps,
         axis_name=axis_name,
         num_slots=num_slots,
+        dp_groups=dp_groups,
+        dp_interleave=dp_interleave,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -974,6 +1054,7 @@ def _build_ergo_ep_a2a_op(
     use_slot_map_input: bool = False,
     num_slots: int | None = None,
     slot_map_copies: int = 1,
+    dp_groups: tuple[tuple[int, ...], ...] | None = None,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -990,6 +1071,7 @@ def _build_ergo_ep_a2a_op(
         has_scales,
         use_slot_map_input,
         copies_key,
+        dp_groups,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1007,6 +1089,7 @@ def _build_ergo_ep_a2a_op(
         topk_weights_float32=topk_weights_float32,
         expert_output_norm_eps=expert_output_norm_eps,
         num_slots=effective_slots,
+        dp_groups=dp_groups,
     )
 
     def run_bf16(
@@ -1180,6 +1263,8 @@ def prebuild_ergo_ep_all_to_all(
     use_slot_map_input: bool = False,
     num_slots: int | None = None,
     slot_map_copies: int = 1,
+    dp_interleave: bool | None = None,
+    dp_size: int | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1191,6 +1276,17 @@ def prebuild_ergo_ep_all_to_all(
     order = ep_rank_order()
     expert_to_slot = build_expert_to_slot_map(ep_size, num_experts, order)
     effective_slots = num_experts if num_slots is None else num_slots
+    use_idp = (
+        bool(envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE)
+        if dp_interleave is None
+        else bool(dp_interleave)
+    )
+    resolved_dp_size = _resolve_dp_world_size() if dp_size is None else int(dp_size)
+    dp_groups = (
+        build_dp_peer_groups(ep_size, resolved_dp_size, order)
+        if (use_idp and resolved_dp_size > 1)
+        else None
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -1205,16 +1301,19 @@ def prebuild_ergo_ep_all_to_all(
         use_slot_map_input=use_slot_map_input,
         num_slots=effective_slots,
         slot_map_copies=slot_map_copies,
+        dp_groups=dp_groups,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
-        " | mxfp4=%s | slot_map=%s",
+        " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d)",
         ep_size,
         num_experts,
         effective_slots,
         topk,
         has_scales,
         use_slot_map_input,
+        dp_groups is not None,
+        resolved_dp_size,
     )
     return op, rank_buf
