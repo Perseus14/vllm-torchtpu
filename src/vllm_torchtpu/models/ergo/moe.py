@@ -37,7 +37,7 @@ TPU layout:
 
 import inspect
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 import torch
@@ -90,7 +90,13 @@ from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 from .config import ErgoConfig
 from .layers import ErgoExpertOutputNorm, ErgoSharedExpertNorm, _rms_normalize, relu2
-from .ops.ep_all_to_all import prebuild_ergo_ep_all_to_all
+from .ops.ep_all_to_all import (
+    prebuild_ergo_ep_all_to_all,
+    prebuild_ergo_ep_all_to_all_with_counts,
+)
+
+if TYPE_CHECKING:
+    from .ops.ep_counts_logger import EpCountsCapturer
 
 _ACTIVATION = "relu2_no_mul"
 
@@ -277,6 +283,9 @@ class ErgoRoutedExperts(nn.Module):
         self.topk_weights_float32 = parity.topk_weights_float32
         self.norm_eps = 1e-6 if norm_eps is None else norm_eps
         self._ep_a2a_op: Callable[..., torch.Tensor] | None = None
+        self._ep_a2a_log_op: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = (
+            None
+        )
         self._ep_a2a_rank: torch.Tensor | None = None
         # Build the MoE custom op outside torch.compile tracing.
         prebuild_fused_moe_kernel(
@@ -349,6 +358,19 @@ class ErgoRoutedExperts(nn.Module):
             )
             if built is not None:
                 self._ep_a2a_op, self._ep_a2a_rank = built
+                if envs.VLLM_TPU_ERGO_EP_LOG_COUNTS:
+                    built_log = prebuild_ergo_ep_all_to_all_with_counts(
+                        num_experts=self.num_experts,
+                        topk=self.top_k,
+                        activation=_ACTIVATION,
+                        rhs_quant_dtype=jnp.float4_e2m1fn if self.is_mxfp4 else None,
+                        topk_weights_float32=self.topk_weights_float32,
+                        expert_output_norm_eps=self.norm_eps,
+                        has_scales=self.is_mxfp4,
+                        device=self.up_proj.device,
+                    )
+                    if built_log is not None:
+                        self._ep_a2a_log_op, _ = built_log
 
     def forward(
         self,
@@ -537,7 +559,9 @@ class ErgoMoE(nn.Module):
         quantization: str | None = None,
     ):
         super().__init__()
+        self.prefix = prefix
         self.tp_size = tp_size = get_tensor_model_parallel_world_size()
+        self.tp_rank = get_tensor_model_parallel_rank()
         self.use_ep = use_ep
         dp_group = get_dp_group() if use_ep else None
         dp_size = dp_group.world_size if dp_group is not None else 1
@@ -546,6 +570,8 @@ class ErgoMoE(nn.Module):
         self.use_ep_all_to_all = bool(
             use_ep and ep_size > 1 and envs.VLLM_TPU_ERGO_EP_ALL_TO_ALL
         )
+        self._ep_counts_capturer: EpCountsCapturer | None = None
+        self._ep_counts_layer_idx: int = 0
         self.dp_ring_pg = (
             _dp_ring_process_group(self.dp_group)
             if (self.dp_group is not None and not self.use_ep_all_to_all)
@@ -590,11 +616,12 @@ class ErgoMoE(nn.Module):
             tp_rank=get_tensor_model_parallel_rank(),
             tp_size=tp_size,
         )
+        self.ep_rank = ep_rank if use_ep else 0
         self.experts = ErgoRoutedExperts(
             config,
             dtype,
             ep_size=ep_size,
-            ep_rank=ep_rank if use_ep else 0,
+            ep_rank=self.ep_rank,
             quantization=quantization,
             norm_eps=config.rms_norm_eps,
         )
@@ -688,6 +715,39 @@ class ErgoMoE(nn.Module):
             return scattered
         return self.dp_group.reduce_scatter(x_contig, dim=0)
 
+    def set_ep_counts_capturer(
+        self, capturer: "EpCountsCapturer | None", layer_idx: int = 0
+    ) -> None:
+        """Bind a debug EP routing-counts capturer onto this MoE layer."""
+        self._ep_counts_capturer = capturer
+        self._ep_counts_layer_idx = layer_idx
+
+    def _ep_a2a_op_args(
+        self,
+        x_shard: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        if self.experts.is_mxfp4:
+            return (
+                x_shard,
+                self.experts.up_proj,
+                self.experts.down_proj,
+                cast(torch.Tensor, self.experts.up_proj_scale),
+                cast(torch.Tensor, self.experts.down_proj_scale),
+                weights,
+                ids,
+                self.expert_output_norm.scale,
+            )
+        return (
+            x_shard,
+            self.experts.up_proj,
+            self.experts.down_proj,
+            weights,
+            ids,
+            self.expert_output_norm.scale,
+        )
+
     def _call_ep_a2a_op(
         self,
         x_shard: torch.Tensor,
@@ -701,26 +761,53 @@ class ErgoMoE(nn.Module):
                 "VLLM_TPU_ERGO_EP_ALL_TO_ALL requires "
                 "ErgoRoutedExperts.process_weights_after_loading() before forward"
             )
-        if self.experts.is_mxfp4:
-            return op(
-                x_shard,
-                self.experts.up_proj,
-                self.experts.down_proj,
-                cast(torch.Tensor, self.experts.up_proj_scale),
-                cast(torch.Tensor, self.experts.down_proj_scale),
-                weights,
-                ids,
-                self.expert_output_norm.scale,
-                rank_buf,
+        return op(*self._ep_a2a_op_args(x_shard, weights, ids), rank_buf)
+
+    def _call_ep_a2a_log_op(
+        self,
+        x_shard: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        log_op = self.experts._ep_a2a_log_op
+        rank_buf = self.experts._ep_a2a_rank
+        if log_op is None or rank_buf is None:
+            raise RuntimeError(
+                "VLLM_TPU_ERGO_EP_LOG_COUNTS requires "
+                "ErgoRoutedExperts.process_weights_after_loading() before forward"
             )
-        return op(
-            x_shard,
-            self.experts.up_proj,
-            self.experts.down_proj,
-            weights,
-            ids,
-            self.expert_output_norm.scale,
-            rank_buf,
+        routed_shard, counts_slice = log_op(
+            *self._ep_a2a_op_args(x_shard, weights, ids), rank_buf
+        )
+        assert self._ep_counts_capturer is not None
+        self._ep_counts_capturer.capture(
+            self._ep_counts_layer_idx, counts_slice.squeeze(0)
+        )
+        return routed_shard
+
+    def _capture_cpu_ep_counts(self, ids: torch.Tensor) -> None:
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        ep_group = get_ep_group()
+        cpu_group = (
+            getattr(ep_group, "cpu_group", None) if ep_group is not None else None
+        )
+        if cpu_group is None or not dist.is_initialized():
+            raise RuntimeError(
+                "CPU VLLM_TPU_ERGO_EP_LOG_COUNTS requires an initialized EP cpu_group"
+            )
+        flat_ids = ids.long().reshape(-1)
+        valid = (flat_ids >= 0) & (flat_ids < self.experts.num_experts)
+        local_expert_counts = torch.bincount(
+            flat_ids[valid], minlength=self.experts.num_experts
+        ).to(torch.int32)
+        gathered_counts = [
+            torch.zeros_like(local_expert_counts) for _ in range(self.ep_size)
+        ]
+        dist.all_gather(gathered_counts, local_expert_counts, group=cpu_group)
+        assert self._ep_counts_capturer is not None
+        self._ep_counts_capturer.capture(
+            self._ep_counts_layer_idx, torch.stack(gathered_counts, dim=0)
         )
 
     def _cpu_ep_all_to_all(
@@ -908,9 +995,21 @@ class ErgoMoE(nn.Module):
             else self.shared_expert(x)
         )
 
+        # Branch only on the compile-time env flag, never on dynamic `tokens`,
+        # so torch.compile dynamic-shape tracing does not specialize dim 0.
+        capture_counts = (
+            self._ep_counts_capturer is not None
+            and self._ep_counts_capturer.is_enabled()
+        )
         if x_shard.device.type == "tpu":
-            routed_shard = self._call_ep_a2a_op(x_shard, weights, ids)
+            routed_shard = (
+                self._call_ep_a2a_log_op(x_shard, weights, ids)
+                if capture_counts
+                else self._call_ep_a2a_op(x_shard, weights, ids)
+            )
         else:
+            if capture_counts:
+                self._capture_cpu_ep_counts(ids)
             routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
 
         if sequence_parallel or self.tp_size <= 1:

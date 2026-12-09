@@ -68,7 +68,7 @@ _GATHER_CHUNK_ROWS = 1024
 # buckets (full_cap > _MID_GMM_MAX_ROWS), avoiding 1 GiB+ HBM transfers when
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
-_OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
+_OPS: dict[tuple[Any, ...], Callable[..., Any]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
 
@@ -626,7 +626,7 @@ def _reduce_combine_outputs(
     return jnp.concatenate(chunks, axis=0).reshape((t_shard, hidden_size))
 
 
-def ergo_ep_all_to_all_local(
+def _ergo_ep_all_to_all_local_impl(
     x_shard: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
@@ -646,8 +646,8 @@ def ergo_ep_all_to_all_local(
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
     axis_name: str = EP_AXIS_NAME,
-) -> jax.Array:
-    """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
+) -> tuple[jax.Array, jax.Array]:
+    """Shard body returning ``(routed_out, all_counts[None, ...])``."""
     if activation != "relu2_no_mul":
         raise NotImplementedError(
             f"Ergo EP all-to-all supports relu2_no_mul only, got {activation!r}"
@@ -781,7 +781,7 @@ def ergo_ep_all_to_all_local(
             None,
         )
 
-    return _reduce_combine_outputs(
+    reduced = _reduce_combine_outputs(
         combine_out,
         inv_perm,
         valid_2d,
@@ -792,9 +792,54 @@ def ergo_ep_all_to_all_local(
         topk_weights_float32=topk_weights_float32,
         out_dtype=x_shard.dtype,
     )
+    return reduced, all_counts[None, ...]
 
 
-def ergo_ep_all_to_all(
+def ergo_ep_all_to_all_local(
+    x_shard: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    expert_output_scale: jax.Array,
+    rank: jax.Array,
+    *,
+    ep_size: int,
+    num_experts: int,
+    topk: int,
+    activation: str,
+    expert_to_slot: tuple[int, ...],
+    rhs_quant_dtype: jnp.dtype | None,
+    topk_weights_float32: bool,
+    expert_output_norm_eps: float,
+    axis_name: str = EP_AXIS_NAME,
+) -> jax.Array:
+    """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
+    return _ergo_ep_all_to_all_local_impl(
+        x_shard,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        expert_output_scale,
+        rank,
+        ep_size=ep_size,
+        num_experts=num_experts,
+        topk=topk,
+        activation=activation,
+        expert_to_slot=expert_to_slot,
+        rhs_quant_dtype=rhs_quant_dtype,
+        topk_weights_float32=topk_weights_float32,
+        expert_output_norm_eps=expert_output_norm_eps,
+        axis_name=axis_name,
+    )[0]
+
+
+def _run_ep_all_to_all_shard_map(
     x_shard: jax.Array,
     w1: jax.Array,
     w2: jax.Array,
@@ -814,9 +859,10 @@ def ergo_ep_all_to_all(
     rhs_quant_dtype: jnp.dtype | None,
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
-    axis_name: str = EP_AXIS_NAME,
-) -> jax.Array:
-    """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
+    axis_name: str,
+    return_counts: bool,
+) -> Any:
+    """Shared ``jax.shard_map`` dispatcher for ``ergo_ep_all_to_all``."""
     spec = PartitionSpec(axis_name)
     has_scales = w1_scale is not None and w2_scale is not None
     common_kw = dict(
@@ -839,19 +885,11 @@ def ergo_ep_all_to_all(
         ti: jax.Array,
         eos: jax.Array,
         r: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all_local(
-            xs,
-            w1_l,
-            w2_l,
-            None,
-            None,
-            tw,
-            ti,
-            eos,
-            r,
-            **common_kw,
+    ) -> Any:
+        res = _ergo_ep_all_to_all_local_impl(
+            xs, w1_l, w2_l, None, None, tw, ti, eos, r, **common_kw
         )
+        return res if return_counts else res[0]
 
     def body_mxfp4(
         xs: jax.Array,
@@ -863,19 +901,11 @@ def ergo_ep_all_to_all(
         ti: jax.Array,
         eos: jax.Array,
         r: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all_local(
-            xs,
-            w1_l,
-            w2_l,
-            w1s_l,
-            w2s_l,
-            tw,
-            ti,
-            eos,
-            r,
-            **common_kw,
+    ) -> Any:
+        res = _ergo_ep_all_to_all_local_impl(
+            xs, w1_l, w2_l, w1s_l, w2s_l, tw, ti, eos, r, **common_kw
         )
+        return res if return_counts else res[0]
 
     if has_scales:
         assert w1_scale is not None and w2_scale is not None
@@ -903,14 +933,115 @@ def ergo_ep_all_to_all(
         )
         body = body_bf16
 
+    out_specs: Any = (spec, spec) if return_counts else spec
     sm = jax.shard_map(
         body,
         mesh=mesh,
         in_specs=(spec,) * len(args),
-        out_specs=spec,
+        out_specs=out_specs,
         check_vma=False,
     )
     return sm(*args)
+
+
+def ergo_ep_all_to_all(
+    x_shard: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    expert_output_scale: jax.Array,
+    rank: jax.Array,
+    *,
+    mesh: Any,
+    ep_size: int,
+    num_experts: int,
+    topk: int,
+    activation: str,
+    expert_to_slot: tuple[int, ...],
+    rhs_quant_dtype: jnp.dtype | None,
+    topk_weights_float32: bool,
+    expert_output_norm_eps: float,
+    axis_name: str = EP_AXIS_NAME,
+) -> jax.Array:
+    """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
+    return cast(
+        jax.Array,
+        _run_ep_all_to_all_shard_map(
+            x_shard,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            mesh=mesh,
+            ep_size=ep_size,
+            num_experts=num_experts,
+            topk=topk,
+            activation=activation,
+            expert_to_slot=expert_to_slot,
+            rhs_quant_dtype=rhs_quant_dtype,
+            topk_weights_float32=topk_weights_float32,
+            expert_output_norm_eps=expert_output_norm_eps,
+            axis_name=axis_name,
+            return_counts=False,
+        ),
+    )
+
+
+def ergo_ep_all_to_all_with_counts(
+    x_shard: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    expert_output_scale: jax.Array,
+    rank: jax.Array,
+    *,
+    mesh: Any,
+    ep_size: int,
+    num_experts: int,
+    topk: int,
+    activation: str,
+    expert_to_slot: tuple[int, ...],
+    rhs_quant_dtype: jnp.dtype | None,
+    topk_weights_float32: bool,
+    expert_output_norm_eps: float,
+    axis_name: str = EP_AXIS_NAME,
+) -> tuple[jax.Array, jax.Array]:
+    """Run ``ergo_ep_all_to_all`` and also return ``all_counts[None, ...]``."""
+    return cast(
+        tuple[jax.Array, jax.Array],
+        _run_ep_all_to_all_shard_map(
+            x_shard,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            mesh=mesh,
+            ep_size=ep_size,
+            num_experts=num_experts,
+            topk=topk,
+            activation=activation,
+            expert_to_slot=expert_to_slot,
+            rhs_quant_dtype=rhs_quant_dtype,
+            topk_weights_float32=topk_weights_float32,
+            expert_output_norm_eps=expert_output_norm_eps,
+            axis_name=axis_name,
+            return_counts=True,
+        ),
+    )
 
 
 def _build_ergo_ep_a2a_op(
@@ -925,7 +1056,8 @@ def _build_ergo_ep_a2a_op(
     topk_weights_float32: bool,
     expert_output_norm_eps: float,
     has_scales: bool,
-) -> Callable[..., torch.Tensor]:
+    return_counts: bool = False,
+) -> Callable[..., Any]:
     key = (
         ep_size,
         num_experts,
@@ -936,12 +1068,14 @@ def _build_ergo_ep_a2a_op(
         topk_weights_float32,
         expert_output_norm_eps,
         has_scales,
+        return_counts,
     )
     cached = _OPS.get(key)
     if cached is not None:
         return cached
 
-    name = ERGO_EP_A2A_OP_NAME if not _OPS else f"{ERGO_EP_A2A_OP_NAME}_{len(_OPS)}"
+    base_name = f"{ERGO_EP_A2A_OP_NAME}_log" if return_counts else ERGO_EP_A2A_OP_NAME
+    name = base_name if not _OPS else f"{base_name}_{len(_OPS)}"
     kw = dict(
         mesh=mesh,
         ep_size=ep_size,
@@ -954,62 +1088,126 @@ def _build_ergo_ep_a2a_op(
         expert_output_norm_eps=expert_output_norm_eps,
     )
 
-    def run_bf16(
-        x_shard: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        topk_weights: jax.Array,
-        topk_ids: jax.Array,
-        expert_output_scale: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all(
-            x_shard,
-            w1,
-            w2,
-            None,
-            None,
-            topk_weights,
-            topk_ids,
-            expert_output_scale,
-            rank,
-            **kw,
-        )
-
-    def run_mxfp4(
-        x_shard: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        topk_weights: jax.Array,
-        topk_ids: jax.Array,
-        expert_output_scale: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
-        return ergo_ep_all_to_all(
-            x_shard,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            topk_weights,
-            topk_ids,
-            expert_output_scale,
-            rank,
-            **kw,
-        )
-
     spec = PartitionSpec(EP_AXIS_NAME)
     num_inputs = 9 if has_scales else 7
-    op = jax_op(
-        name,
-        run_mxfp4 if has_scales else run_bf16,
-        mesh=mesh,
-        input_partition_specs=cast(Any, (spec,) * num_inputs),
-        output_partition_specs=cast(Any, spec),
-    )
-    op.register_fake(lambda x_shard, *_args, **_kwargs: torch.empty_like(x_shard))
+
+    if return_counts:
+
+        def run_bf16_log(
+            x_shard: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            expert_output_scale: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return ergo_ep_all_to_all_with_counts(
+                x_shard,
+                w1,
+                w2,
+                None,
+                None,
+                topk_weights,
+                topk_ids,
+                expert_output_scale,
+                rank,
+                **kw,
+            )
+
+        def run_mxfp4_log(
+            x_shard: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            expert_output_scale: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return ergo_ep_all_to_all_with_counts(
+                x_shard,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                expert_output_scale,
+                rank,
+                **kw,
+            )
+
+        op = jax_op(
+            name,
+            run_mxfp4_log if has_scales else run_bf16_log,
+            mesh=mesh,
+            input_partition_specs=cast(Any, (spec,) * num_inputs),
+            output_partition_specs=cast(Any, (spec, spec)),
+        )
+        op.register_fake(
+            lambda x_shard, *_args, **_kwargs: (
+                torch.empty_like(x_shard),
+                x_shard.new_empty((1, ep_size, num_experts), dtype=torch.int32),
+            )
+        )
+    else:
+
+        def run_bf16(
+            x_shard: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            expert_output_scale: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return ergo_ep_all_to_all(
+                x_shard,
+                w1,
+                w2,
+                None,
+                None,
+                topk_weights,
+                topk_ids,
+                expert_output_scale,
+                rank,
+                **kw,
+            )
+
+        def run_mxfp4(
+            x_shard: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            expert_output_scale: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return ergo_ep_all_to_all(
+                x_shard,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                expert_output_scale,
+                rank,
+                **kw,
+            )
+
+        op = jax_op(
+            name,
+            run_mxfp4 if has_scales else run_bf16,
+            mesh=mesh,
+            input_partition_specs=cast(Any, (spec,) * num_inputs),
+            output_partition_specs=cast(Any, spec),
+        )
+        op.register_fake(lambda x_shard, *_args, **_kwargs: torch.empty_like(x_shard))
     _OPS[key] = op
     return op
 
@@ -1024,7 +1222,7 @@ def get_rank_buffer(mesh_index: int, device: torch.device) -> torch.Tensor:
     return buf
 
 
-def prebuild_ergo_ep_all_to_all(
+def _prebuild_op(
     *,
     num_experts: int,
     topk: int,
@@ -1034,8 +1232,8 @@ def prebuild_ergo_ep_all_to_all(
     expert_output_norm_eps: float,
     has_scales: bool,
     device: torch.device,
-) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
-    """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
+    return_counts: bool,
+) -> tuple[Callable[..., Any], torch.Tensor] | None:
     mesh = build_ep_mesh()
     if mesh is None:
         return None
@@ -1055,8 +1253,41 @@ def prebuild_ergo_ep_all_to_all(
         topk_weights_float32=topk_weights_float32,
         expert_output_norm_eps=expert_output_norm_eps,
         has_scales=has_scales,
+        return_counts=return_counts,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
+    return op, rank_buf
+
+
+def prebuild_ergo_ep_all_to_all(
+    *,
+    num_experts: int,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+    topk_weights_float32: bool,
+    expert_output_norm_eps: float,
+    has_scales: bool,
+    device: torch.device,
+) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
+    """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
+    built = _prebuild_op(
+        num_experts=num_experts,
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        topk_weights_float32=topk_weights_float32,
+        expert_output_norm_eps=expert_output_norm_eps,
+        has_scales=has_scales,
+        device=device,
+        return_counts=False,
+    )
+    if built is None:
+        return None
+    op, rank_buf = built
+    mesh = build_ep_mesh()
+    assert mesh is not None
+    ep_size = int(mesh.shape[EP_AXIS_NAME])
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | topk=%d | mxfp4=%s",
         ep_size,
@@ -1065,3 +1296,28 @@ def prebuild_ergo_ep_all_to_all(
         has_scales,
     )
     return op, rank_buf
+
+
+def prebuild_ergo_ep_all_to_all_with_counts(
+    *,
+    num_experts: int,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+    topk_weights_float32: bool,
+    expert_output_norm_eps: float,
+    has_scales: bool,
+    device: torch.device,
+) -> tuple[Callable[..., tuple[torch.Tensor, torch.Tensor]], torch.Tensor] | None:
+    """Build the debug Ergo A2A op that also returns ``all_counts``."""
+    return _prebuild_op(
+        num_experts=num_experts,
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        topk_weights_float32=topk_weights_float32,
+        expert_output_norm_eps=expert_output_norm_eps,
+        has_scales=has_scales,
+        device=device,
+        return_counts=True,
+    )

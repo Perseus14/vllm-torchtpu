@@ -219,6 +219,8 @@ if TYPE_CHECKING:
     TPU_DSPARK_SHARDED_MARKOV: bool = True
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
+    VLLM_TPU_ERGO_EP_LOG_COUNTS: bool = False
+    VLLM_TPU_ERGO_EP_LOG_COUNTS_DIR: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1401,6 +1403,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
         "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
+    ),
+    # Debug-only: capture and dump per-layer Ergo EP all-to-all row counts
+    # (all_counts) at 1024-token prefill steps for the first 50 steps per rank.
+    "VLLM_TPU_ERGO_EP_LOG_COUNTS": env_bool(
+        "VLLM_TPU_ERGO_EP_LOG_COUNTS", default=False
+    ),
+    # Output directory for VLLM_TPU_ERGO_EP_LOG_COUNTS (defaults to RESULTS).
+    "VLLM_TPU_ERGO_EP_LOG_COUNTS_DIR": lambda: (
+        os.environ.get("VLLM_TPU_ERGO_EP_LOG_COUNTS_DIR")
+        or os.environ.get("RESULTS", "")
     ),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }

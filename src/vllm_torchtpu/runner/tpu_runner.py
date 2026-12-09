@@ -253,6 +253,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+    from vllm_torchtpu.models.ergo.ops.ep_counts_logger import EpCountsCapturer
+
 
 @dataclass
 class ExecuteModelState:
@@ -736,6 +738,7 @@ class TPUModelRunner(GPUModelRunner):
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    _ep_counts_capturer: "EpCountsCapturer | None" = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -4913,6 +4916,14 @@ class TPUModelRunner(GPUModelRunner):
                     self._routed_experts.take_forward(
                         num_tokens_padded, int(self.query_start_loc_np[num_reqs])
                     )
+                ep_capturer = getattr(self, "_ep_counts_capturer", None)
+                if ep_capturer is not None:
+                    ep_capturer.maybe_dump_step(
+                        num_tokens_padded,
+                        num_valid_tokens=int(self.query_start_loc_np[num_reqs]),
+                        num_reqs=num_reqs,
+                        req_ids=self.input_batch.req_ids[start_index:end_index],
+                    )
 
                 if nan_check is not None:
                     assert isinstance(
@@ -6804,6 +6815,12 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        if envs.VLLM_TPU_ERGO_EP_LOG_COUNTS:
+            from vllm_torchtpu.models.ergo.ops.ep_counts_logger import (
+                install_ep_counts_capturer,
+            )
+
+            self._ep_counts_capturer = install_ep_counts_capturer(self.model)
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -7308,6 +7325,9 @@ class TPUModelRunner(GPUModelRunner):
             finally:
                 if dp_lockstep:
                     self._dp_dummy_active = False
+                ep_capturer = getattr(self, "_ep_counts_capturer", None)
+                if ep_capturer is not None:
+                    ep_capturer.reset_forward()
             if isinstance(out, IntermediateTensors):
                 if through_handoff:
                     # The output leaves at the bucket's row count; it is

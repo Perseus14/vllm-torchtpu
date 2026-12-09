@@ -230,6 +230,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
+    # Debug dump directory only; graph capture is keyed on
+    # VLLM_TPU_ERGO_EP_LOG_COUNTS.
+    "VLLM_TPU_ERGO_EP_LOG_COUNTS_DIR",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
