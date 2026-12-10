@@ -27,6 +27,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+import vllm_torchtpu.compilation.tpu_compiler as tpu_compiler
 import vllm_torchtpu.envs as envs
 from tests.models.ergo.test_ergo import (
     _build,
@@ -1857,6 +1858,168 @@ def test_a2a_sequence_parallel_trace_signatures_match(monkeypatch):
         assert trace_rank(1) == (signatures, fingerprints)
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_fuse_output_norm_env_default_off_and_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM`` is default-off and compile-hashed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM is False
+    assert (
+        "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", "1")
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM"]
+        is True
+    )
+
+
+def test_prebuild_ergo_ep_all_to_all_keys_fuse_output_norm_flag(monkeypatch):
+    """``prebuild_ergo_ep_all_to_all`` reads env default and caches by norm flag."""
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+    built_ops: list[tuple[str, object]] = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del mesh, input_partition_specs, output_partition_specs
+        built_ops.append((name, fn))
+
+        class _FakeOp:
+            def register_fake(self, _fake_fn):
+                return None
+
+        return _FakeOp()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    kw = dict(
+        num_experts=16,
+        topk=4,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=None,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+        has_scales=False,
+        device=torch.device("cpu"),
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", False)
+    built_off = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    built_off_again = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_off is not None and built_off_again is not None
+    assert built_off[0] is built_off_again[0]
+    assert len(built_ops) == 1
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", True)
+    built_on = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_on is not None
+    assert built_on[0] is not built_off[0]
+    assert len(built_ops) == 2
+
+
+@pytest.mark.parametrize("valid_count", [0, 1, 128, 130, 513])
+@pytest.mark.parametrize("e_local", [1, 8, 9])
+@pytest.mark.parametrize("split_combine", [True, False], ids=["3d", "2d"])
+def test_pallas_output_norm_matches_reference_and_suppresses_nans(
+    valid_count: int, e_local: int, split_combine: bool
+):
+    """Fused Pallas norm matches FP32 reference bit-for-bit across 3D/2D layouts."""
+    m_rows, cols = 1024, 256
+    chunk_cols = 128 if split_combine else 256
+    rng = np.random.default_rng(7000 + valid_count + e_local * 31 + int(split_combine))
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    poisoned = jnp.where(jnp.arange(m_rows)[:, None] < valid_count, raw, jnp.nan)
+
+    counts = np.zeros((e_local,), dtype=np.int32)
+    if valid_count > 0:
+        base, rem = divmod(valid_count, e_local)
+        counts[:] = base
+        counts[:rem] += 1
+    group_sizes = jnp.asarray(counts, dtype=np.int32)
+    scale = jnp.asarray(
+        (1.0 + 0.1 * rng.normal(size=(e_local, cols))).astype(np.float32)
+    )
+
+    out = jax.jit(
+        lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+            r,
+            gs,
+            s,
+            eps=1e-6,
+            out_dtype=jnp.bfloat16,
+            combine_chunk_cols=chunk_cols,
+            fuse_output_norm=True,
+        )
+    )(poisoned, group_sizes, scale)
+    expected_shape = (m_rows, 2, cols // 2) if split_combine else (m_rows, cols)
+    assert out.shape == expected_shape
+
+    flat_out = out.reshape((m_rows, cols))
+    if valid_count > 0:
+        ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
+        norm_ref = a2a_ops._norm_prefix_rows(
+            raw,
+            0,
+            jnp.int32(valid_count),
+            ends,
+            scale,
+            e_local,
+            eps=1e-6,
+            out_dtype=jnp.bfloat16,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(flat_out[:valid_count].astype(jnp.float32)),
+            np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
+        )
+    active_tiles_end = ((valid_count + 127) // 128) * 128
+    if active_tiles_end > valid_count:
+        tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
+        assert np.all(tail == 0.0)
+
+
+def test_pallas_output_norm_tpu_export_eliminates_hbm_gathers_and_dus():
+    """Fused Pallas norm emits a single ``tpu_custom_call`` without gathers or DUS."""
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+        exp_norm = jax.export.export(
+            jax.jit(
+                lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+                    r,
+                    gs,
+                    s,
+                    eps=1e-6,
+                    out_dtype=jnp.bfloat16,
+                    fuse_output_norm=True,
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((4096, 8192), jnp.bfloat16),
+            jax.ShapeDtypeStruct((9,), jnp.int32),
+            jax.ShapeDtypeStruct((9, 8192), jnp.float32),
+        )
+    mlir = exp_norm.mlir_module()
+    assert "tpu_custom_call" in mlir
+    assert "tensor<4096x2x4096xbf16>" in mlir
+    assert "stablehlo.while" not in mlir
+    assert "stablehlo.gather" not in mlir
+    assert "stablehlo.dynamic_update_slice" not in mlir
 
 
 if __name__ == "__main__":

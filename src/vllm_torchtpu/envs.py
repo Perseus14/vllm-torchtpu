@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2: bool = False
     VLLM_TPU_ERGO_EP_GMM_MID_TILING: bool = False
     VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3: bool = False
+    VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1463,6 +1464,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Triple-buffer (buffer_count=3) MXFP4 rhs_scale in Ergo EP A2A gmm_v2 calls.
     "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3": env_bool(
         "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3", default=False
+    ),
+    # Fuse Ergo EP expert output RMSNorm and scale lookup into a VMEM-resident
+    # Pallas kernel writing directly to native 3D/2D combine buffers.
+    "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM": env_bool(
+        "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

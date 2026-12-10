@@ -81,6 +81,9 @@ _COMBINE_R_TILE = 1024
 _COMBINE_C_TILE_LARGE = 512
 _COMBINE_C_TILE_SMALL = 128
 _COMBINE_VMEM_FRACTION = 0.8
+_OUTPUT_NORM_TILE_M = 128
+_OUTPUT_NORM_MAX_EXPERTS = 32
+_OUTPUT_NORM_VMEM_FRACTION = 0.8
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -545,9 +548,189 @@ def _norm_full_branch(
     return out
 
 
+def _can_use_pallas_output_norm(
+    gmm2_res: jax.Array,
+    e_local: int,
+    scale_hidden: int,
+    out_dtype: jnp.dtype,
+    *,
+    split_combine: bool,
+) -> bool:
+    """Return whether ``_apply_expert_output_norm`` meets VMEM Pallas invariants."""
+    m, cols = gmm2_res.shape
+    minor_cols = scale_hidden // 2 if split_combine else scale_hidden
+    return (
+        gmm2_res.dtype == jnp.bfloat16
+        and out_dtype == jnp.bfloat16
+        and cols == scale_hidden
+        and 1 <= e_local <= _OUTPUT_NORM_MAX_EXPERTS
+        and m >= _OUTPUT_NORM_TILE_M
+        and m % _OUTPUT_NORM_TILE_M == 0
+        and minor_cols % 128 == 0
+    )
+
+
+def _apply_expert_scale_tile(
+    acc: jax.Array,
+    *,
+    expert_idx: int,
+    prev_end: jax.Array,
+    curr_end: jax.Array,
+    row_idx: jax.Array,
+    normed: jax.Array,
+    scale_ref: Any,
+    iota_8: jax.Array,
+    tile_m: int,
+    scale_hidden: int,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Scale rows in ``[prev_end, curr_end)`` using VMEM-pinned expert weights."""
+    blk, sub = expert_idx // 8, expert_idx % 8
+    scale_blk = scale_ref[blk * 8 : (blk + 1) * 8, :]
+    scale_row = jnp.sum(
+        jnp.where(iota_8 == sub, scale_blk, 0.0),
+        axis=0,
+        keepdims=True,
+    )
+    row_mask = jnp.broadcast_to(
+        (row_idx >= prev_end) & (row_idx < curr_end),
+        (tile_m, scale_hidden),
+    )
+    cand = (normed * jnp.broadcast_to(scale_row, (tile_m, scale_hidden))).astype(
+        out_dtype
+    )
+    return jnp.where(row_mask, cand, acc)
+
+
+def _output_norm_kernel(
+    ends_smem: Any,
+    gmm2_ref: Any,
+    scale_ref: Any,
+    out_ref: Any,
+    *,
+    tile_m: int,
+    e_local: int,
+    scale_hidden: int,
+    eps: float,
+    out_dtype: jnp.dtype,
+    split_combine: bool,
+) -> None:
+    """Fused FP32 RMSNorm + VMEM expert-scale multiply directly into combine layout."""
+    ti = pl.program_id(0)
+    start = ti * tile_m
+    valid_count = ends_smem[e_local - 1]
+    row_idx = start + lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
+    is_valid = jnp.broadcast_to(row_idx < valid_count, (tile_m, scale_hidden))
+    x_f32 = jnp.where(is_valid, gmm2_ref[...].astype(jnp.float32), 0.0)
+    inv_rms = lax.rsqrt(jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps)
+    normed = x_f32 * inv_rms
+    out_acc = jnp.zeros((tile_m, scale_hidden), dtype=out_dtype)
+    iota_8 = lax.broadcasted_iota(jnp.int32, (8, scale_hidden), 0)
+    for e in range(e_local):
+        prev_end = jnp.int32(0) if e == 0 else ends_smem[e - 1]
+        curr_end = ends_smem[e]
+        overlaps = (
+            (curr_end > start) & (prev_end < start + tile_m) & (curr_end > prev_end)
+        )
+        apply_fn = functools.partial(
+            _apply_expert_scale_tile,
+            expert_idx=e,
+            prev_end=prev_end,
+            curr_end=curr_end,
+            row_idx=row_idx,
+            normed=normed,
+            scale_ref=scale_ref,
+            iota_8=iota_8,
+            tile_m=tile_m,
+            scale_hidden=scale_hidden,
+            out_dtype=out_dtype,
+        )
+        out_acc = lax.cond(overlaps, apply_fn, lambda acc: acc, out_acc)
+    if split_combine:
+        out_ref[...] = out_acc.reshape((tile_m, 2, scale_hidden // 2))
+    else:
+        out_ref[...] = out_acc
+
+
+def _run_pallas_output_norm(
+    gmm2_res: jax.Array,
+    group_sizes: jax.Array,
+    expert_output_scale: jax.Array,
+    *,
+    eps: float,
+    out_dtype: jnp.dtype,
+    split_combine: bool,
+) -> jax.Array:
+    """Execute fused per-expert output norm over active ``[0:valid_count)`` tiles."""
+    m, scale_hidden = gmm2_res.shape
+    e_local = expert_output_scale.shape[0]
+    tile_m = _OUTPUT_NORM_TILE_M
+    e_pad = ((e_local + 7) // 8) * 8
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    valid_count = ends[e_local - 1]
+    num_tiles = pl.cdiv(valid_count, tile_m)
+    scale_f32 = expert_output_scale.astype(jnp.float32)
+    scale_pad = (
+        jnp.pad(scale_f32, ((0, e_pad - e_local), (0, 0)))
+        if e_pad > e_local
+        else scale_f32
+    )
+    half_cols = scale_hidden // 2
+    out_shape = jax.ShapeDtypeStruct(
+        (m, 2, half_cols) if split_combine else (m, scale_hidden),
+        out_dtype,
+    )
+    tpu_info = _try_get_tpu_info()
+    interpret = tpu_info is None
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=int(
+                tpu_info.vmem_capacity_bytes * _OUTPUT_NORM_VMEM_FRACTION
+            ),
+        )
+    )
+    out_spec = (
+        pl.BlockSpec((tile_m, 2, half_cols), lambda _i, _e: (_i, 0, 0))
+        if split_combine
+        else pl.BlockSpec((tile_m, scale_hidden), lambda _i, _e: (_i, 0))
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _output_norm_kernel,
+            tile_m=tile_m,
+            e_local=e_local,
+            scale_hidden=scale_hidden,
+            eps=eps,
+            out_dtype=out_dtype,
+            split_combine=split_combine,
+        ),
+        out_shape=out_shape,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tiles,),
+            in_specs=[
+                pl.BlockSpec((tile_m, scale_hidden), lambda i, _e: (i, 0)),
+                pl.BlockSpec((e_pad, scale_hidden), lambda i, _e: (0, 0)),
+            ],
+            out_specs=out_spec,
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(ends, gmm2_res, scale_pad)
+
+
 @functools.partial(
     jax.jit,
-    static_argnames=("eps", "out_dtype", "combine_chunk_cols", "use_large_prefix_tile"),
+    static_argnames=(
+        "eps",
+        "out_dtype",
+        "combine_chunk_cols",
+        "use_large_prefix_tile",
+        "fuse_output_norm",
+    ),
 )
 def _apply_expert_output_norm(
     gmm2_res: jax.Array,
@@ -558,6 +741,7 @@ def _apply_expert_output_norm(
     out_dtype: jnp.dtype,
     combine_chunk_cols: int | None = None,
     use_large_prefix_tile: bool = True,
+    fuse_output_norm: bool = False,
 ) -> jax.Array:
     """Compact FP32 RMSNorm + per-expert scale over ``[0:valid_count)``."""
     e_local, scale_hidden = expert_output_scale.shape
@@ -566,6 +750,21 @@ def _apply_expert_output_norm(
         _RAGGED_A2A_CHUNK_COLS if combine_chunk_cols is None else combine_chunk_cols
     )
     split_combine = scale_hidden == cols and cols > chunk_cols and cols % 2 == 0
+    if fuse_output_norm and _can_use_pallas_output_norm(
+        gmm2_res,
+        e_local,
+        scale_hidden,
+        out_dtype,
+        split_combine=split_combine,
+    ):
+        return _run_pallas_output_norm(
+            gmm2_res,
+            group_sizes,
+            expert_output_scale,
+            eps=eps,
+            out_dtype=out_dtype,
+            split_combine=split_combine,
+        )
     valid_count = group_sizes.sum(dtype=jnp.int32)
     ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
     tile_m = (
@@ -1177,6 +1376,7 @@ def ergo_ep_all_to_all_local(
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
+    fuse_output_norm: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -1339,6 +1539,11 @@ def ergo_ep_all_to_all_local(
             rhs_scale_buffer_count=scale_buf_count,
             fuse_gmm_relu2=use_fuse_gmm_relu2,
         )
+        use_fused_norm = (
+            bool(envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM)
+            if fuse_output_norm is None
+            else fuse_output_norm
+        )
         normed = _apply_expert_output_norm(
             gmm2_res,
             group_sizes,
@@ -1347,6 +1552,7 @@ def ergo_ep_all_to_all_local(
             out_dtype=x_shard.dtype,
             combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
             use_large_prefix_tile=use_large_prefix_tile,
+            fuse_output_norm=use_fused_norm,
         )
         return lax.ragged_all_to_all(
             normed,
@@ -1428,6 +1634,7 @@ def ergo_ep_all_to_all(
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
+    fuse_output_norm: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -1451,6 +1658,7 @@ def ergo_ep_all_to_all(
         gmm_mid_tiling=gmm_mid_tiling,
         gmm_scale_buf3=gmm_scale_buf3,
         fuse_gmm_relu2=fuse_gmm_relu2,
+        fuse_output_norm=fuse_output_norm,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -1534,6 +1742,7 @@ def _build_ergo_ep_a2a_op(
     gmm_mid_tiling: bool = False,
     gmm_scale_buf3: bool = False,
     fuse_gmm_relu2: bool = False,
+    fuse_output_norm: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -1557,6 +1766,7 @@ def _build_ergo_ep_a2a_op(
         gmm_mid_tiling,
         gmm_scale_buf3,
         fuse_gmm_relu2,
+        fuse_output_norm,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1580,6 +1790,7 @@ def _build_ergo_ep_a2a_op(
         gmm_mid_tiling=gmm_mid_tiling,
         gmm_scale_buf3=gmm_scale_buf3,
         fuse_gmm_relu2=fuse_gmm_relu2,
+        fuse_output_norm=fuse_output_norm,
     )
 
     def run_bf16(
@@ -1760,6 +1971,7 @@ def prebuild_ergo_ep_all_to_all(
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
+    fuse_output_norm: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1807,6 +2019,11 @@ def prebuild_ergo_ep_all_to_all(
         if fuse_gmm_relu2 is None
         else bool(fuse_gmm_relu2)
     )
+    use_fused_norm = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM)
+        if fuse_output_norm is None
+        else fuse_output_norm
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -1827,12 +2044,14 @@ def prebuild_ergo_ep_all_to_all(
         gmm_mid_tiling=use_gmm_mid_tiling,
         gmm_scale_buf3=use_gmm_scale_buf3,
         fuse_gmm_relu2=use_fuse_gmm_relu2,
+        fuse_output_norm=use_fused_norm,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
-        " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s",
+        " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
+        " | fuse_norm=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -1846,5 +2065,6 @@ def prebuild_ergo_ep_all_to_all(
         use_gmm_mid_tiling,
         use_gmm_scale_buf3,
         use_fuse_gmm_relu2,
+        use_fused_norm,
     )
     return op, rank_buf
