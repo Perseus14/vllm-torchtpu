@@ -84,6 +84,9 @@ _COMBINE_VMEM_FRACTION = 0.8
 _OUTPUT_NORM_TILE_M = 128
 _OUTPUT_NORM_MAX_EXPERTS = 32
 _OUTPUT_NORM_VMEM_FRACTION = 0.8
+_DISPATCH_GATHER_R_TILE = 128
+_DISPATCH_GATHER_MAX_T_SHARD = 256
+_DISPATCH_GATHER_VMEM_FRACTION = 0.8
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -976,6 +979,137 @@ def _run_moe_gmm_ffn(
     )
 
 
+def _can_use_pallas_dispatch_gather(
+    x_shard: jax.Array,
+    n_routes: int,
+    *,
+    split_dispatch: bool,
+) -> bool:
+    """Return whether pre-dispatch gather fits the VMEM-resident Pallas path."""
+    t_shard, hidden_size = x_shard.shape
+    minor_cols = hidden_size // 2 if split_dispatch else hidden_size
+    return (
+        x_shard.dtype == jnp.bfloat16
+        and 1 <= t_shard <= _DISPATCH_GATHER_MAX_T_SHARD
+        and n_routes >= _DISPATCH_GATHER_R_TILE
+        and n_routes % _DISPATCH_GATHER_R_TILE == 0
+        and minor_cols % 128 == 0
+    )
+
+
+def _dispatch_gather_kernel(
+    x_ref: Any,
+    tok_ref: Any,
+    out_ref: Any,
+    *,
+    r_tile: int,
+    t_pad: int,
+    hidden_size: int,
+    split_dispatch: bool,
+) -> None:
+    """Gather ``x_ref[tok_ref]`` via NaN-safe VMEM MXU matmul into dispatch layout."""
+    x_v = x_ref[...]
+    # Mask non-finite unused padding rows before MXU matmul so 0 * NaN/Inf cannot leak.
+    x_clean = jnp.where(jnp.isfinite(x_v.astype(jnp.float32)), x_v, 0)
+    tok_blk = tok_ref[...]
+    if t_pad == 128:
+        iota = lax.broadcasted_iota(jnp.int32, (r_tile, 128), 1)
+        sel = (tok_blk == iota).astype(jnp.bfloat16)
+    else:
+        tok_rep = jnp.tile(tok_blk, (1, t_pad // 128))
+        iota = lax.broadcasted_iota(jnp.int32, (r_tile, t_pad), 1)
+        sel = (tok_rep == iota).astype(jnp.bfloat16)
+    gathered = jnp.matmul(sel, x_clean, preferred_element_type=jnp.float32).astype(
+        jnp.bfloat16
+    )
+    if split_dispatch:
+        out_ref[...] = gathered.reshape((r_tile, 2, hidden_size // 2))
+    else:
+        out_ref[...] = gathered
+
+
+def _run_pallas_dispatch_gather(
+    x_shard: jax.Array,
+    tok_idx: jax.Array,
+    *,
+    split_dispatch: bool,
+) -> jax.Array:
+    """Execute VMEM-resident Pallas pre-dispatch gather directly into HBM layout."""
+    t_shard, hidden_size = x_shard.shape
+    n_routes = tok_idx.shape[0]
+    r_tile = _DISPATCH_GATHER_R_TILE
+    t_pad = ((t_shard + 127) // 128) * 128
+    x_pad = (
+        jnp.pad(x_shard, ((0, t_pad - t_shard), (0, 0))) if t_pad > t_shard else x_shard
+    )
+    tok_2d = jnp.broadcast_to(tok_idx[:, None], (n_routes, 128))
+    half_cols = hidden_size // 2
+    out_shape = jax.ShapeDtypeStruct(
+        (n_routes, 2, half_cols) if split_dispatch else (n_routes, hidden_size),
+        x_shard.dtype,
+    )
+    tpu_info = _try_get_tpu_info()
+    interpret = tpu_info is None
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=int(
+                tpu_info.vmem_capacity_bytes * _DISPATCH_GATHER_VMEM_FRACTION
+            ),
+        )
+    )
+    out_spec = (
+        pl.BlockSpec((r_tile, 2, half_cols), lambda ri: (ri, 0, 0))
+        if split_dispatch
+        else pl.BlockSpec((r_tile, hidden_size), lambda ri: (ri, 0))
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _dispatch_gather_kernel,
+            r_tile=r_tile,
+            t_pad=t_pad,
+            hidden_size=hidden_size,
+            split_dispatch=split_dispatch,
+        ),
+        out_shape=out_shape,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(n_routes // r_tile,),
+            in_specs=[
+                pl.BlockSpec((t_pad, hidden_size), lambda _ri: (0, 0)),
+                pl.BlockSpec((r_tile, 128), lambda ri: (ri, 0)),
+            ],
+            out_specs=out_spec,
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(x_pad, tok_2d)
+
+
+@functools.partial(jax.jit, static_argnames=("split_dispatch", "fuse_dispatch_gather"))
+def _prepare_dispatch_buffer(
+    x_shard: jax.Array,
+    tok_idx: jax.Array,
+    *,
+    split_dispatch: bool,
+    fuse_dispatch_gather: bool = False,
+) -> jax.Array:
+    """Gather ``x_shard[tok_idx]`` into 3D/2D ``ragged_all_to_all`` send buffer."""
+    if fuse_dispatch_gather and _can_use_pallas_dispatch_gather(
+        x_shard, tok_idx.shape[0], split_dispatch=split_dispatch
+    ):
+        return _run_pallas_dispatch_gather(
+            x_shard, tok_idx, split_dispatch=split_dispatch
+        )
+    t_shard, hidden_size = x_shard.shape
+    dispatch_src = (
+        x_shard.reshape((t_shard, 2, hidden_size // 2)) if split_dispatch else x_shard
+    )
+    return _gather_rows_chunked(dispatch_src, tok_idx)
+
+
 def _gather_rows_chunked(src: jax.Array, indices: jax.Array) -> jax.Array:
     """Gather rows in ``_GATHER_CHUNK_ROWS`` slices to avoid SC gather offload."""
     n = indices.shape[0]
@@ -1377,6 +1511,7 @@ def ergo_ep_all_to_all_local(
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
+    fuse_dispatch_gather: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -1480,10 +1615,17 @@ def ergo_ep_all_to_all_local(
     # Compute token index directly from sorted route index:
     # pair_tok[perm] == perm // topk, avoiding a gather on SC.
     tok_idx = perm // topk
-    dispatch_src = (
-        x_shard.reshape((t_shard, 2, hidden_size // 2)) if split_dispatch else x_shard
+    use_fused_dispatch = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER)
+        if fuse_dispatch_gather is None
+        else fuse_dispatch_gather
     )
-    dispatch_buf = _gather_rows_chunked(dispatch_src, tok_idx)
+    dispatch_buf = _prepare_dispatch_buffer(
+        x_shard,
+        tok_idx,
+        split_dispatch=split_dispatch,
+        fuse_dispatch_gather=use_fused_dispatch,
+    )
 
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
@@ -1635,6 +1777,7 @@ def ergo_ep_all_to_all(
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
+    fuse_dispatch_gather: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -1659,6 +1802,7 @@ def ergo_ep_all_to_all(
         gmm_scale_buf3=gmm_scale_buf3,
         fuse_gmm_relu2=fuse_gmm_relu2,
         fuse_output_norm=fuse_output_norm,
+        fuse_dispatch_gather=fuse_dispatch_gather,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -1743,6 +1887,7 @@ def _build_ergo_ep_a2a_op(
     gmm_scale_buf3: bool = False,
     fuse_gmm_relu2: bool = False,
     fuse_output_norm: bool = False,
+    fuse_dispatch_gather: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -1767,6 +1912,7 @@ def _build_ergo_ep_a2a_op(
         gmm_scale_buf3,
         fuse_gmm_relu2,
         fuse_output_norm,
+        fuse_dispatch_gather,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1791,6 +1937,7 @@ def _build_ergo_ep_a2a_op(
         gmm_scale_buf3=gmm_scale_buf3,
         fuse_gmm_relu2=fuse_gmm_relu2,
         fuse_output_norm=fuse_output_norm,
+        fuse_dispatch_gather=fuse_dispatch_gather,
     )
 
     def run_bf16(
@@ -1972,6 +2119,7 @@ def prebuild_ergo_ep_all_to_all(
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
+    fuse_dispatch_gather: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -2024,6 +2172,11 @@ def prebuild_ergo_ep_all_to_all(
         if fuse_output_norm is None
         else fuse_output_norm
     )
+    use_fused_dispatch = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER)
+        if fuse_dispatch_gather is None
+        else fuse_dispatch_gather
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -2045,13 +2198,14 @@ def prebuild_ergo_ep_all_to_all(
         gmm_scale_buf3=use_gmm_scale_buf3,
         fuse_gmm_relu2=use_fuse_gmm_relu2,
         fuse_output_norm=use_fused_norm,
+        fuse_dispatch_gather=use_fused_dispatch,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
-        " | fuse_norm=%s",
+        " | fuse_norm=%s | fuse_dispatch=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -2066,5 +2220,6 @@ def prebuild_ergo_ep_all_to_all(
         use_gmm_scale_buf3,
         use_fuse_gmm_relu2,
         use_fused_norm,
+        use_fused_dispatch,
     )
     return op, rank_buf

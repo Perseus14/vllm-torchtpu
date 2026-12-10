@@ -2022,6 +2022,137 @@ def test_pallas_output_norm_tpu_export_eliminates_hbm_gathers_and_dus():
     assert "stablehlo.dynamic_update_slice" not in mlir
 
 
+def test_fuse_dispatch_gather_env_default_off_and_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER`` is default-off and compile-hashed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER is False
+    assert (
+        "VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER", "1")
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER"]
+        is True
+    )
+
+
+def test_prebuild_ergo_ep_all_to_all_keys_fuse_dispatch_gather_flag(monkeypatch):
+    """``prebuild_ergo_ep_all_to_all`` reads env default and keys dispatch flag."""
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+    built_ops: list[tuple[str, object]] = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del mesh, input_partition_specs, output_partition_specs
+        built_ops.append((name, fn))
+
+        class _FakeOp:
+            def register_fake(self, _fake_fn):
+                return None
+
+        return _FakeOp()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    kw = dict(
+        num_experts=16,
+        topk=4,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=None,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+        has_scales=False,
+        device=torch.device("cpu"),
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER", False)
+    built_off = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    built_off_again = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_off is not None and built_off_again is not None
+    assert built_off[0] is built_off_again[0]
+    assert len(built_ops) == 1
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER", True)
+    built_on = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_on is not None
+    assert built_on[0] is not built_off[0]
+    assert len(built_ops) == 2
+
+
+@pytest.mark.parametrize(
+    ("t_shard", "topk"),
+    [(16, 8), (64, 8), (128, 8), (256, 4)],
+    ids=["t16_k8", "t64_k8", "t128_k8", "t256_k4"],
+)
+@pytest.mark.parametrize("split_dispatch", [True, False], ids=["3d", "2d"])
+def test_pallas_dispatch_gather_matches_reference_and_suppresses_nans(
+    t_shard: int, topk: int, split_dispatch: bool
+):
+    """Pallas dispatch gather matches stock bit-for-bit and isolates NaNs."""
+    cols = 256
+    n_routes = t_shard * topk
+    rng = np.random.default_rng(8000 + t_shard * 17 + topk + int(split_dispatch))
+    x_raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(t_shard, cols)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    x_poison = x_raw.at[t_shard - 1].set(jnp.nan)
+    tok_idx = jnp.asarray(
+        rng.integers(0, t_shard - 1, size=(n_routes,), dtype=np.int32)
+    )
+
+    out = jax.jit(
+        lambda x, idx: a2a_ops._prepare_dispatch_buffer(
+            x, idx, split_dispatch=split_dispatch, fuse_dispatch_gather=True
+        )
+    )(x_poison, tok_idx)
+    ref = jax.jit(
+        lambda x, idx: a2a_ops._prepare_dispatch_buffer(
+            x, idx, split_dispatch=split_dispatch, fuse_dispatch_gather=False
+        )
+    )(x_raw, tok_idx)
+    assert out.shape == ref.shape
+    np.testing.assert_array_equal(
+        np.asarray(out.astype(jnp.float32)),
+        np.asarray(ref.astype(jnp.float32)),
+    )
+
+
+def test_pallas_dispatch_gather_tpu_export_eliminates_hbm_gather():
+    """Pallas dispatch gather emits ``tpu_custom_call`` with no ``stablehlo.gather``."""
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+        exp_disp = jax.export.export(
+            jax.jit(
+                lambda x, idx: a2a_ops._prepare_dispatch_buffer(
+                    x, idx, split_dispatch=True, fuse_dispatch_gather=True
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((128, 8192), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1024,), jnp.int32),
+        )
+    mlir = exp_disp.mlir_module()
+    assert "tpu_custom_call" in mlir
+    assert "tensor<1024x2x4096xbf16>" in mlir
+    assert "stablehlo.gather" not in mlir
+
+
 if __name__ == "__main__":
     ep_arg = int(sys.argv[1])
     n_exp_arg = int(sys.argv[2])
