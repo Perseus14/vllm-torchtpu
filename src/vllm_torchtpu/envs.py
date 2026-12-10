@@ -231,6 +231,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER: bool = False
     VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
     VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
+    VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1481,6 +1482,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VMEM Pallas kernel over active [0:valid_count) rows.
     "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX": env_bool(
         "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", default=False
+    ),
+    # Overlap Ergo EP sequence-parallel shared-expert matmuls with combine inside
+    # tiered all-to-all branches while keeping TP reduce-scatter after switch.
+    "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT": env_bool(
+        "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

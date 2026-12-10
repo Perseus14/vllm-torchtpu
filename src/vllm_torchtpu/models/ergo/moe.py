@@ -77,6 +77,10 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
 )
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedLinearMethod,
@@ -302,6 +306,9 @@ class ErgoRoutedExperts(nn.Module):
         self.topk_weights_float32 = parity.topk_weights_float32
         self.norm_eps = 1e-6 if norm_eps is None else norm_eps
         self._ep_a2a_op: Callable[..., torch.Tensor] | None = None
+        self._ep_a2a_shared_op: (
+            Callable[..., tuple[torch.Tensor, torch.Tensor]] | None
+        ) = None
         self._ep_a2a_rank: torch.Tensor | None = None
         self._ep_a2a_slot_map: torch.Tensor | None = None
         # Build the MoE custom op outside torch.compile tracing.
@@ -377,7 +384,7 @@ class ErgoRoutedExperts(nn.Module):
                 if self.logical_expert_to_slot is not None
                 else 1
             )
-            built = prebuild_ergo_ep_all_to_all(
+            prebuild_kw: dict[str, Any] = dict(
                 num_experts=self.num_experts,
                 topk=self.top_k,
                 activation=_ACTIVATION,
@@ -391,8 +398,18 @@ class ErgoRoutedExperts(nn.Module):
                 slot_map_copies=slot_copies,
                 dp_size=self.dp_size,
             )
+            built = prebuild_ergo_ep_all_to_all(**prebuild_kw)
             if built is not None:
                 self._ep_a2a_op, self._ep_a2a_rank = built
+                if (
+                    envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT
+                    and self.ep_size > self.dp_size
+                ):
+                    shared_built = prebuild_ergo_ep_all_to_all(
+                        **prebuild_kw, include_shared_expert=True
+                    )
+                    if shared_built is not None:
+                        self._ep_a2a_shared_op = shared_built[0]
                 if self.logical_expert_to_slot is not None:
                     slot_arg = (
                         self.logical_expert_to_slot[0]
@@ -607,6 +624,16 @@ def _remap_expert_ids(ids: torch.Tensor, slot_map: torch.Tensor | None) -> torch
     return torch.where(valid, remapped, ids)
 
 
+def _linear_kn_weight(linear: ColumnParallelLinear | RowParallelLinear) -> torch.Tensor:
+    """Return ``linear.weight`` in canonical ``[in, out]`` layout."""
+    w = linear.weight
+    if getattr(linear, WEIGHT_FLIPPED_ATTR, False) and not getattr(
+        linear, KEEP_VLLM_LAYOUT_ATTR, False
+    ):
+        return w
+    return w.t().contiguous()
+
+
 class ErgoMoE(nn.Module):
     """Routed experts plus the shared expert every token goes through."""
 
@@ -786,19 +813,27 @@ class ErgoMoE(nn.Module):
         x_shard: torch.Tensor,
         weights: torch.Tensor,
         ids: torch.Tensor,
-    ) -> torch.Tensor:
-        op = self.experts._ep_a2a_op
+        *,
+        shared_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> Any:
+        op: Callable[..., Any] | None = (
+            self.experts._ep_a2a_shared_op
+            if shared_inputs is not None
+            else self.experts._ep_a2a_op
+        )
         rank_buf = self.experts._ep_a2a_rank
         if op is None or rank_buf is None:
             raise RuntimeError(
                 "VLLM_TPU_ERGO_EP_ALL_TO_ALL requires "
                 "ErgoRoutedExperts.process_weights_after_loading() before forward"
             )
-        extra = (
+        extra: tuple[torch.Tensor, ...] = (
             (self.experts._ep_a2a_slot_map,)
             if self.experts._ep_a2a_slot_map is not None
             else ()
         )
+        if shared_inputs is not None:
+            extra = (*extra, *shared_inputs)
         if self.experts.is_mxfp4:
             return op(
                 x_shard,
@@ -1004,6 +1039,32 @@ class ErgoMoE(nn.Module):
         if valid_2d is not None:
             weights = torch.where(valid_2d, weights, torch.zeros_like(weights))
             ids = torch.where(valid_2d, ids, torch.full_like(ids, -1))
+
+        if (
+            sequence_parallel
+            and envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT
+            and self.tp_size > 1
+        ):
+            x_full = dense_sequence_parallel.all_gather_tokens(x_shard, tokens)
+            if x_shard.device.type == "tpu":
+                routed_shard, shared_partial = self._call_ep_a2a_op(
+                    x_shard,
+                    weights,
+                    ids,
+                    shared_inputs=(
+                        x_full,
+                        _linear_kn_weight(self.shared_up_proj),
+                        _linear_kn_weight(self.shared_down_proj),
+                    ),
+                )
+            else:
+                routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
+                shared_partial = self._shared_expert_partial(x_full)
+            shared_sum = tensor_model_parallel_reduce_scatter(
+                shared_partial.contiguous(), 0
+            )
+            shared_out = self.shared_expert_output_norm(shared_sum)
+            return routed_shard.to(x_shard.dtype) + shared_out
 
         # Run the independent local/TP shared expert before entering the EP
         # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.

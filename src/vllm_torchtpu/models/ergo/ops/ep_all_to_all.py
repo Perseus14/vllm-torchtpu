@@ -1558,6 +1558,17 @@ def _reduce_combine_outputs(
     return jnp.concatenate(chunks, axis=0).reshape((t_shard, hidden_size))
 
 
+def _shared_expert_partial(
+    x_full: jax.Array,
+    shared_up_w: jax.Array,
+    shared_down_w: jax.Array,
+) -> jax.Array:
+    """Compute ``down(relu2(up(x_full)))`` inside a combine-overlapped block."""
+    hidden = jnp.dot(x_full, shared_up_w, preferred_element_type=x_full.dtype)
+    activated = jnp.square(jax.nn.relu(hidden))
+    return jnp.dot(activated, shared_down_w, preferred_element_type=x_full.dtype)
+
+
 def ergo_ep_all_to_all_local(
     x_shard: jax.Array,
     w1: jax.Array,
@@ -1590,7 +1601,10 @@ def ergo_ep_all_to_all_local(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
-) -> jax.Array:
+    x_full: jax.Array | None = None,
+    shared_up_w: jax.Array | None = None,
+    shared_down_w: jax.Array | None = None,
+) -> Any:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
         raise NotImplementedError(
@@ -1598,6 +1612,12 @@ def ergo_ep_all_to_all_local(
         )
     if dp_interleave is True and dp_groups is None:
         raise ValueError("dp_interleave=True requires explicit dp_groups")
+    shared_args = (x_full, shared_up_w, shared_down_w)
+    has_shared = any(arg is not None for arg in shared_args)
+    if has_shared and not all(arg is not None for arg in shared_args):
+        raise ValueError(
+            "x_full, shared_up_w, and shared_down_w must all be provided together"
+        )
     use_gmm_mid_tiling = (
         bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
         if gmm_mid_tiling is None
@@ -1725,7 +1745,9 @@ def ergo_ep_all_to_all_local(
         all_send_offsets, (0, me * e_local), (ep_size, e_local)
     ).reshape((effective_slots,))
 
-    def run_tier(_unused: None = None, *, tier_cap: int) -> jax.Array:
+    def run_tier(
+        _unused: None = None, *, tier_cap: int
+    ) -> jax.Array | tuple[jax.Array, jax.Array]:
         recv_buf = lax.ragged_all_to_all(
             dispatch_buf,
             jnp.empty((tier_cap, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
@@ -1782,7 +1804,7 @@ def ergo_ep_all_to_all_local(
             use_large_prefix_tile=use_large_prefix_tile,
             fuse_output_norm=use_fused_norm,
         )
-        return lax.ragged_all_to_all(
+        combine_res = lax.ragged_all_to_all(
             normed,
             jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
             input_offsets_2,
@@ -1791,23 +1813,40 @@ def ergo_ep_all_to_all_local(
             send_sizes_1,
             axis_name=axis_name,
         )
+        if has_shared:
+            assert (
+                x_full is not None
+                and shared_up_w is not None
+                and shared_down_w is not None
+            )
+            return combine_res, _shared_expert_partial(
+                x_full, shared_up_w, shared_down_w
+            )
+        return combine_res
 
     tiers = _select_recv_capacity_tiers(
         full_recv_capacity, min_cap=_PREFIX_TILE_M if split_dispatch else 0
     )
     if len(tiers) == 1:
-        combine_out = run_tier(tier_cap=tiers[0])
+        tier_res = run_tier(tier_cap=tiers[0])
     else:
         recv_by_rank = all_counts.reshape((ep_size, ep_size, e_local)).sum(
             axis=(0, 2), dtype=jnp.int32
         )
         max_recv = jnp.max(recv_by_rank)
         branch_idx = _select_tier_branch_idx(max_recv, tiers)
-        combine_out = lax.switch(
+        tier_res = lax.switch(
             branch_idx,
             [functools.partial(run_tier, tier_cap=c) for c in tiers],
             None,
         )
+    if has_shared:
+        assert isinstance(tier_res, tuple)
+        combine_out, shared_partial = tier_res
+    else:
+        assert not isinstance(tier_res, tuple)
+        combine_out = tier_res
+        shared_partial = None
 
     use_fused_combine = (
         bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
@@ -1829,6 +1868,8 @@ def ergo_ep_all_to_all_local(
     if use_dp_interleave:
         assert dp_groups is not None
         out_shard = _dp_all_to_all(out_shard, axis_name=axis_name, dp_groups=dp_groups)
+    if shared_partial is not None:
+        return out_shard, shared_partial
     return out_shard
 
 
@@ -1865,11 +1906,20 @@ def ergo_ep_all_to_all(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
-) -> jax.Array:
+    x_full: jax.Array | None = None,
+    shared_up_w: jax.Array | None = None,
+    shared_down_w: jax.Array | None = None,
+) -> Any:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
     has_scales = w1_scale is not None and w2_scale is not None
     has_slot_map = slot_map_override is not None
+    shared_args = (x_full, shared_up_w, shared_down_w)
+    has_shared = any(arg is not None for arg in shared_args)
+    if has_shared and not all(arg is not None for arg in shared_args):
+        raise ValueError(
+            "x_full, shared_up_w, and shared_down_w must all be provided together"
+        )
     common_kw = dict(
         ep_size=ep_size,
         num_experts=num_experts,
@@ -1918,17 +1968,45 @@ def ergo_ep_all_to_all(
     )
     if has_scales:
         assert w1_scale is not None and w2_scale is not None
-    args = (
-        (*base_args, slot_map_override) if slot_map_override is not None else base_args
-    )
+    extra_args: list[jax.Array] = []
+    if slot_map_override is not None:
+        extra_args.append(slot_map_override)
+    if has_shared:
+        assert (
+            x_full is not None and shared_up_w is not None and shared_down_w is not None
+        )
+        extra_args.extend((x_full, shared_up_w, shared_down_w))
+    args = (*base_args, *extra_args)
 
-    def body(*shard_args: jax.Array) -> jax.Array:
+    def body(*shard_args: jax.Array) -> Any:
+        base_n = 9 if has_scales else 7
         if has_scales:
             xs, w1_l, w2_l, w1s_l, w2s_l, tw, ti, eos, r = shard_args[:9]
         else:
             xs, w1_l, w2_l, tw, ti, eos, r = shard_args[:7]
             w1s_l = w2s_l = None
-        sm_override = shard_args[-1] if has_slot_map else None
+        idx = base_n
+        sm_override = shard_args[idx] if has_slot_map else None
+        if has_slot_map:
+            idx += 1
+        if has_shared:
+            xf, shu, shd = shard_args[idx], shard_args[idx + 1], shard_args[idx + 2]
+            return ergo_ep_all_to_all_local(
+                xs,
+                w1_l,
+                w2_l,
+                w1s_l,
+                w2s_l,
+                tw,
+                ti,
+                eos,
+                r,
+                slot_map_override=sm_override,
+                x_full=xf,
+                shared_up_w=shu,
+                shared_down_w=shd,
+                **common_kw,
+            )
         return ergo_ep_all_to_all_local(
             xs,
             w1_l,
@@ -1943,11 +2021,12 @@ def ergo_ep_all_to_all(
             **common_kw,
         )
 
+    out_specs: Any = (spec, spec) if has_shared else spec
     sm = jax.shard_map(
         body,
         mesh=mesh,
         in_specs=(spec,) * len(args),
-        out_specs=spec,
+        out_specs=out_specs,
         check_vma=False,
     )
     return sm(*args)
@@ -1977,7 +2056,8 @@ def _build_ergo_ep_a2a_op(
     fuse_output_norm: bool = False,
     fuse_dispatch_gather: bool = False,
     fuse_retile_prefix: bool = False,
-) -> Callable[..., torch.Tensor]:
+    include_shared_expert: bool = False,
+) -> Callable[..., Any]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
     idp_min_key = dp_interleave_min_t_shard if dp_groups is not None else 0
@@ -2003,6 +2083,7 @@ def _build_ergo_ep_a2a_op(
         fuse_output_norm,
         fuse_dispatch_gather,
         fuse_retile_prefix,
+        include_shared_expert,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -2127,10 +2208,141 @@ def _build_ergo_ep_a2a_op(
             **kw,
         )
 
+    def run_bf16_shared(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        x_full: jax.Array,
+        shared_up_w: jax.Array,
+        shared_down_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            x_full=x_full,
+            shared_up_w=shared_up_w,
+            shared_down_w=shared_down_w,
+            **kw,
+        )
+
+    def run_bf16_slot_map_shared(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        slot_map: jax.Array,
+        x_full: jax.Array,
+        shared_up_w: jax.Array,
+        shared_down_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            slot_map_override=slot_map,
+            x_full=x_full,
+            shared_up_w=shared_up_w,
+            shared_down_w=shared_down_w,
+            **kw,
+        )
+
+    def run_mxfp4_shared(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        x_full: jax.Array,
+        shared_up_w: jax.Array,
+        shared_down_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            x_full=x_full,
+            shared_up_w=shared_up_w,
+            shared_down_w=shared_down_w,
+            **kw,
+        )
+
+    def run_mxfp4_slot_map_shared(
+        x_shard: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        expert_output_scale: jax.Array,
+        rank: jax.Array,
+        slot_map: jax.Array,
+        x_full: jax.Array,
+        shared_up_w: jax.Array,
+        shared_down_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return ergo_ep_all_to_all(
+            x_shard,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            expert_output_scale,
+            rank,
+            slot_map_override=slot_map,
+            x_full=x_full,
+            shared_up_w=shared_up_w,
+            shared_down_w=shared_down_w,
+            **kw,
+        )
+
     spec = PartitionSpec(EP_AXIS_NAME)
-    num_inputs = (9 if has_scales else 7) + (1 if use_slot_map_input else 0)
-    if has_scales:
-        op_fn: Any = run_mxfp4_slot_map if use_slot_map_input else run_mxfp4
+    num_inputs = (
+        (9 if has_scales else 7)
+        + (1 if use_slot_map_input else 0)
+        + (3 if include_shared_expert else 0)
+    )
+    if include_shared_expert:
+        if has_scales:
+            op_fn: Any = (
+                run_mxfp4_slot_map_shared if use_slot_map_input else run_mxfp4_shared
+            )
+        else:
+            op_fn = run_bf16_slot_map_shared if use_slot_map_input else run_bf16_shared
+    elif has_scales:
+        op_fn = run_mxfp4_slot_map if use_slot_map_input else run_mxfp4
     else:
         op_fn = run_bf16_slot_map if use_slot_map_input else run_bf16
     op = jax_op(
@@ -2138,9 +2350,19 @@ def _build_ergo_ep_a2a_op(
         op_fn,
         mesh=mesh,
         input_partition_specs=cast(Any, (spec,) * num_inputs),
-        output_partition_specs=cast(Any, spec),
+        output_partition_specs=cast(
+            Any, (spec, spec) if include_shared_expert else spec
+        ),
     )
-    op.register_fake(lambda x_shard, *_args, **_kwargs: torch.empty_like(x_shard))
+    if include_shared_expert:
+        op.register_fake(
+            lambda x_shard, *_args, **_kwargs: (
+                torch.empty_like(x_shard),
+                torch.empty_like(_args[-3]),
+            )
+        )
+    else:
+        op.register_fake(lambda x_shard, *_args, **_kwargs: torch.empty_like(x_shard))
     _OPS[key] = op
     return op
 
@@ -2212,7 +2434,8 @@ def prebuild_ergo_ep_all_to_all(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
-) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
+    include_shared_expert: bool = False,
+) -> tuple[Callable[..., Any], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
     if mesh is None:
@@ -2297,13 +2520,14 @@ def prebuild_ergo_ep_all_to_all(
         fuse_output_norm=use_fused_norm,
         fuse_dispatch_gather=use_fused_dispatch,
         fuse_retile_prefix=use_fused_retile,
+        include_shared_expert=include_shared_expert,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
-        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s",
+        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | overlap_shared=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -2320,5 +2544,6 @@ def prebuild_ergo_ep_all_to_all(
         use_fused_norm,
         use_fused_dispatch,
         use_fused_retile,
+        include_shared_expert,
     )
     return op, rank_buf

@@ -2173,6 +2173,32 @@ def test_fuse_retile_prefix_env_default_off_and_hashed(monkeypatch):
     )
 
 
+def test_overlap_shared_expert_env_flag_default_off_and_compile_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT`` is default-off and hashed."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT is False
+    assert (
+        "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()[
+            "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT"
+        ]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", "1")
+    assert envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()[
+            "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT"
+        ]
+        is True
+    )
+
+
 def test_prebuild_ergo_ep_all_to_all_keys_fuse_retile_prefix_flag(monkeypatch):
     """``prebuild_ergo_ep_all_to_all`` reads env default and keys retile flag."""
     fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
@@ -2295,6 +2321,283 @@ def test_pallas_retile_dispatch_tpu_export_eliminates_while_and_dus():
             assert "stablehlo.while" not in mlir
             assert "stablehlo.dynamic_update_slice" not in mlir
             assert "stablehlo.dynamic_slice" not in mlir
+
+
+def test_prebuild_ergo_ep_all_to_all_overlap_shared_cache_key(monkeypatch):
+    """``include_shared_expert=True`` caches separately and registers 2-output op."""
+    from jax.sharding import PartitionSpec
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices("cpu")[:1]), (a2a_ops.EP_AXIS_NAME,))
+    built_specs: list[tuple[object, object]] = []
+
+    def _fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del fn, mesh
+        built_specs.append((input_partition_specs, output_partition_specs))
+
+        class _FakeOp:
+            def __init__(self, op_name: str) -> None:
+                self.name = op_name
+                self.fake_fn = lambda *a, **kw: None
+
+            def register_fake(self, f) -> None:
+                self.fake_fn = f
+
+        return _FakeOp(name)
+
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0,))
+    monkeypatch.setattr(a2a_ops, "jax_op", _fake_jax_op)
+
+    kw = dict(
+        num_experts=8,
+        topk=2,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=jnp.float4_e2m1fn,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+        has_scales=True,
+        device=torch.device("cpu"),
+    )
+    base = a2a_ops.prebuild_ergo_ep_all_to_all(**kw, include_shared_expert=False)
+    shared = a2a_ops.prebuild_ergo_ep_all_to_all(**kw, include_shared_expert=True)
+    shared_again = a2a_ops.prebuild_ergo_ep_all_to_all(**kw, include_shared_expert=True)
+    assert base is not None and shared is not None and shared_again is not None
+    assert shared[0] is shared_again[0]
+    assert shared[0] is not base[0]
+    spec = PartitionSpec(a2a_ops.EP_AXIS_NAME)
+    assert built_specs[0] == ((spec,) * 9, spec)
+    assert built_specs[1] == ((spec,) * 12, (spec, spec))
+
+    x_shard = torch.empty((4, 32), dtype=torch.bfloat16)
+    x_full = torch.empty((8, 32), dtype=torch.bfloat16)
+    fake_routed, fake_shared = shared[0].fake_fn(
+        x_shard,
+        *(torch.empty((1,)) for _ in range(8)),
+        x_full,
+        torch.empty((32, 16)),
+        torch.empty((16, 32)),
+    )
+    assert fake_routed.shape == x_shard.shape
+    assert fake_shared.shape == x_full.shape
+
+
+def test_ergo_ep_all_to_all_local_overlap_shared_cpu_parity(monkeypatch):
+    """Tiered CPU ``shard_map`` with shared partial matches standalone baseline."""
+    monkeypatch.setattr(a2a_ops, "_MID_GMM_MAX_ROWS", 4)
+    monkeypatch.setattr(a2a_ops, "_RECV_CAPACITY_TIERS", (4,))
+
+    ep = min(4, len(jax.devices("cpu")))
+    num_experts, t_shard, topk, hidden, shared_inter = ep * 4, 4, 2, 32, 24
+    inter = 32
+    e_local = num_experts // ep
+    rng = np.random.default_rng(7712)
+    x_s = jnp.asarray(rng.normal(0.0, 0.5, (ep, t_shard, hidden))).astype(jnp.bfloat16)
+    w1_s = jnp.asarray(rng.normal(0.0, 0.3, (ep * e_local, hidden, inter))).astype(
+        jnp.bfloat16
+    )
+    w2_s = jnp.asarray(rng.normal(0.0, 0.3, (ep * e_local, inter, hidden))).astype(
+        jnp.bfloat16
+    )
+    tw_s = jnp.asarray(rng.uniform(0.1, 1.0, (ep, t_shard, topk)), dtype=jnp.float32)
+    ti_s = jnp.asarray(
+        rng.integers(0, num_experts, size=(ep, t_shard, topk)), dtype=jnp.int32
+    )
+    eos_s = jnp.asarray(
+        rng.uniform(0.5, 1.5, (ep * e_local, hidden)), dtype=jnp.float32
+    )
+    rank_s = jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1, 1)
+    x_full_s = jnp.asarray(rng.normal(0.0, 0.5, (ep, t_shard * 2, hidden))).astype(
+        jnp.bfloat16
+    )
+    sh_up_s = jnp.asarray(rng.normal(0.0, 0.2, (ep, hidden, shared_inter))).astype(
+        jnp.bfloat16
+    )
+    sh_dn_s = jnp.asarray(rng.normal(0.0, 0.2, (ep, shared_inter, hidden))).astype(
+        jnp.bfloat16
+    )
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices("cpu")[:ep]), (a2a_ops.EP_AXIS_NAME,))
+    spec = jax.sharding.PartitionSpec(a2a_ops.EP_AXIS_NAME)
+    kw = dict(
+        ep_size=ep,
+        num_experts=num_experts,
+        topk=topk,
+        activation="relu2_no_mul",
+        expert_to_slot=tuple(range(num_experts)),
+        rhs_quant_dtype=None,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+    )
+    with (
+        patch.object(jax.lax, "ragged_all_to_all", _semantic_ragged_all_to_all),
+        patch.object(fused_moe_gmm, "gmm_wrapper", _semantic_gmm_wrapper),
+    ):
+        ref_routed = jax.jit(
+            jax.shard_map(
+                lambda x, w1, w2, tw, ti, eos, rk: a2a_ops.ergo_ep_all_to_all_local(
+                    x[0],
+                    w1,
+                    w2,
+                    None,
+                    None,
+                    tw[0],
+                    ti[0],
+                    eos,
+                    rk[0],
+                    **kw,
+                ),
+                mesh=mesh,
+                in_specs=(spec,) * 7,
+                out_specs=spec,
+                check_vma=False,
+            )
+        )(x_s, w1_s, w2_s, tw_s, ti_s, eos_s, rank_s)
+        ovl_routed, ovl_shared = jax.jit(
+            jax.shard_map(
+                lambda x, w1, w2, tw, ti, eos, rk, xf, shu, shd: (
+                    a2a_ops.ergo_ep_all_to_all_local(
+                        x[0],
+                        w1,
+                        w2,
+                        None,
+                        None,
+                        tw[0],
+                        ti[0],
+                        eos,
+                        rk[0],
+                        x_full=xf[0],
+                        shared_up_w=shu[0],
+                        shared_down_w=shd[0],
+                        **kw,
+                    )
+                ),
+                mesh=mesh,
+                in_specs=(spec,) * 10,
+                out_specs=(spec, spec),
+                check_vma=False,
+            )
+        )(x_s, w1_s, w2_s, tw_s, ti_s, eos_s, rank_s, x_full_s, sh_up_s, sh_dn_s)
+
+        with pytest.raises(ValueError, match="must all be provided together"):
+            a2a_ops.ergo_ep_all_to_all_local(
+                x_s[0],
+                w1_s[:e_local],
+                w2_s[:e_local],
+                None,
+                None,
+                tw_s[0],
+                ti_s[0],
+                eos_s[:e_local],
+                rank_s[0],
+                x_full=x_full_s[0],
+                **kw,
+            )
+
+    np.testing.assert_array_equal(
+        np.asarray(ovl_routed.astype(jnp.float32)),
+        np.asarray(ref_routed.astype(jnp.float32)),
+    )
+    full_len = t_shard * 2
+    for r in range(ep):
+        ref_sh = a2a_ops._shared_expert_partial(x_full_s[r], sh_up_s[r], sh_dn_s[r])
+        np.testing.assert_allclose(
+            np.asarray(
+                ovl_shared[r * full_len : (r + 1) * full_len].astype(jnp.float32)
+            ),
+            np.asarray(ref_sh.astype(jnp.float32)),
+            rtol=0,
+            atol=1e-2,
+        )
+
+
+def test_a2a_overlap_shared_expert_matches_default_sp(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT`` preserves exact SP outputs."""
+    from tests.tp_collective_test_utils import TPCollectiveMock
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    tp, dp, tokens, num_valid = 2, 1, 8, 5
+    t_shard = tokens // tp
+    config = _tiny_config(
+        shared_intermediate_size=24, num_experts=8, num_experts_per_tok=2
+    )
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=915, quantization=None)
+    x = torch.randn(
+        tokens, config.hidden_size, generator=torch.Generator().manual_seed(916)
+    ).bfloat16()
+
+    state = token_padding.TokenPaddingState.create(tokens, torch.device("cpu"))
+    state.update(num_valid, tokens)
+    rank_moes = [
+        _make_rank_moe(
+            monkeypatch,
+            config,
+            tensors,
+            tp=tp,
+            dp=dp,
+            tp_rank=r,
+            dp_rank=0,
+            quantization=None,
+        )[0]
+        for r in range(tp)
+    ]
+    assert moe_module._linear_kn_weight(rank_moes[0].shared_up_proj).shape == (
+        config.hidden_size,
+        config.shared_intermediate_size // tp,
+    )
+    assert moe_module._linear_kn_weight(rank_moes[0].shared_down_proj).shape == (
+        config.shared_intermediate_size // tp,
+        config.hidden_size,
+    )
+    mock = TPCollectiveMock(tp)
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", mock.all_reduce)
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", mock.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", mock.all_gather
+    )
+
+    def _run(overlap: bool) -> list[torch.Tensor]:
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", overlap)
+        barrier = threading.Barrier(tp)
+        outs: list[torch.Tensor | None] = [None] * tp
+
+        def _worker(r: int) -> None:
+            mock.rank.value = r
+
+            def _stub_a2a(x_s, weights, ids):
+                del weights, ids
+                barrier.wait(timeout=5)
+                return x_s * 0.25
+
+            with patch.object(rank_moes[r], "_cpu_ep_all_to_all", _stub_a2a):
+                token_padding.set_padding_state(state)
+                try:
+                    outs[r] = rank_moes[r](
+                        x[r * t_shard : (r + 1) * t_shard],
+                        sequence_parallel=True,
+                        num_tokens=tokens,
+                    )
+                finally:
+                    token_padding.set_padding_state(None)
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+            assert not t.is_alive()
+        return [o for o in outs if o is not None]
+
+    baseline = _run(False)
+    overlapped = _run(True)
+    assert len(baseline) == tp and len(overlapped) == tp
+    for r in range(tp):
+        torch.testing.assert_close(overlapped[r], baseline[r], rtol=0, atol=0)
 
 
 if __name__ == "__main__":
