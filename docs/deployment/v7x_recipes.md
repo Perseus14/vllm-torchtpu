@@ -263,18 +263,42 @@ Native `MXFP4` routed experts + `BF16` non-routed weights, `FP8` target KV cache
 
 **High-Throughput (`TP=8, DP=4 + EP=32`, `K=7` + sharded DSpark, 1 DP rank per host):**
 
+The `TPU_DP_*`, `TPU_DFLASH_*`, and `VLLM_TPU_ERGO_*` settings below are opt-in and off by default; most are described in [Environment Variables](../reference/env_vars.md). This is the exact configuration behind the reference numbers further down.
+
 ```bash
+# Data-parallel scheduling and request routing
 export DP_SCHED_ENABLED=1
+export TPU_DP_SCHED_PREFILL_BARRIER=1
+export TPU_DP_SCHED_PREFILL_BARRIER_MAX_WAIT_STEPS=64
+export TPU_DP_LB_LEAST_PREFILL=1
+export TPU_DP_LB_LEAST_PREFILL_MAX_LOAD=16
+
+# DSpark draft model
 export TPU_DFLASH_SHARDED_FC=1
 export TPU_DFLASH_TPU_LINEAR=1
+export TPU_DFLASH_KV_WRITE_SW1=1
 export TPU_DSPARK_SHARDED_MARKOV=1
 export VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE=8
+
+# Ergo expert-parallel All-to-All, fused MoE kernels, and attention block sizes
+export VLLM_TPU_ERGO_EP_ALL_TO_ALL=1
+export VLLM_TPU_ERGO_EP_DP_INTERLEAVE=1
+export VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD=32
+export VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE=1
+export VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER=1
+export VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM=1
+export VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX=1
+export VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2=1
+export VLLM_TPU_ERGO_EP_GMM_MID_TILING=1
+export VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3=1
+export VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT=1
+export VLLM_TPU_ERGO_AUX_STATES_BF16=1
+export VLLM_TPU_ERGO_RPA_TUNED_BLOCKS=1
 
 vllm serve Amazon-FMR/Ergo \
   --dtype bfloat16 \
   --quantization mxfp4 \
   --kv-cache-dtype fp8 \
-  --block-size 128 \
   --tensor-parallel-size 8 \
   --data-parallel-size 4 \
   --data-parallel-size-local 1 \
@@ -282,9 +306,9 @@ vllm serve Amazon-FMR/Ergo \
   --data-parallel-rpc-port 13345 \
   --enable-expert-parallel \
   --enable-ep-weight-filter \
-  --max-model-len 9472 \
+  --max-model-len 10240 \
   --max-num-batched-tokens 1024 \
-  --max-num-seqs 256 \
+  --max-num-seqs 16 \
   --prefill-schedule-interval 32 \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
@@ -292,6 +316,8 @@ vllm serve Amazon-FMR/Ergo \
   --speculative-config '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"kv_cache_dtype":"bfloat16"}' \
   --port 8000
 ```
+
+`--max-num-seqs` is per DP rank, so `16` serves up to 64 concurrent requests across the 4 ranks. For peak 8K/1K throughput at higher concurrency (`c=96`), use `"num_speculative_tokens":3`, `--max-num-seqs 32`, and `TPU_DP_LB_LEAST_PREFILL_MAX_LOAD=32`.
 
 **Interactive / Low-Latency Fused Megakernel (`K=5`, `VLLM_TPU_MEGAKERNEL=ergo` on `TP=32` or `ergo_dp4` on `TP=8, DP=4`):**
 
@@ -332,11 +358,23 @@ vllm serve Amazon-FMR/Ergo \
 > [!TIP]
 > - **Streaming weights with megakernel enabled:** If loading from remote storage via `--load-format runai_streamer`, pass `--additional-config '{"megakernel":{"options":{"weights_dir":"/path/to/local/Ergo"}}}'` pointing to a local directory containing the checkpoint safetensors shards so the megakernel loader can read them directly.
 > - **Required megakernel flags:** `--block-size 128` is required for `VLLM_TPU_MEGAKERNEL=ergo` and `ergo_dp4`. Both megakernels support `num_speculative_tokens` in `{3, 4, 5}` (with `ergo_dp4` covering up to `c=32` at `K=3`/`K=4` and `c=24` at `K=5`). Omit `VLLM_TPU_MEGAKERNEL` for `K=7` high-throughput serving or 8-chip `v7x-16` slices.
-> - **Reference 1K/1K uncached real-text performance (`v7x-32`, 16 chips):**
+> - **Megakernel reference, 1K/1K uncached real text (`v7x-32`, 16 chips).** Measured on an earlier revision of this stack and not re-measured with the high-throughput settings above:
 >   - `c=1` (`TP=32` megakernel, `K=5`): `607 tok/s` (`674 tok/s/user` mean, `TPOT 1.48 ms`)
 >   - `c=4` (`TP=32` megakernel, `K=5`): `1,154 tok/s` (`323 tok/s/user` mean)
 >   - `c=8` (`TP=8, DP=4` megakernel, `K=5`): `1,834 tok/s` (`115 out/chip @ 281 tok/s/user`)
 >   - `c=24` (`TP=8, DP=4` megakernel, `K=5`): `2,594 tok/s` (`162 out/chip @ 130 tok/s/user`)
->   - `c=32` (`TP=8, DP=4`, `K=7` + sharded DSpark): `3,682 tok/s` (`230 out/chip @ 142 tok/s/user`, `TTFT p99 4.4s`)
->   - `c=48` (`TP=8, DP=4`, `K=7` + sharded DSpark): `4,343 tok/s` (`271 out/chip @ 110 tok/s/user`)
->   - `c=64` (`TP=8, DP=4`, `K=7` + sharded DSpark): `5,278 tok/s` (`330 out/chip @ 101 tok/s/user`)
+
+**Reference performance for the high-throughput configuration (`v7x-32`, 16 chips, `TP=8, DP=4 + EP=32`):**
+
+Each row is a single run with the settings shown above. Prompts are real text with no prefix-cache hits (`hit=0%`), sent with `--ignore-eos` and no chat template. `out/chip` is output tokens per second divided by 16 chips; `tok/s/user` is `1000 / mean TPOT`.
+
+| Workload | Concurrency | `K` / `--max-num-seqs` | Output tok/s | out/chip | tok/s/user (mean) | TTFT p50 / p99 | ITL p99 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1K in / 1K out | `32` | `7` / `16` | `3,597` | `224.8` | `138.0` | `0.67 s` / `2.81 s` | `245 ms` |
+| 1K in / 1K out | `64` | `7` / `16` | `6,135` | `383.4` | `117.8` | `0.89 s` / `3.60 s` | `166 ms` |
+| 8K in / 1K out | `48` | `7` / `16` | `1,738` | `108.6` | `42.8` | `2.40 s` / `13.80 s` | `148 ms` |
+| 8K in / 1K out | `64` | `7` / `16` | `1,924` | `120.2` | `38.3` | `4.36 s` / `17.45 s` | `152 ms` |
+| 8K in / 1K out | `96` | `3` / `32` | `2,200` | `137.5` | `26.8` | `2.67 s` / `27.85 s` | `162 ms` |
+
+- **Baseline for comparison:** with every opt-in setting above left off, an earlier revision measured `60.1` / `65.5` out/chip on the same 8K/1K benchmark at `c=48` / `c=64`.
+- **Output checks:** greedy first-token agreement with the unoptimized configuration on a 32-prompt set of short prompts was `32/32` for the 8K/1K runs and `30/32` for the 1K/1K run. That set does not exercise long-prompt code paths. GSM8K and MMLU-Pro were evaluated on an earlier revision of this stack, not at this commit.
