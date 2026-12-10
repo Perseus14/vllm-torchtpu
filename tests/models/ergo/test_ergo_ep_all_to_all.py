@@ -2600,6 +2600,218 @@ def test_a2a_overlap_shared_expert_matches_default_sp(monkeypatch):
         torch.testing.assert_close(overlapped[r], baseline[r], rtol=0, atol=0)
 
 
+def test_a2a_overlap_shared_expert_trace_signatures_match(monkeypatch):
+    """Overlap-shared ErgoMoE matches graph_signature across non-SP and SP."""
+    from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+
+    tp = 2
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", True)
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 4)
+    config = _tiny_config(
+        hidden_size=32,
+        moe_intermediate_size=32,
+        shared_intermediate_size=24,
+        num_experts=8,
+        num_experts_per_tok=2,
+    )
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=915, quantization=None)
+    state = token_padding.TokenPaddingState.create(16, torch.device("cpu"))
+    state.update(4, 16)
+    token_padding.set_padding_state(state)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self, rank: int):
+            super().__init__()
+            moe, tp_group, _ = _make_rank_moe(
+                monkeypatch,
+                config,
+                tensors,
+                tp=tp,
+                dp=1,
+                tp_rank=rank,
+                dp_rank=0,
+                quantization=None,
+            )
+            tp_group.all_gather = lambda val, dim=0: val.repeat(tp, 1)
+            rank_buf = torch.tensor([[rank]], dtype=torch.int32)
+            slot_map = torch.arange(config.num_experts, dtype=torch.int32)[None, :]
+            moe.experts._ep_a2a_rank = rank_buf
+            moe.experts._ep_a2a_slot_map = slot_map
+
+            def _touch_experts(x_shard, _w, _i):
+                # Touch routed tensors in _call_ep_a2a_op order so Dynamo lifts
+                # them before/after shared_expert deterministically.
+                bias = (
+                    moe.experts.up_proj.sum()
+                    + moe.experts.down_proj.sum()
+                    + moe.expert_output_norm.scale.sum()
+                    + rank_buf.sum()
+                    + slot_map.sum()
+                ).to(x_shard.dtype) * 0
+                return x_shard + bias
+
+            moe._cpu_ep_all_to_all = _touch_experts
+            self.moe = moe
+            self.tp_size = tp
+            self.register_buffer(
+                "_tp_rank_buf",
+                torch.tensor([rank], dtype=torch.int32),
+                persistent=False,
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            num_tokens = x.shape[0]
+            sp = dense_sequence_parallel.use_sequence_parallel(num_tokens, self.tp_size)
+            tp_rank = self._tp_rank_buf
+            x_in = (
+                dense_sequence_parallel.slice_token_shard(
+                    x, num_tokens, tp_rank, self.tp_size
+                )
+                if sp
+                else dense_sequence_parallel.replicated_tokens(x, num_tokens, tp_rank)
+            )
+            out = self.moe(x_in, sequence_parallel=sp, num_tokens=num_tokens)
+            return (
+                dense_sequence_parallel.all_gather_tokens(out, num_tokens)
+                if sp
+                else out
+            )
+
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", lambda v: v)
+    monkeypatch.setattr(
+        moe_module,
+        "tensor_model_parallel_reduce_scatter",
+        lambda v, dim=0: v.narrow(dim, 0, v.shape[dim] // tp),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda v, dim=0: v.repeat(tp, 1),
+    )
+
+    def trace_rank(rank: int):
+        signatures: list[tuple[object, ...]] = []
+        fingerprints: list[str | None] = []
+        mod = _Wrapper(rank)
+
+        def capture_backend(gm: torch.fx.GraphModule, _example_inputs: object):
+            signatures.append(shape_variants.graph_signature(gm))
+            fingerprints.append(graph_fingerprint._graph_fingerprint(gm))
+            return lambda *_args: torch.zeros(
+                1, config.hidden_size, dtype=torch.bfloat16
+            )
+
+        with shape_variants.warmup():
+            for num_tokens in (4, 8, 10):
+                torch._dynamo.reset()
+                compiled = torch.compile(mod, backend=capture_backend, fullgraph=True)
+                x = torch.zeros(num_tokens, config.hidden_size, dtype=torch.bfloat16)
+                torch._dynamo.mark_dynamic(x, 0)
+                compiled(x)
+        return signatures, fingerprints
+
+    try:
+        signatures, fingerprints = trace_rank(0)
+        assert len(signatures) == 3
+        assert signatures[0] == signatures[1] == signatures[2]
+        assert all(fp is not None for fp in fingerprints)
+        assert trace_rank(1) == (signatures, fingerprints)
+    finally:
+        token_padding.set_padding_state(None)
+
+
+@pytest.mark.parametrize("quantization", [None, "mxfp4"])
+@pytest.mark.parametrize("use_slot_map", [False, True])
+def test_call_ep_a2a_op_shared_inputs_wiring(monkeypatch, quantization, use_slot_map):
+    """``_call_ep_a2a_op(..., shared_inputs=...)`` targets ``_ep_a2a_shared_op``."""
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    config = _tiny_config(
+        hidden_size=32,
+        moe_intermediate_size=32,
+        shared_intermediate_size=24,
+        num_experts=8,
+        num_experts_per_tok=2,
+    )
+    tensors = _moe_checkpoint(
+        config, torch.bfloat16, seed=917, quantization=quantization
+    )
+    moe, _, _ = _make_rank_moe(
+        monkeypatch,
+        config,
+        tensors,
+        tp=2,
+        dp=1,
+        tp_rank=0,
+        dp_rank=0,
+        quantization=quantization,
+    )
+    recorded: list[tuple[str, tuple[torch.Tensor, ...]]] = []
+
+    def _spy(tag: str):
+        def _fn(*args: torch.Tensor):
+            recorded.append((tag, args))
+            return (args[0], args[-3]) if tag == "shared" else args[0]
+
+        return _fn
+
+    rank_buf = torch.zeros((1, 1), dtype=torch.int32)
+    slot_map = (
+        torch.arange(config.num_experts, dtype=torch.int32)[None, :]
+        if use_slot_map
+        else None
+    )
+    moe.experts._ep_a2a_op = _spy("plain")
+    moe.experts._ep_a2a_shared_op = _spy("shared")
+    moe.experts._ep_a2a_rank = rank_buf
+    moe.experts._ep_a2a_slot_map = slot_map
+
+    x_shard = torch.zeros(4, config.hidden_size, dtype=torch.bfloat16)
+    x_full = torch.ones(8, config.hidden_size, dtype=torch.bfloat16)
+    weights = torch.ones(4, config.num_experts_per_tok, dtype=torch.float32)
+    ids = torch.zeros(4, config.num_experts_per_tok, dtype=torch.int32)
+    sh_up = moe_module._linear_kn_weight(moe.shared_up_proj)
+    sh_dn = moe_module._linear_kn_weight(moe.shared_down_proj)
+
+    out_routed, out_shared = moe._call_ep_a2a_op(
+        x_shard, weights, ids, shared_inputs=(x_full, sh_up, sh_dn)
+    )
+    assert out_routed is x_shard and out_shared is x_full
+    assert len(recorded) == 1
+    tag, args = recorded[0]
+    assert tag == "shared"
+    expected_tail = (
+        (slot_map, x_full, sh_up, sh_dn)
+        if slot_map is not None
+        else (x_full, sh_up, sh_dn)
+    )
+    if quantization == "mxfp4":
+        assert args == (
+            x_shard,
+            moe.experts.up_proj,
+            moe.experts.down_proj,
+            moe.experts.up_proj_scale,
+            moe.experts.down_proj_scale,
+            weights,
+            ids,
+            moe.expert_output_norm.scale,
+            rank_buf,
+            *expected_tail,
+        )
+    else:
+        assert args == (
+            x_shard,
+            moe.experts.up_proj,
+            moe.experts.down_proj,
+            weights,
+            ids,
+            moe.expert_output_norm.scale,
+            rank_buf,
+            *expected_tail,
+        )
+
+
 if __name__ == "__main__":
     ep_arg = int(sys.argv[1])
     n_exp_arg = int(sys.argv[2])

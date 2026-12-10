@@ -2355,12 +2355,14 @@ def _build_ergo_ep_a2a_op(
         ),
     )
     if include_shared_expert:
-        op.register_fake(
-            lambda x_shard, *_args, **_kwargs: (
-                torch.empty_like(x_shard),
-                torch.empty_like(_args[-3]),
-            )
-        )
+        # `shared_inputs = (x_full, shared_up_w, shared_down_w)` sits at the
+        # tail of `_args` after `x_shard`.
+        x_full_idx = num_inputs - 4
+
+        def _fake_shared(x_shard: torch.Tensor, *_args: Any, **_kwargs: Any):
+            return torch.empty_like(x_shard), torch.empty_like(_args[x_full_idx])
+
+        op.register_fake(_fake_shared)
     else:
         op.register_fake(lambda x_shard, *_args, **_kwargs: torch.empty_like(x_shard))
     _OPS[key] = op

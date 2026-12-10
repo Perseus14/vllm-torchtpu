@@ -1040,31 +1040,41 @@ class ErgoMoE(nn.Module):
             weights = torch.where(valid_2d, weights, torch.zeros_like(weights))
             ids = torch.where(valid_2d, ids, torch.full_like(ids, -1))
 
-        if (
-            sequence_parallel
-            and envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT
-            and self.tp_size > 1
-        ):
-            x_full = dense_sequence_parallel.all_gather_tokens(x_shard, tokens)
-            if x_shard.device.type == "tpu":
-                routed_shard, shared_partial = self._call_ep_a2a_op(
-                    x_shard,
-                    weights,
-                    ids,
-                    shared_inputs=(
-                        x_full,
-                        _linear_kn_weight(self.shared_up_proj),
-                        _linear_kn_weight(self.shared_down_proj),
-                    ),
+        if envs.VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT and self.tp_size > 1:
+            if sequence_parallel:
+                x_full = dense_sequence_parallel.all_gather_tokens(x_shard, tokens)
+                if x_shard.device.type == "tpu":
+                    routed_shard, shared_partial = self._call_ep_a2a_op(
+                        x_shard,
+                        weights,
+                        ids,
+                        shared_inputs=(
+                            x_full,
+                            _linear_kn_weight(self.shared_up_proj),
+                            _linear_kn_weight(self.shared_down_proj),
+                        ),
+                    )
+                else:
+                    routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
+                    shared_partial = self._shared_expert_partial(x_full)
+                shared_sum = tensor_model_parallel_reduce_scatter(
+                    shared_partial.contiguous(), 0
                 )
-            else:
-                routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
-                shared_partial = self._shared_expert_partial(x_full)
-            shared_sum = tensor_model_parallel_reduce_scatter(
-                shared_partial.contiguous(), 0
+                shared_out = self.shared_expert_output_norm(shared_sum)
+                return routed_shard.to(x_shard.dtype) + shared_out
+
+            # Match SP's placeholder lift order (`experts.*` before `shared_*`)
+            # so non-SP and SP trace variants share one graph_signature.
+            routed_shard = (
+                self._call_ep_a2a_op(x_shard, weights, ids)
+                if x_shard.device.type == "tpu"
+                else self._cpu_ep_all_to_all(x_shard, weights, ids)
             )
-            shared_out = self.shared_expert_output_norm(shared_sum)
-            return routed_shard.to(x_shard.dtype) + shared_out
+            routed = get_tp_group().all_gather(routed_shard.contiguous(), dim=0)[
+                :tokens
+            ]
+            shared_out = self.shared_expert(x)
+            return routed.to(x.dtype) + shared_out
 
         # Run the independent local/TP shared expert before entering the EP
         # all-to-all barrier so XLA LHS can overlap MXU/TP work with EP comms.
