@@ -143,7 +143,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
-| `VLLM_TPU_ERGO_RPA_TUNED_BLOCKS` | `False` | Opt-in. Overrides `RPAm` (`m_block_sizes`) for Ergo TPU v7x GQA + FP8 KV (`head_dim=128`, `page_size=128`): `(8, 512, 8, 512)` SWA-512 / `(8, 4096, 8, 512)` global for `<=256` token buckets and `(512, 512, 128, 512)` SWA-512 / `(512, 2048, 128, 512)` global for larger buckets. |
+| `VLLM_TPU_ERGO_RPA_TUNED_BLOCKS` | `False` | Opt-in. Overrides `RPAm` (`m_block_sizes`) for Ergo TPU v7x GQA + FP8 KV (`head_dim=128`, `page_size=128`): `(8, 512, 8, 512)` SWA-512 / `(8, 4096, 8, 512)` global for `<=256` token buckets and `(512, 512, 128, 512)` SWA-512 / `(256, 2048, 128, 512)` global for larger buckets. |
 
 ### In-graph RoPE
 

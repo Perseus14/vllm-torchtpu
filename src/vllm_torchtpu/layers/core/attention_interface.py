@@ -435,7 +435,7 @@ def _ergo_rpa_tuned_m_block_sizes(
         )
     else:
         bq_sz, bkv_sz, bq_csz, bkv_csz = (
-            (512, 512, 128, 512) if is_swa_512 else (512, 2048, 128, 512)
+            (512, 512, 128, 512) if is_swa_512 else (256, 2048, 128, 512)
         )
 
     max_kv_len = pages_per_seq * page_size

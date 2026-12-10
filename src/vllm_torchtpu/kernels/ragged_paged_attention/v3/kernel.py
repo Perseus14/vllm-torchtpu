@@ -975,10 +975,15 @@ def _ragged_paged_attention_kernel_loop(
 
             processed_q_len = kv_q_gap + bq_idx * actual_bq_sz
             start_bkv_idx = 0
+            next_bq_start_bkv_idx = 0
             if sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
                 start_bkv_idx = (
                     jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
+                )
+                next_bq_start_bkv_idx = (
+                    jnp.maximum(processed_q_len + actual_bq_sz - sliding_window, 0)
+                    // bkv_sz
                 )
             if use_causal_mask:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
@@ -1017,9 +1022,16 @@ def _ragged_paged_attention_kernel_loop(
                 # Wait for cur bkv
                 offset, update_sz = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
 
-                # Start updating bkv to kv cache if applicable.
-                # Only needed in last bq loop.
-                @pl.when(jnp.logical_and(update_sz > 0, bq_idx == num_bq - 1))
+                # Start updating bkv to kv cache on the last bq iteration that
+                # visits this bkv block (the final bq, or an earlier bq when the
+                # next bq's sliding window skips past it).
+                is_last_bkv_visit = bq_idx == num_bq - 1
+                if sliding_window is not None:
+                    is_last_bkv_visit = jnp.logical_or(
+                        is_last_bkv_visit, bkv_idx < next_bq_start_bkv_idx
+                    )
+
+                @pl.when(jnp.logical_and(update_sz > 0, is_last_bkv_visit))
                 def update_cur_bkv_to_cache():
                     start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz)
 

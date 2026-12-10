@@ -560,7 +560,7 @@ def test_ergo_rpa_tuned_blocks_flag_default_and_compile_hashed(monkeypatch):
         (True, 128, 512, 80, (8, 512, 8, 512)),
         (True, 128, None, 80, (8, 4096, 8, 512)),
         (True, 1024, 512, 80, (512, 512, 128, 512)),
-        (True, 1024, None, 80, (512, 2048, 128, 512)),
+        (True, 1024, None, 80, (256, 2048, 128, 512)),
         (True, 128, None, 12, (8, 1536, 8, 512)),
         (True, 128, 32768, 80, None),
     ],
@@ -656,7 +656,7 @@ def test_ergo_rpa_tuned_blocks_bundled_and_local_draft_guard(monkeypatch):
                 attention_chunk_size=sw,
             )
 
-    assert recorded_bundled == [(8, 512, 8, 512), (512, 2048, 128, 512)]
+    assert recorded_bundled == [(8, 512, 8, 512), (256, 2048, 128, 512)]
 
     # Local draft (shard=False, kv_block_cap=1024) keeps capped defaults.
     recorded_local: dict[str, object] = {}

@@ -11,14 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for sliding-window mask dtype selection in RPA v3."""
+"""Tests for sliding-window mask dtype selection and KV writes in RPA v3."""
 
+import io
+import re
+import sys
+from contextlib import redirect_stdout
 from types import SimpleNamespace
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.state import indexing
+from jax._src.state import types as state_types
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
@@ -191,4 +199,245 @@ def test_rpa_v3_sliding_window_tpu_matches_reference(sliding_window):
         np.asarray(out_ref.astype(jnp.float32)),
         rtol=2e-2,
         atol=2e-2,
+    )
+
+
+def _capture_interpret_kv_updates(
+    monkeypatch, *, kv_q_gap: int, q_len: int, sliding_window: int | None
+) -> list[tuple[int, int]]:
+    """Run RPA v3 DMA schedule in CPU interpret mode and collect KV write ranges."""
+    monkeypatch.setattr(K, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(
+        K.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(vmem_capacity_bytes=64 * 1024 * 1024),
+    )
+
+    page_size = 128
+    pages_per_seq = 24
+    kv_len = kv_q_gap + q_len
+
+    mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
+    interpret_utils = mosaic_interpret.interpret_utils
+    shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
+    orig_to_range = interpret_utils.to_range
+    orig_store = shared_memory.SharedMemory.store_buffer_content
+    orig_swap = shared_memory.SharedMemory.swap_buffer_content
+
+    def _resolve_to_range(transforms):
+        if not any(
+            isinstance(t, (state_types.ReshapeTransform, state_types.BitcastTransform))
+            for t in transforms
+        ):
+            return orig_to_range(transforms)
+        if (
+            len(transforms) == 2
+            and isinstance(transforms[0], state_types.ReshapeTransform)
+            and isinstance(transforms[1], indexing.NDIndexer)
+        ):
+            idx = tuple(
+                interpret_utils._transform_slice_or_index(i)
+                for i in transforms[1].indices
+            )
+            start, stop = idx[0].start, idx[0].stop
+            if stop <= start:
+                return (
+                    start // page_size,
+                    slice(start % page_size, start % page_size, 1),
+                    *idx[1:],
+                )
+            assert start // page_size == (stop - 1) // page_size, (start, stop)
+            return (
+                start // page_size,
+                slice(start % page_size, (stop - 1) % page_size + 1, 1),
+                *idx[1:],
+            )
+        ret = ()
+        for t in transforms:
+            if isinstance(t, indexing.NDIndexer):
+                idx = tuple(
+                    interpret_utils._transform_slice_or_index(x) for x in t.indices
+                )
+                ret = interpret_utils._compose_slice_or_index(ret, idx)
+            elif isinstance(
+                t, (state_types.BitcastTransform, state_types.ReshapeTransform)
+            ):
+                return ret
+        return ret
+
+    def _store_buffer_content(buf_self, key, rnge, value, *args, **kwargs):
+        buff_dtype = buf_self.mem[key].dtype
+        if value.dtype != buff_dtype:
+            value = (
+                value.reshape(-1)
+                .view(buff_dtype)
+                .reshape(buf_self.mem[key][rnge].shape)
+            )
+        return orig_store(buf_self, key, rnge, value, *args, **kwargs)
+
+    def _swap_buffer_content(buf_self, key, rnge, val, mask, *args, **kwargs):
+        target = buf_self.mem[key][rnge]
+        in_shape, in_dtype = val.shape, val.dtype
+        if val.shape != target.shape or val.dtype != target.dtype:
+            val = val.reshape(-1).view(target.dtype).reshape(target.shape)
+            if mask is not None:
+                mask = np.broadcast_to(
+                    mask.reshape(-1).view(target.dtype).reshape(target.shape),
+                    target.shape,
+                )
+        ret, sad, clock = orig_swap(buf_self, key, rnge, val, mask, *args, **kwargs)
+        if ret is not None and (ret.shape != in_shape or ret.dtype != in_dtype):
+            ret = ret.reshape(-1).view(in_dtype).reshape(in_shape)
+        return ret, sad, clock
+
+    stdout_buf = io.StringIO()
+    pltpu.reset_tpu_interpret_mode_state()
+    try:
+        with (
+            mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
+            mock.patch.object(
+                shared_memory.SharedMemory,
+                "store_buffer_content",
+                _store_buffer_content,
+            ),
+            mock.patch.object(
+                shared_memory.SharedMemory, "swap_buffer_content", _swap_buffer_content
+            ),
+            pltpu.force_tpu_interpret_mode(
+                pltpu.InterpretParams(detect_races=True, dma_execution_mode="eager")
+            ),
+            redirect_stdout(stdout_buf),
+        ):
+            K.ragged_paged_attention(
+                jnp.zeros((q_len, 8, 128), jnp.bfloat16),
+                jnp.zeros((q_len, 1, 128), jnp.float8_e4m3fn),
+                jnp.zeros((q_len, 1, 128), jnp.float8_e4m3fn),
+                jnp.zeros(
+                    K.get_kv_cache_shape(
+                        pages_per_seq, page_size, 1, 128, jnp.float8_e4m3fn
+                    ),
+                    jnp.float8_e4m3fn,
+                ),
+                jnp.array([kv_len], jnp.int32),
+                jnp.arange(pages_per_seq, dtype=jnp.int32),
+                jnp.array([0, q_len], jnp.int32),
+                jnp.array([0, 0, 1], jnp.int32),
+                sliding_window=sliding_window,
+                use_causal_mask=True,
+                sm_scale=128**-0.5,
+                m_block_sizes=(512, 512, 128, 512),
+                debug_mode=True,
+            )
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
+
+    pat = re.compile(
+        r"-----------start_update_kv_cache-----------\n"
+        r"(?:\[RPA debug\] bkv_sem_idx=\d+\n)?"
+        r"\[RPA debug\] seq_idx=\d+\n"
+        r"\[RPA debug\] offset=(\d+)\n"
+        r"\[RPA debug\] update_sz=(\d+)\n"
+    )
+    return [
+        (int(m.group(1)), int(m.group(2))) for m in pat.finditer(stdout_buf.getvalue())
+    ]
+
+
+@pytest.mark.parametrize("kv_q_gap", [0, 1, 1000])
+def test_rpa_v3_sliding_window_1_updates_all_kv_blocks_cpu(monkeypatch, kv_q_gap):
+    """Verify earlier skipped bkv blocks flush to KV cache with sliding_window=1."""
+    q_len = 1024
+    updates_sw1 = _capture_interpret_kv_updates(
+        monkeypatch, kv_q_gap=kv_q_gap, q_len=q_len, sliding_window=1
+    )
+    updates_none = _capture_interpret_kv_updates(
+        monkeypatch, kv_q_gap=kv_q_gap, q_len=q_len, sliding_window=None
+    )
+
+    assert updates_sw1 == updates_none
+    assert sum(sz for _, sz in updates_sw1) == q_len
+    cursor = kv_q_gap
+    for offset, sz in updates_sw1:
+        assert offset == cursor
+        cursor += sz
+    assert cursor == kv_q_gap + q_len
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_q_gap", [0, 1, 1000])
+def test_rpa_v3_sliding_window_1_kv_cache_parity_tpu(kv_q_gap):
+    """On TPU, sliding_window=1 matches sliding_window=None KV cache writes."""
+    _require_tpu()
+    rng = np.random.default_rng(11 + kv_q_gap)
+    page_size = 128
+    pages_per_seq = 24
+    num_kv_heads = 1
+    num_q_heads = 8
+    head_dim = 128
+    q_len = 1024
+    kv_len = kv_q_gap + q_len
+
+    q = jnp.asarray(
+        rng.standard_normal((q_len, num_q_heads, head_dim)) * 0.25, dtype=jnp.bfloat16
+    )
+    k = jnp.asarray(
+        rng.standard_normal((q_len, num_kv_heads, head_dim)) * 0.25,
+        dtype=jnp.float8_e4m3fn,
+    )
+    v = jnp.asarray(
+        rng.standard_normal((q_len, num_kv_heads, head_dim)) * 0.25,
+        dtype=jnp.float8_e4m3fn,
+    )
+    cache_shape = K.get_kv_cache_shape(
+        pages_per_seq, page_size, num_kv_heads, head_dim, jnp.float8_e4m3fn
+    )
+    kv_cache_np = (rng.standard_normal(cache_shape) * 0.1).astype(np.float32)
+    kv_lens = jnp.array([kv_len], dtype=jnp.int32)
+    page_indices = jnp.arange(pages_per_seq, dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, q_len], dtype=jnp.int32)
+    distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+    fn = jax.jit(
+        lambda q_, k_, v_, kv_, kl_, pi_, cql_, d_, sw_: K.ragged_paged_attention(
+            q_,
+            k_,
+            v_,
+            kv_,
+            kl_,
+            pi_,
+            cql_,
+            d_,
+            sliding_window=sw_,
+            use_causal_mask=True,
+            sm_scale=head_dim**-0.5,
+            m_block_sizes=(512, 512, 128, 512),
+        ),
+        static_argnums=(8,),
+    )
+    _, kv_cache_sw1 = fn(
+        q.copy(),
+        k.copy(),
+        v.copy(),
+        jnp.asarray(kv_cache_np, dtype=jnp.float8_e4m3fn),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        1,
+    )
+    _, kv_cache_none = fn(
+        q.copy(),
+        k.copy(),
+        v.copy(),
+        jnp.asarray(kv_cache_np, dtype=jnp.float8_e4m3fn),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        None,
+    )
+
+    np.testing.assert_array_equal(
+        np.asarray(kv_cache_sw1.astype(jnp.float32)),
+        np.asarray(kv_cache_none.astype(jnp.float32)),
     )
