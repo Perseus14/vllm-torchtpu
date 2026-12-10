@@ -2814,3 +2814,65 @@ def test_split_swa_pt_ring_modulo_long_context_cpu_parity(
             assert rel_a < 0.03, f"split-PT wrap aux[{ai}] rel={rel_a:.5f}"
         mk_lg = lm.compute_logits(mk_h[:4])
         assert torch.equal(torch.argmax(mk_lg, dim=-1), torch.argmax(ref_lg, dim=-1))
+
+
+def test_extract_ergo_torch_weights_from_model_unpacks_packed_bf16_scales():
+    """Megakernel extraction recovers fp32 scales from int32 packed-bf16 scales."""
+    from vllm_torchtpu.models.ergo.megakernel.weights import (
+        extract_ergo_torch_weights_from_model,
+    )
+    from vllm_torchtpu.models.ergo.moe import _mxfp4_to_kernel_scale
+
+    cfg = _tiny_serving_cfg()
+    ckpt = _build_ckpt(cfg, seed=73)
+    stack, model, _, _, _ = _setup_ergo_model(cfg, ckpt)
+    with stack:
+        expected_up: list[torch.Tensor] = []
+        expected_dn: list[torch.Tensor] = []
+        for li in range(cfg.num_hidden_layers):
+            if not cfg.is_moe_layer(li):
+                continue
+            exp = model.model.layers[li].feed_forward.experts
+            up_u8_scale = exp.up_proj_scale.data.clone()
+            dn_u8_scale = exp.down_proj_scale.data.clone()
+            expected_up.append(_mxfp4_to_kernel_scale(up_u8_scale, packed_bf16=False))
+            expected_dn.append(_mxfp4_to_kernel_scale(dn_u8_scale, packed_bf16=False))
+            # Simulate processed non-uint8 weights with int32 packed-bf16 scales.
+            exp.up_proj = nn.Parameter(
+                torch.zeros(
+                    (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
+                    dtype=torch.bfloat16,
+                ),
+                requires_grad=False,
+            )
+            exp.down_proj = nn.Parameter(
+                torch.zeros(
+                    (cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
+                    dtype=torch.bfloat16,
+                ),
+                requires_grad=False,
+            )
+            exp.up_proj_scale = nn.Parameter(
+                _mxfp4_to_kernel_scale(up_u8_scale, packed_bf16=True),
+                requires_grad=False,
+            )
+            exp.down_proj_scale = nn.Parameter(
+                _mxfp4_to_kernel_scale(dn_u8_scale, packed_bf16=True),
+                requires_grad=False,
+            )
+
+        extracted = extract_ergo_torch_weights_from_model(
+            model,
+            cfg,
+            tp_rank=0,
+            tp_size=1,
+            device=torch.device("cpu"),
+        )
+        assert extracted["e_up_s"].dtype == torch.float32
+        assert extracted["e_down_s"].dtype == torch.float32
+        torch.testing.assert_close(
+            extracted["e_up_s"][0], torch.stack(expected_up, dim=0), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            extracted["e_down_s"][0], torch.stack(expected_dn, dim=0), rtol=0, atol=0
+        )

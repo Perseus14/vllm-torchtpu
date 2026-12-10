@@ -141,6 +141,26 @@ def e8m0_to_fp32_bits(u8: torch.Tensor) -> torch.Tensor:
     return bits.contiguous().view(torch.float32)
 
 
+def e8m0_to_packed_bf16_bits(u8: torch.Tensor) -> torch.Tensor:
+    """Decode E8M0 bytes into ``int32`` pairs of identical ``bfloat16`` copies.
+
+    Every IEEE-754 float32 E8M0 value (including byte 0 -> ``2**-127``) has zero
+    lower-16 mantissa bits, so duplicating its upper 16 bits into an ``int32``
+    word is bit-exact with ``e8m0_to_fp32_bits(u8).to(torch.bfloat16)`` and
+    keeps the sign bit clear (non-negative ``int32``).
+    """
+    exponent_bits = u8.to(torch.int32) << 23
+    bits = torch.where(u8 == 0, 1 << 22, exponent_bits)
+    return (bits | ((bits >> 16) & 0xFFFF)).contiguous()
+
+
+def packed_bf16_bits_to_fp32(t: torch.Tensor) -> torch.Tensor:
+    """Unpack ``int32`` packed-``bfloat16`` E8M0 scale pairs back to ``float32``."""
+    if t.dtype != torch.int32:
+        return t
+    return ((t.detach() & 0xFFFF) << 16).contiguous().view(torch.float32)
+
+
 def unpack_uint8_to_fp4(packed: torch.Tensor) -> torch.Tensor:
     """Unpack uint8 tensor containing two fp4 (e2m1) values per byte.
 

@@ -2163,6 +2163,78 @@ def test_ergo_dec_gmm_flags_ops_and_tpu_lowering(monkeypatch):
     assert hlo_dec.count("gmm_v2-") < hlo_base.count("gmm_v2-")
 
 
+def test_ergo_packed_bf16_scale_flag_and_tpu_lowering(monkeypatch):
+    """Packed BF16 E8M0 scale flag: default-off, compile-hashed, TPU7x lowering."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    flag = "VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE"
+    monkeypatch.delenv(flag, raising=False)
+    assert getattr(envs, flag) is False
+    assert flag not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    ep, num_experts, num_slots, topk, t_shard = 32, 256, 288, 8, 16
+    hidden, inter = 8192, 2048
+    e_local = num_slots // ep
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    args = (
+        _aval((ep * t_shard, hidden), jnp.bfloat16),
+        _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+        _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+        _aval((ep * e_local, hidden // 32, 1, inter), jnp.int32),
+        _aval((ep * e_local, inter // 32, 1, hidden), jnp.int32),
+        _aval((ep * t_shard, topk), jnp.bfloat16),
+        _aval((ep * t_shard, topk), jnp.int32),
+        _aval((ep * e_local, hidden), jnp.bfloat16),
+        _aval((ep, 1), jnp.int32),
+        _aval((ep, 2, num_experts), jnp.int32),
+    )
+
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+        hlo = (
+            jax.jit(
+                lambda *a: a2a_ops.ergo_ep_all_to_all(
+                    *a[:-1],
+                    mesh=abstract_mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=tuple(range(num_experts)),
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    topk_weights_float32=True,
+                    expert_output_norm_eps=1e-6,
+                    slot_map_override=a[-1],
+                    num_slots=num_slots,
+                    dp_groups=None,
+                    dp_interleave=False,
+                    fuse_combine_reduce=True,
+                    gmm_mid_tiling=True,
+                    gmm_scale_buf3=True,
+                    fuse_gmm_relu2=True,
+                ),
+                out_shardings=NamedSharding(abstract_mesh, spec),
+            )
+            .trace(*args)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert "act_relu2-n_2048-tm_128" in hlo
+    assert "s32[" in hlo or "i32" in hlo
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] == "bf16_pack_roundtrip":
         _run_bf16_pack_roundtrip_check()

@@ -89,6 +89,7 @@ from vllm_torchtpu.layers.core.quantization import (
     MXFP4_BLOCK_SIZE,
     dequantize_mxfp4_packed,
     e8m0_to_fp32_bits,
+    e8m0_to_packed_bf16_bits,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
@@ -197,10 +198,25 @@ def reference_compact_norm_moe(
     return accum.to(x.dtype)
 
 
-def _mxfp4_to_kernel_scale(scale_u8: torch.Tensor) -> torch.Tensor:
-    """Decode E8M0 [E, out, blocks] -> FP32 [E, blocks, 1, out] for gmm_v2."""
-    scale_f32 = e8m0_to_fp32_bits(scale_u8).transpose(-1, -2).contiguous()
-    return utils.fresh_buffer(scale_f32.unsqueeze(-2))
+def _mxfp4_to_kernel_scale(
+    scale_u8: torch.Tensor, *, packed_bf16: bool | None = None
+) -> torch.Tensor:
+    """Decode E8M0 ``[E, out, blocks]`` -> ``[E, blocks, 1, out]`` for ``gmm_v2``.
+
+    Returns ``float32`` by default, or ``int32`` pairs of identical ``bfloat16``
+    values when ``VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE`` is enabled.
+    """
+    use_packed = (
+        envs.VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE
+        if packed_bf16 is None
+        else packed_bf16
+    )
+    decoded = (
+        e8m0_to_packed_bf16_bits(scale_u8)
+        if use_packed
+        else e8m0_to_fp32_bits(scale_u8)
+    )
+    return utils.fresh_buffer(decoded.transpose(-1, -2).contiguous().unsqueeze(-2))
 
 
 class ErgoRoutedExperts(nn.Module):

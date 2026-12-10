@@ -1210,6 +1210,50 @@ def test_mxfp4_unpack_and_e8m0_scale_match_dequant():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_e8m0_to_packed_bf16_bits_and_kernel_scale_flag(monkeypatch):
+    """Packed int32 E8M0 pairs match bf16 cast of fp32 bits for all 256 codes."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.core.quantization import (
+        e8m0_to_fp32_bits,
+        e8m0_to_packed_bf16_bits,
+        packed_bf16_bits_to_fp32,
+    )
+    from vllm_torchtpu.models.ergo.moe import _mxfp4_to_kernel_scale
+
+    u8 = torch.arange(256, dtype=torch.uint8)
+    expected_fp32 = e8m0_to_fp32_bits(u8)
+    expected_bf16 = expected_fp32.to(torch.bfloat16)
+    packed_i32 = e8m0_to_packed_bf16_bits(u8)
+    assert packed_i32.dtype == torch.int32
+    assert bool((packed_i32 >= 0).all())
+    pairs = packed_i32.view(torch.bfloat16).reshape(256, 2)
+    assert torch.equal(pairs[:, 0].view(torch.int16), expected_bf16.view(torch.int16))
+    assert torch.equal(pairs[:, 1].view(torch.int16), expected_bf16.view(torch.int16))
+    unpacked_fp32 = packed_bf16_bits_to_fp32(packed_i32)
+    assert unpacked_fp32.dtype == torch.float32
+    assert torch.equal(unpacked_fp32.view(torch.int32), expected_fp32.view(torch.int32))
+
+    rng = torch.Generator().manual_seed(91)
+    scale_u8 = torch.randint(0, 255, (4, 32, 2), dtype=torch.uint8, generator=rng)
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE", False)
+    f32_4d = _mxfp4_to_kernel_scale(scale_u8)
+    assert f32_4d.dtype == torch.float32
+    assert f32_4d.shape == (4, 2, 1, 32)
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE", True)
+    i32_4d = _mxfp4_to_kernel_scale(scale_u8)
+    assert i32_4d.dtype == torch.int32
+    assert i32_4d.shape == (4, 2, 1, 32)
+    decoded_pairs = i32_4d.view(torch.bfloat16).reshape(4, 2, 32, 2)
+    expected_4d = f32_4d.to(torch.bfloat16).squeeze(2)
+    assert torch.equal(
+        decoded_pairs[:, :, :, 0].view(torch.int16), expected_4d.view(torch.int16)
+    )
+    assert torch.equal(
+        decoded_pairs[:, :, :, 1].view(torch.int16), expected_4d.view(torch.int16)
+    )
+
+
 @pytest.mark.parametrize("sliced", [False, True], ids=["full_stack", "local_rows"])
 def test_ep_rank_loads_and_runs_only_its_mxfp4_experts(sliced):
     """EP rank slices MXFP4 weights and E8M0 scales and masks non-local experts."""

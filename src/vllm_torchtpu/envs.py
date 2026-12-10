@@ -227,6 +227,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE: bool = False
     VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2: bool = False
     VLLM_TPU_ERGO_EP_GMM_MID_TILING: bool = False
+    VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE: bool = False
     VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3: bool = False
     VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER: bool = False
     VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
@@ -1464,6 +1465,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Ergo EP A2A instead of _small_m_mx_tiling (tm=64) when max(group) <= 64.
     "VLLM_TPU_ERGO_EP_GMM_MID_TILING": env_bool(
         "VLLM_TPU_ERGO_EP_GMM_MID_TILING", default=False
+    ),
+    # Decode MXFP4 E8M0 scales as int32 pairs of identical bf16 values in
+    # ErgoRoutedExperts so gmm_v2 broadcasts scales directly via bitcast
+    # without f32->bf16 vpack casts.
+    "VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE": env_bool(
+        "VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE", default=False
     ),
     # Triple-buffer (buffer_count=3) MXFP4 rhs_scale in Ergo EP A2A gmm_v2 calls.
     "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3": env_bool(

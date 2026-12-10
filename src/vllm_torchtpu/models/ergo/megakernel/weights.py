@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.ergo_megakernel.weights import (
     _tensor_to_u8_np,
 )
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.layers.core.quantization import packed_bf16_bits_to_fp32
 from vllm_torchtpu.megakernel.adapter.backbone import find_backbone
 
 
@@ -243,8 +244,14 @@ def extract_ergo_torch_weights_from_model(
                     if _dev_key(exp.down_proj.device) == target_dev_key
                     else exp.down_proj.detach().to(device).contiguous()
                 )
-                eus_l.append(_to_dev(exp.up_proj_scale, torch.float32))
-                eds_l.append(_to_dev(exp.down_proj_scale, torch.float32))
+                eus_l.append(
+                    _to_dev(packed_bf16_bits_to_fp32(exp.up_proj_scale), torch.float32)
+                )
+                eds_l.append(
+                    _to_dev(
+                        packed_bf16_bits_to_fp32(exp.down_proj_scale), torch.float32
+                    )
+                )
         else:
             eu_l.append(_to_dev(exp.up_proj, torch.bfloat16))
             ed_l.append(_to_dev(exp.down_proj, torch.bfloat16))

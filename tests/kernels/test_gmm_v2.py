@@ -944,3 +944,153 @@ def test_gmm_v2_unary_relu2_and_scale_buffer_count(monkeypatch):
 
     with pytest.raises(ValueError, match="rhs_scale_buffer_count"):
         gmm_v2(lhs, rhs, gs, rhs_scale=rhs_s, group_offset=go, rhs_scale_buffer_count=0)
+
+
+def test_gmm_v2_packed_bf16_scale_config_and_guards(monkeypatch):
+    """int32/uint32 packed bf16 scales configure cleanly and guard invalid inputs."""
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import WeightsRef, make_gmm_configs
+
+    _validation_tpu_info(monkeypatch)
+    abs_mesh = AbstractMesh((), (), abstract_device=AbstractDevice("TPU7x", 2, "tpu"))
+    lhs = jax.ShapeDtypeStruct((4096, 8192), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((9, 8192, 2048), jnp.float4_e2m1fn)
+    rhs_s_i32 = jax.ShapeDtypeStruct((9, 256, 1, 2048), jnp.int32)
+    gs = jax.ShapeDtypeStruct((9,), jnp.int32)
+    go = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    with use_abstract_mesh(abs_mesh):
+        cfgs = make_gmm_configs(
+            lhs,
+            rhs,
+            rhs_s_i32,
+            None,
+            gs,
+            go,
+            tile_info=calculate_tiling,
+            vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+            fuse_act="relu2",
+            rhs_quant_dtype=jnp.float4_e2m1fn,
+            rhs_scale_buffer_count=3,
+        )
+        assert cfgs.rhs_cfgs.has_packed_bf16_scale is True
+        assert cfgs.rhs_cfgs.has_compact_scale is False
+
+        hlo = (
+            jax.jit(
+                lambda lhs_a, rhs_a, scale_a, gs_a, go_a: gmm_v2(
+                    lhs_a,
+                    rhs_a,
+                    gs_a,
+                    rhs_scale=scale_a,
+                    group_offset=go_a,
+                    preferred_element_type=jnp.bfloat16,
+                    maybe_quantize_lhs=False,
+                    zero_initialize=False,
+                    fuse_act="relu2",
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    rhs_scale_buffer_count=3,
+                )
+            )
+            .trace(lhs, rhs, rhs_s_i32, gs, go)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert "tensor<9x256x1x2048xi32>" in hlo
+    assert "tensor<9x256x1x2048xf32>" not in hlo
+
+    # Validation guards.
+    with use_abstract_mesh(abs_mesh):
+        with pytest.raises(ValueError, match="bfloat16 lhs"):
+            make_gmm_configs(
+                jax.ShapeDtypeStruct((4096, 8192), jnp.float32),
+                rhs,
+                rhs_s_i32,
+                None,
+                gs,
+                go,
+                tile_info=calculate_tiling,
+                vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+                out_dtype=jnp.bfloat16,
+                acc_dtype=None,
+                maybe_quantize_lhs=False,
+                zero_initialize=False,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+            )
+        with pytest.raises(NotImplementedError, match="dequantization before matmul"):
+            make_gmm_configs(
+                lhs,
+                rhs,
+                jax.ShapeDtypeStruct((9, 32, 1, 2048), jnp.uint32),
+                None,
+                gs,
+                go,
+                tile_info=calculate_tiling,
+                vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+                out_dtype=jnp.bfloat16,
+                acc_dtype=None,
+                maybe_quantize_lhs=False,
+                zero_initialize=False,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+            )
+        lhs_odd = jax.ShapeDtypeStruct((64, 30), jnp.bfloat16)
+        rhs_odd = jax.ShapeDtypeStruct((9, 30, 128), jnp.float4_e2m1fn)
+        s_odd = jax.ShapeDtypeStruct((9, 2, 1, 128), jnp.int32)
+        with pytest.raises(ValueError, match="even quant_block_size"):
+            make_gmm_configs(
+                lhs_odd,
+                rhs_odd,
+                s_odd,
+                None,
+                gs,
+                go,
+                tile_info=TileSizes(64, 128, 128, 64),
+                vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+                out_dtype=jnp.bfloat16,
+                acc_dtype=None,
+                maybe_quantize_lhs=False,
+                zero_initialize=False,
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+            )
+    bad_ref = WeightsRef(
+        weight=None,
+        scale=jax.ShapeDtypeStruct((2, 1, 128), jnp.int32),
+        bias=None,
+    )
+    with pytest.raises(ValueError, match="even replicate_size"):
+        bad_ref.get_scale(replicate_size=3)
+
+    # Verify zero-stride slice at replicate_size // 2 and bf16 bitcast.
+    recorded: list[tuple[object, object, object]] = []
+
+    class _FakeScaleRef:
+        dtype = jnp.dtype(jnp.int32)
+
+        def __getitem__(self, key):
+            recorded.append(key)
+            _, ds, _ = key
+            assert ds.start == 0
+            assert ds.stride == 0
+            return jnp.full((4, ds.size, 128), 0x3F803F80, dtype=jnp.int32)
+
+    bitcast_calls: list[tuple[tuple[int, ...], jnp.dtype]] = []
+
+    def _fake_bitcast(arr, dtype):
+        bitcast_calls.append((arr.shape, jnp.dtype(dtype)))
+        return jnp.ones((arr.shape[0] * 2, arr.shape[1]), dtype=dtype)
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.bitcast", _fake_bitcast
+    )
+    packed_ref = WeightsRef(weight=None, scale=_FakeScaleRef(), bias=None)
+    out_scale = packed_ref.get_scale(replicate_size=32)
+    assert len(recorded) == 1
+    assert recorded[0][1].size == 16
+    assert bitcast_calls == [((64, 128), jnp.dtype(jnp.bfloat16))]
+    assert out_scale.shape == (4, 32, 128)
+    assert out_scale.dtype == jnp.dtype(jnp.bfloat16)

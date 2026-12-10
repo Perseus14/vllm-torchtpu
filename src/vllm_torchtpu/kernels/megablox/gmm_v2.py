@@ -231,6 +231,21 @@ class WeightsRef(RhsRef):
                     scale, (scale.shape[0], replicate_size, scale.shape[-1])
                 )
             return scale
+        if self.scale.dtype in (jnp.int32, jnp.uint32):
+            if replicate_size is None or replicate_size % 2 != 0:
+                raise ValueError(
+                    "Packed BF16 int32/uint32 scales require an even replicate_size; "
+                    f"got {replicate_size!r}"
+                )
+            # Zero-stride load at half sublane count unpacks two identical bf16
+            # copies per 32-bit word via bitcast, avoiding f32->bf16 vpack casts.
+            scale_u32 = self.scale[:, pl.ds(0, replicate_size // 2, 0), :]
+            num_blocks, half_rep, out_n = scale_u32.shape
+            scale_bf16 = pltpu.bitcast(
+                scale_u32.reshape(num_blocks * half_rep, out_n),
+                jnp.bfloat16,
+            )
+            return scale_bf16.reshape(num_blocks, replicate_size, out_n)
         if replicate_size is not None:
             # Perform zero-stride load for efficient broadcasting across sublanes.
             return self.scale[:, pl.ds(0, replicate_size, 0), :]
@@ -308,6 +323,7 @@ class InputConfigs:
     has_scale: bool = False
     has_global_scale: bool = False
     has_compact_scale: bool = False
+    has_packed_bf16_scale: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -1325,7 +1341,28 @@ def make_gmm_configs(
             and rhs_scale.ndim == 3
             and rhs_scale.dtype == jnp.uint8
         ),
+        has_packed_bf16_scale=(
+            rhs_scale is not None
+            and rhs_scale.ndim == 4
+            and rhs_scale.dtype in (jnp.int32, jnp.uint32)
+        ),
     )
+    if rhs_cfgs.has_packed_bf16_scale:
+        if lhs.dtype != jnp.bfloat16:
+            raise ValueError(
+                "Packed BF16 int32/uint32 rhs_scale requires bfloat16 lhs; "
+                f"got {lhs.dtype}"
+            )
+        if not rhs_cfgs.should_dequantize_before_matmul:
+            raise NotImplementedError(
+                "Packed BF16 int32/uint32 rhs_scale requires dequantization before "
+                f"matmul, got quant_block_size={rhs_cfgs.quant_block_size}"
+            )
+        if rhs_cfgs.quant_block_size % 2 != 0:
+            raise ValueError(
+                "Packed BF16 int32/uint32 rhs_scale requires an even "
+                f"quant_block_size; got {rhs_cfgs.quant_block_size}"
+            )
 
     lhs_q_dtype = None
     if maybe_quantize_lhs and rhs_cfgs.should_dequantize_after_matmul:
@@ -1553,7 +1590,10 @@ def gmm_v2(
             )
         rhs_global_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_scale is not None:
-        if not cfgs.rhs_cfgs.has_compact_scale:
+        if (
+            not cfgs.rhs_cfgs.has_compact_scale
+            and not cfgs.rhs_cfgs.has_packed_bf16_scale
+        ):
             rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:
