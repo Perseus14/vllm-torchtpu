@@ -1926,13 +1926,25 @@ def test_prebuild_ergo_ep_all_to_all_keys_fuse_output_norm_flag(monkeypatch):
     assert len(built_ops) == 2
 
 
+def _assert_bf16_max_ulp(
+    actual: jax.Array, desired: jax.Array, max_ulp: int = 1
+) -> None:
+    """Assert finite ``bfloat16`` parity within ``max_ulp`` ULPs."""
+    actual_bf16 = np.asarray(actual.astype(jnp.bfloat16))
+    desired_bf16 = np.asarray(desired.astype(jnp.bfloat16))
+    assert np.all(np.isfinite(actual_bf16.astype(np.float32)))
+    actual_u16 = actual_bf16.view(np.uint16).astype(np.int32)
+    desired_u16 = desired_bf16.view(np.uint16).astype(np.int32)
+    assert int(np.max(np.abs(actual_u16 - desired_u16))) <= max_ulp
+
+
 @pytest.mark.parametrize("valid_count", [0, 1, 128, 130, 513])
 @pytest.mark.parametrize("e_local", [1, 8, 9])
 @pytest.mark.parametrize("split_combine", [True, False], ids=["3d", "2d"])
 def test_pallas_output_norm_matches_reference_and_suppresses_nans(
     valid_count: int, e_local: int, split_combine: bool
 ):
-    """Fused Pallas norm matches FP32 reference bit-for-bit across 3D/2D layouts."""
+    """Fused Pallas norm matches FP32 reference within <=1 bf16 ULP across 3D/2D."""
     m_rows, cols = 1024, 256
     chunk_cols = 128 if split_combine else 256
     rng = np.random.default_rng(7000 + valid_count + e_local * 31 + int(split_combine))
@@ -1978,11 +1990,64 @@ def test_pallas_output_norm_matches_reference_and_suppresses_nans(
             eps=1e-6,
             out_dtype=jnp.bfloat16,
         )
-        np.testing.assert_array_equal(
-            np.asarray(flat_out[:valid_count].astype(jnp.float32)),
-            np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
+        _assert_bf16_max_ulp(flat_out[:valid_count], norm_ref[:valid_count], max_ulp=1)
+    tile_m = a2a_ops._OUTPUT_NORM_TILE_M
+    active_tiles_end = ((valid_count + tile_m - 1) // tile_m) * tile_m
+    if active_tiles_end > valid_count:
+        tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
+        assert np.all(tail == 0.0)
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        [0, 2, 0, 3, 0, 2, 0, 1, 0],
+        [30, 5, 0, 20, 1, 0, 0, 40, 0],
+    ],
+    ids=["dense_empty_experts", "tile_and_sublane_straddle"],
+)
+def test_pallas_output_norm_boundary_empty_experts_and_8k_cols(counts: list[int]):
+    """Boundary 8-row sublane blocks, empty experts, and 8192-col chunking match ref."""
+    m_rows, cols = 128, 8192
+    e_local = len(counts)
+    valid_count = sum(counts)
+    rng = np.random.default_rng(9100 + valid_count)
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    poisoned = jnp.where(jnp.arange(m_rows)[:, None] < valid_count, raw, jnp.nan)
+    group_sizes = jnp.asarray(counts, dtype=np.int32)
+    scale = jnp.asarray(
+        (1.0 + 0.1 * rng.normal(size=(e_local, cols))).astype(np.float32)
+    )
+
+    out = jax.jit(
+        lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+            r,
+            gs,
+            s,
+            eps=1e-6,
+            out_dtype=jnp.bfloat16,
+            combine_chunk_cols=4096,
+            fuse_output_norm=True,
         )
-    active_tiles_end = ((valid_count + 127) // 128) * 128
+    )(poisoned, group_sizes, scale)
+    assert out.shape == (m_rows, 2, cols // 2)
+    flat_out = out.reshape((m_rows, cols))
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    norm_ref = a2a_ops._norm_prefix_rows(
+        raw,
+        0,
+        jnp.int32(valid_count),
+        ends,
+        scale,
+        e_local,
+        eps=1e-6,
+        out_dtype=jnp.bfloat16,
+    )
+    _assert_bf16_max_ulp(flat_out[:valid_count], norm_ref[:valid_count], max_ulp=1)
+    tile_m = a2a_ops._OUTPUT_NORM_TILE_M
+    active_tiles_end = ((valid_count + tile_m - 1) // tile_m) * tile_m
     if active_tiles_end > valid_count:
         tail = np.asarray(flat_out[valid_count:active_tiles_end].astype(jnp.float32))
         assert np.all(tail == 0.0)

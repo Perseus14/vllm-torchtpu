@@ -81,7 +81,7 @@ _COMBINE_R_TILE = 1024
 _COMBINE_C_TILE_LARGE = 512
 _COMBINE_C_TILE_SMALL = 128
 _COMBINE_VMEM_FRACTION = 0.8
-_OUTPUT_NORM_TILE_M = 128
+_OUTPUT_NORM_TILE_M = 32
 _OUTPUT_NORM_MAX_EXPERTS = 32
 _OUTPUT_NORM_VMEM_FRACTION = 0.8
 _DISPATCH_GATHER_R_TILE = 128
@@ -650,36 +650,20 @@ def _can_use_pallas_output_norm(
     )
 
 
-def _apply_expert_scale_tile(
-    acc: jax.Array,
-    *,
-    expert_idx: int,
-    prev_end: jax.Array,
-    curr_end: jax.Array,
-    row_idx: jax.Array,
-    normed: jax.Array,
-    scale_ref: Any,
-    iota_8: jax.Array,
-    tile_m: int,
-    scale_hidden: int,
-    out_dtype: jnp.dtype,
-) -> jax.Array:
-    """Scale rows in ``[prev_end, curr_end)`` using VMEM-pinned expert weights."""
-    blk, sub = expert_idx // 8, expert_idx % 8
-    scale_blk = scale_ref[blk * 8 : (blk + 1) * 8, :]
-    scale_row = jnp.sum(
-        jnp.where(iota_8 == sub, scale_blk, 0.0),
-        axis=0,
-        keepdims=True,
-    )
-    row_mask = jnp.broadcast_to(
-        (row_idx >= prev_end) & (row_idx < curr_end),
-        (tile_m, scale_hidden),
-    )
-    cand = (normed * jnp.broadcast_to(scale_row, (tile_m, scale_hidden))).astype(
-        out_dtype
-    )
-    return jnp.where(row_mask, cand, acc)
+def _find_expert_idx(ends_smem: Any, row: jax.Array, e_local: int) -> jax.Array:
+    """Return the first active expert index whose cumulative end exceeds ``row``."""
+    e_idx = jnp.int32(0)
+    for e in range(e_local - 1):
+        e_idx = e_idx + (ends_smem[e] <= row).astype(jnp.int32)
+    return e_idx
+
+
+def _select_norm_col_chunk(cols: int) -> int:
+    """Pick the largest sublane-friendly column chunk <= 1024 dividing ``cols``."""
+    for chunk in (1024, 512, 256):
+        if cols % chunk == 0:
+            return chunk
+    return 128
 
 
 def _output_norm_kernel(
@@ -699,37 +683,113 @@ def _output_norm_kernel(
     ti = pl.program_id(0)
     start = ti * tile_m
     valid_count = ends_smem[e_local - 1]
-    row_idx = start + lax.broadcasted_iota(jnp.int32, (tile_m, 1), 0)
-    is_valid = jnp.broadcast_to(row_idx < valid_count, (tile_m, scale_hidden))
-    x_f32 = jnp.where(is_valid, gmm2_ref[...].astype(jnp.float32), 0.0)
-    inv_rms = lax.rsqrt(jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps)
-    normed = x_f32 * inv_rms
-    out_acc = jnp.zeros((tile_m, scale_hidden), dtype=out_dtype)
-    iota_8 = lax.broadcasted_iota(jnp.int32, (8, scale_hidden), 0)
-    for e in range(e_local):
-        prev_end = jnp.int32(0) if e == 0 else ends_smem[e - 1]
-        curr_end = ends_smem[e]
-        overlaps = (
-            (curr_end > start) & (prev_end < start + tile_m) & (curr_end > prev_end)
+    half_cols = scale_hidden // 2
+    minor_cols = half_cols if split_combine else scale_hidden
+    pass1_chunk = _select_norm_col_chunk(scale_hidden)
+    col_chunk = _select_norm_col_chunk(minor_cols)
+    inv_hidden = jnp.float32(1.0 / scale_hidden)
+
+    def _load_valid_f32(
+        r_off: jax.Array, col_off: int, width: int, is_valid_row: jax.Array
+    ) -> jax.Array:
+        raw = gmm2_ref[pl.ds(r_off, 8), pl.ds(col_off, width)].astype(jnp.float32)
+        return jnp.where(jnp.broadcast_to(is_valid_row, (8, width)), raw, 0.0)
+
+    def _compute_chunk(
+        r_off: jax.Array,
+        col_off: int,
+        is_valid_row: jax.Array,
+        inv_rms_b: jax.Array,
+        scale_8: jax.Array,
+    ) -> jax.Array:
+        x_c = _load_valid_f32(r_off, col_off, col_chunk, is_valid_row)
+        return (x_c * inv_rms_b * scale_8).astype(out_dtype)
+
+    def _write_block(
+        r_off: jax.Array,
+        scale_fn: Callable[[int], jax.Array],
+        is_valid_row: jax.Array,
+        inv_rms_b: jax.Array,
+    ) -> None:
+        if split_combine:
+            for c in range(0, half_cols, col_chunk):
+                out0 = _compute_chunk(r_off, c, is_valid_row, inv_rms_b, scale_fn(c))
+                out1 = _compute_chunk(
+                    r_off,
+                    half_cols + c,
+                    is_valid_row,
+                    inv_rms_b,
+                    scale_fn(half_cols + c),
+                )
+                out_ref[pl.ds(r_off, 8), 0:1, pl.ds(c, col_chunk)] = out0[:, None, :]
+                out_ref[pl.ds(r_off, 8), 1:2, pl.ds(c, col_chunk)] = out1[:, None, :]
+        else:
+            for c in range(0, scale_hidden, col_chunk):
+                out_ref[pl.ds(r_off, 8), pl.ds(c, col_chunk)] = _compute_chunk(
+                    r_off, c, is_valid_row, inv_rms_b, scale_fn(c)
+                )
+
+    def _process_sublane_block(blk_idx: jax.Array, _: None) -> None:
+        r_off = blk_idx * 8
+        row_start = start + r_off
+        row_idx = row_start + lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+        is_valid_row = row_idx < valid_count
+        sum_sq = jnp.zeros((8, 1), dtype=jnp.float32)
+        for c in range(0, scale_hidden, pass1_chunk):
+            x_c = _load_valid_f32(r_off, c, pass1_chunk, is_valid_row)
+            sum_sq = sum_sq + jnp.sum(jnp.square(x_c), axis=-1, keepdims=True)
+        inv_rms_b = jnp.broadcast_to(
+            lax.rsqrt(sum_sq * inv_hidden + eps), (8, col_chunk)
         )
-        apply_fn = functools.partial(
-            _apply_expert_scale_tile,
-            expert_idx=e,
-            prev_end=prev_end,
-            curr_end=curr_end,
-            row_idx=row_idx,
-            normed=normed,
-            scale_ref=scale_ref,
-            iota_8=iota_8,
-            tile_m=tile_m,
-            scale_hidden=scale_hidden,
-            out_dtype=out_dtype,
+
+        has_valid = row_start < valid_count
+        last_row = jnp.where(
+            has_valid, jnp.minimum(row_start + 7, valid_count - 1), row_start
         )
-        out_acc = lax.cond(overlaps, apply_fn, lambda acc: acc, out_acc)
-    if split_combine:
-        out_ref[...] = out_acc.reshape((tile_m, 2, scale_hidden // 2))
-    else:
-        out_ref[...] = out_acc
+        e_start = _find_expert_idx(ends_smem, row_start, e_local)
+        e_end = _find_expert_idx(ends_smem, last_row, e_local)
+
+        def _single_expert_pass2(_: None) -> None:
+            def _scale_single(col_off: int) -> jax.Array:
+                return jnp.broadcast_to(
+                    scale_ref[e_start, 0:1, pl.ds(col_off, col_chunk)],
+                    (8, col_chunk),
+                )
+
+            _write_block(r_off, _scale_single, is_valid_row, inv_rms_b)
+
+        def _boundary_pass2(_: None) -> None:
+            def _scale_boundary(col_off: int) -> jax.Array:
+                def _accum(e: jax.Array, acc: jax.Array) -> jax.Array:
+                    prev_end = jnp.where(
+                        e == 0, jnp.int32(0), ends_smem[jnp.maximum(e - 1, 0)]
+                    )
+                    curr_end = ends_smem[e]
+                    mask = jnp.broadcast_to(
+                        (row_idx >= prev_end) & (row_idx < curr_end),
+                        (8, col_chunk),
+                    )
+                    s_e = jnp.broadcast_to(
+                        scale_ref[e, 0:1, pl.ds(col_off, col_chunk)],
+                        (8, col_chunk),
+                    )
+                    return jnp.where(mask, s_e, acc)
+
+                return lax.fori_loop(
+                    e_start,
+                    e_end + 1,
+                    _accum,
+                    jnp.zeros((8, col_chunk), dtype=jnp.float32),
+                )
+
+            _write_block(r_off, _scale_boundary, is_valid_row, inv_rms_b)
+
+        if e_local == 1:
+            _single_expert_pass2(None)
+        else:
+            lax.cond(e_start == e_end, _single_expert_pass2, _boundary_pass2, None)
+
+    lax.fori_loop(0, tile_m // 8, _process_sublane_block, None)
 
 
 def _run_pallas_output_norm(
@@ -745,16 +805,10 @@ def _run_pallas_output_norm(
     m, scale_hidden = gmm2_res.shape
     e_local = expert_output_scale.shape[0]
     tile_m = _OUTPUT_NORM_TILE_M
-    e_pad = ((e_local + 7) // 8) * 8
     ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
     valid_count = ends[e_local - 1]
     num_tiles = pl.cdiv(valid_count, tile_m)
-    scale_f32 = expert_output_scale.astype(jnp.float32)
-    scale_pad = (
-        jnp.pad(scale_f32, ((0, e_pad - e_local), (0, 0)))
-        if e_pad > e_local
-        else scale_f32
-    )
+    scale_f32 = expert_output_scale[:, None, :].astype(jnp.float32)
     half_cols = scale_hidden // 2
     out_shape = jax.ShapeDtypeStruct(
         (m, 2, half_cols) if split_combine else (m, scale_hidden),
@@ -772,10 +826,19 @@ def _run_pallas_output_norm(
             ),
         )
     )
+    pipeline_mode = pl.Buffered(buffer_count=2)
     out_spec = (
-        pl.BlockSpec((tile_m, 2, half_cols), lambda _i, _e: (_i, 0, 0))
+        pl.BlockSpec(
+            (tile_m, 2, half_cols),
+            lambda _i, _e: (_i, 0, 0),
+            pipeline_mode=pipeline_mode,
+        )
         if split_combine
-        else pl.BlockSpec((tile_m, scale_hidden), lambda _i, _e: (_i, 0))
+        else pl.BlockSpec(
+            (tile_m, scale_hidden),
+            lambda _i, _e: (_i, 0),
+            pipeline_mode=pipeline_mode,
+        )
     )
     return pl.pallas_call(
         functools.partial(
@@ -792,14 +855,18 @@ def _run_pallas_output_norm(
             num_scalar_prefetch=1,
             grid=(num_tiles,),
             in_specs=[
-                pl.BlockSpec((tile_m, scale_hidden), lambda i, _e: (i, 0)),
-                pl.BlockSpec((e_pad, scale_hidden), lambda i, _e: (0, 0)),
+                pl.BlockSpec(
+                    (tile_m, scale_hidden),
+                    lambda i, _e: (i, 0),
+                    pipeline_mode=pipeline_mode,
+                ),
+                pl.BlockSpec((e_local, 1, scale_hidden), lambda i, _e: (0, 0, 0)),
             ],
             out_specs=out_spec,
         ),
         compiler_params=compiler_params,
         interpret=interpret,
-    )(ends, gmm2_res, scale_pad)
+    )(ends, gmm2_res, scale_f32)
 
 
 @functools.partial(
