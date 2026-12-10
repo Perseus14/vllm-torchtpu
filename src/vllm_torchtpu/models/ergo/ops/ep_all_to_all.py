@@ -15,7 +15,7 @@
 
 import functools
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, NotRequired, TypedDict, cast
 
 import jax
 import jax.numpy as jnp
@@ -75,6 +75,7 @@ _GATHER_CHUNK_ROWS = 1024
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
 _DP_INTERLEAVE_MIN_T_SHARD = 32
+_EXPERT_SPLIT2_MIN_T_SHARD = 64
 _BF16_EXACT_MAX_EXPERTS = 256
 _COMBINE_T_CHUNK = 128
 _COMBINE_R_TILE = 1024
@@ -1303,7 +1304,7 @@ def _build_combine_selector_chunk(
     out_dtype: jnp.dtype,
 ) -> tuple[tuple[jax.Array, ...], jax.Array]:
     """Build selector matrix chunk(s) and valid source-row mask."""
-    weight_dtype = jnp.float32 if topk_weights_float32 else out_dtype
+    weight_dtype = jnp.float32 if topk_weights_float32 else in_dtype
     w = jnp.where(valid_2d_chunk, topk_weights_chunk.astype(weight_dtype), 0)
     safe_inv = jnp.where(valid_2d_chunk, inv_2d_chunk, -1)
     one_hot = jax.nn.one_hot(safe_inv, r_pad, dtype=jnp.float32)
@@ -1508,7 +1509,7 @@ def _reduce_combine_outputs_fused(
     minor_cols = hidden_size // 2 if is_split_3d else hidden_size
     if (
         combine_out.dtype != jnp.bfloat16
-        or out_dtype != jnp.bfloat16
+        or out_dtype not in (jnp.bfloat16, jnp.float32)
         or minor_cols % _COMBINE_C_TILE_SMALL != 0
     ):
         return _reduce_combine_mxu_fallback(
@@ -1596,7 +1597,8 @@ def _reduce_combine_outputs(
         )
     out_tail = combine_out.shape[1:]
     bcast_tail = (1,) * len(out_tail)
-    weight_dtype = jnp.float32 if topk_weights_float32 else out_dtype
+    weight_dtype = jnp.float32 if topk_weights_float32 else combine_out.dtype
+    acc_dtype = jnp.result_type(combine_out.dtype, weight_dtype, out_dtype)
     w = jnp.where(valid_2d, topk_weights.astype(weight_dtype), 0)
     n_routes = t_shard * topk
     chunk_tok = max(1, _GATHER_CHUNK_ROWS // topk)
@@ -1606,7 +1608,7 @@ def _reduce_combine_outputs(
         unpermuted = jnp.where(valid_mask, unpermuted, 0)
         summed = (
             (unpermuted * w.reshape((t_shard, topk, *bcast_tail)))
-            .sum(axis=1)
+            .sum(axis=1, dtype=acc_dtype)
             .astype(out_dtype)
         )
         return summed.reshape((t_shard, hidden_size))
@@ -1621,7 +1623,9 @@ def _reduce_combine_outputs(
         sub_valid = valid_2d[s:e].reshape((rows, topk, *bcast_tail))
         sub_unperm = jnp.where(sub_valid, sub_unperm, 0)
         sub_w = w[s:e].reshape((rows, topk, *bcast_tail))
-        chunks.append((sub_unperm * sub_w).sum(axis=1).astype(out_dtype))
+        chunks.append(
+            (sub_unperm * sub_w).sum(axis=1, dtype=acc_dtype).astype(out_dtype)
+        )
     return jnp.concatenate(chunks, axis=0).reshape((t_shard, hidden_size))
 
 
@@ -1634,6 +1638,329 @@ def _shared_expert_partial(
     hidden = jnp.dot(x_full, shared_up_w, preferred_element_type=x_full.dtype)
     activated = jnp.square(jax.nn.relu(hidden))
     return jnp.dot(activated, shared_down_w, preferred_element_type=x_full.dtype)
+
+
+class _SharedA2AKw(TypedDict):
+    """Keyword options forwarded across A2A entrypoints."""
+
+    ep_size: int
+    num_experts: int
+    topk: int
+    activation: str
+    expert_to_slot: tuple[int, ...]
+    rhs_quant_dtype: jnp.dtype | None
+    topk_weights_float32: bool
+    expert_output_norm_eps: float
+    num_slots: int | None
+    dp_groups: tuple[tuple[int, ...], ...] | None
+    dp_interleave: NotRequired[bool | None]
+    dp_interleave_min_t_shard: int | None
+    fuse_combine_reduce: bool | None
+    gmm_mid_tiling: bool | None
+    gmm_scale_buf3: bool | None
+    fuse_gmm_relu2: bool | None
+    fuse_output_norm: bool | None
+    fuse_dispatch_gather: bool | None
+    fuse_retile_prefix: bool | None
+    expert_split2: bool | None
+    expert_split2_min_t_shard: int | None
+
+
+class _LocalA2AKw(_SharedA2AKw):
+    axis_name: str
+
+
+class _A2AKw(_SharedA2AKw):
+    mesh: Any
+
+
+class _Es2Prep(NamedTuple):
+    """Pre-dispatch buffers and per-phase routing tables for Expert-Split 2-Phase."""
+
+    dispatch_buf: jax.Array
+    input_offsets_0: jax.Array
+    send_sizes_0: jax.Array
+    output_offsets_0: jax.Array
+    recv_sizes_0: jax.Array
+    group_sizes_0: jax.Array
+    valid_count_0: jax.Array
+    input_offsets_2_0: jax.Array
+    output_offsets_2_0: jax.Array
+    max_recv_0: jax.Array
+    valid_0_2d: jax.Array
+    input_offsets_1: jax.Array
+    send_sizes_1: jax.Array
+    output_offsets_1: jax.Array
+    recv_sizes_1: jax.Array
+    group_sizes_1: jax.Array
+    valid_count_1: jax.Array
+    input_offsets_2_1: jax.Array
+    output_offsets_2_1: jax.Array
+    max_recv_1: jax.Array
+    valid_1_2d: jax.Array
+    inv_perm_0: jax.Array
+    inv_perm_1: jax.Array
+    e0_local: int
+    e1_local: int
+
+
+def _prepare_es2_routing(
+    x_shard: jax.Array,
+    topk_ids: jax.Array,
+    slot_map: jax.Array,
+    *,
+    ep_size: int,
+    num_experts: int,
+    e_local: int,
+    effective_slots: int,
+    topk: int,
+    axis_name: str,
+    me: jax.Array,
+    split_dispatch: bool,
+    fuse_dispatch_gather: bool,
+) -> _Es2Prep:
+    """Partition local slots 50/50 via Gray-code parity and build 2-phase tables."""
+    t_shard = x_shard.shape[0]
+    e0_slots = tuple(s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 0)
+    e1_slots = tuple(s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 1)
+    e0_local, e1_local = len(e0_slots), len(e1_slots)
+    sub_idx_list = [0] * e_local
+    is_e1_list = [False] * e_local
+    for i, s in enumerate(e0_slots):
+        sub_idx_list[s] = i
+    for i, s in enumerate(e1_slots):
+        sub_idx_list[s] = i
+        is_e1_list[s] = True
+    is_e1_arr = jnp.asarray(is_e1_list, dtype=jnp.bool_)
+    sub_idx_arr = jnp.asarray(sub_idx_list, dtype=jnp.int32)
+    e0_idx_arr = jnp.asarray(e0_slots, dtype=jnp.int32)
+    e1_idx_arr = jnp.asarray(e1_slots, dtype=jnp.int32)
+
+    flat_ids = topk_ids.reshape(-1)
+    n_routes = flat_ids.shape[0]
+    valid_flat = (flat_ids >= 0) & (flat_ids < num_experts)
+    clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
+    if slot_map.ndim == 2 and slot_map.shape[0] > 1:
+        num_copies = slot_map.shape[0]
+        route_idx = jnp.arange(n_routes, dtype=jnp.int32)
+        parity = (
+            ((route_idx // topk) + (route_idx % topk)) & 1
+            if num_copies == 2
+            else ((route_idx // topk) + (route_idx % topk)) % num_copies
+        )
+        flat_slots = jnp.where(
+            valid_flat, slot_map[parity, clipped_ids], effective_slots
+        )
+    else:
+        slot_1d = slot_map.reshape((num_experts,))
+        flat_slots = jnp.where(valid_flat, slot_1d[clipped_ids], effective_slots)
+
+    slot_counts = (
+        flat_slots[:, None] == jnp.arange(effective_slots, dtype=jnp.int32)[None, :]
+    ).sum(axis=0, dtype=jnp.int32)
+    ones = jnp.ones((ep_size,), dtype=jnp.int32)
+    all_counts = lax.ragged_all_to_all(
+        slot_counts[None, :],
+        jnp.empty((ep_size, effective_slots), dtype=jnp.int32),
+        jnp.zeros((ep_size,), dtype=jnp.int32),
+        ones,
+        jnp.full((ep_size,), me, dtype=jnp.int32),
+        ones,
+        axis_name=axis_name,
+    )
+
+    dst_rank = flat_slots // e_local
+    local_slot = flat_slots % e_local
+    route_is_e1 = is_e1_arr[local_slot]
+    route_sub_idx = sub_idx_arr[local_slot]
+    in_e0 = valid_flat & (~route_is_e1)
+    in_e1 = valid_flat & route_is_e1
+    e0_total_slots = ep_size * e0_local
+    e1_total_slots = ep_size * e1_local
+    phase_slot = jnp.where(
+        in_e0,
+        dst_rank * e0_local + route_sub_idx,
+        jnp.where(
+            in_e1,
+            e0_total_slots + dst_rank * e1_local + route_sub_idx,
+            effective_slots,
+        ),
+    )
+    perm = jnp.argsort(phase_slot, stable=True)
+    inv_perm = jnp.empty_like(perm).at[perm].set(jnp.arange(n_routes, dtype=jnp.int32))
+
+    counts_3d = all_counts.reshape((ep_size, ep_size, e_local))
+    counts_0_3d = counts_3d[:, :, e0_idx_arr]
+    counts_1_3d = counts_3d[:, :, e1_idx_arr]
+    counts_0 = counts_0_3d.reshape((ep_size, e0_total_slots))
+    counts_1 = counts_1_3d.reshape((ep_size, e1_total_slots))
+    send_off_0 = jnp.cumsum(counts_0, axis=1, dtype=jnp.int32) - counts_0
+    send_off_1 = jnp.cumsum(counts_1, axis=1, dtype=jnp.int32) - counts_1
+
+    send_sizes_0 = lax.dynamic_slice(counts_0, (me, 0), (1, e0_total_slots)).reshape(
+        (-1,)
+    )
+    n_e0 = send_sizes_0.sum(dtype=jnp.int32)
+    input_offsets_0 = lax.dynamic_slice(
+        send_off_0, (me, 0), (1, e0_total_slots)
+    ).reshape((-1,))
+    send_sizes_1 = lax.dynamic_slice(counts_1, (me, 0), (1, e1_total_slots)).reshape(
+        (-1,)
+    )
+    input_offsets_1 = (
+        lax.dynamic_slice(send_off_1, (me, 0), (1, e1_total_slots)).reshape((-1,))
+        + n_e0
+    )
+
+    def _phase_recv_tables(
+        c_3d: jax.Array, c_2d: jax.Array, send_off: jax.Array, phase_e: int
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        total_p = ep_size * phase_e
+        dst_3d = jnp.transpose(c_3d, (1, 2, 0))
+        dst_flat = dst_3d.reshape((ep_size, total_p))
+        dst_off = (jnp.cumsum(dst_flat, axis=1, dtype=jnp.int32) - dst_flat).reshape(
+            (ep_size, phase_e, ep_size)
+        )
+        out_off_1 = lax.dynamic_slice(
+            dst_off, (0, 0, me), (ep_size, phase_e, 1)
+        ).reshape((total_p,))
+        recv_sz_1 = lax.dynamic_slice(
+            c_2d, (0, me * phase_e), (ep_size, phase_e)
+        ).reshape((total_p,))
+        in_off_2 = (
+            lax.dynamic_slice(dst_off, (me, 0, 0), (1, phase_e, ep_size))
+            .reshape((phase_e, ep_size))
+            .T.reshape((total_p,))
+        )
+        out_off_2 = lax.dynamic_slice(
+            send_off, (0, me * phase_e), (ep_size, phase_e)
+        ).reshape((total_p,))
+        max_r = jnp.max(c_3d.sum(axis=(0, 2), dtype=jnp.int32))
+        return out_off_1, recv_sz_1, in_off_2, out_off_2, max_r
+
+    (
+        output_offsets_0,
+        recv_sizes_0,
+        input_offsets_2_0,
+        output_offsets_2_0,
+        max_recv_0,
+    ) = _phase_recv_tables(counts_0_3d, counts_0, send_off_0, e0_local)
+    (
+        output_offsets_1,
+        recv_sizes_1,
+        input_offsets_2_1,
+        output_offsets_2_1,
+        max_recv_1,
+    ) = _phase_recv_tables(counts_1_3d, counts_1, send_off_1, e1_local)
+
+    # Zero-mask inactive local expert slots so gmm_v2 and output_norm index full
+    # weight/scale parameters without allocating HBM weight slices.
+    full_gs = lax.dynamic_slice(all_counts, (0, me * e_local), (ep_size, e_local)).sum(
+        axis=0, dtype=jnp.int32
+    )
+    group_sizes_0 = jnp.where(~is_e1_arr, full_gs, 0)
+    group_sizes_1 = jnp.where(is_e1_arr, full_gs, 0)
+    valid_count_0 = group_sizes_0.sum(dtype=jnp.int32)
+    valid_count_1 = group_sizes_1.sum(dtype=jnp.int32)
+
+    dispatch_buf = _prepare_dispatch_buffer(
+        x_shard,
+        perm // topk,
+        split_dispatch=split_dispatch,
+        fuse_dispatch_gather=fuse_dispatch_gather,
+    )
+    inv_perm_1 = jnp.where(in_e1, inv_perm - n_e0, 0)
+    return _Es2Prep(
+        dispatch_buf=dispatch_buf,
+        input_offsets_0=input_offsets_0,
+        send_sizes_0=send_sizes_0,
+        output_offsets_0=output_offsets_0,
+        recv_sizes_0=recv_sizes_0,
+        group_sizes_0=group_sizes_0,
+        valid_count_0=valid_count_0,
+        input_offsets_2_0=input_offsets_2_0,
+        output_offsets_2_0=output_offsets_2_0,
+        max_recv_0=max_recv_0,
+        valid_0_2d=in_e0.reshape((t_shard, topk)),
+        input_offsets_1=input_offsets_1,
+        send_sizes_1=send_sizes_1,
+        output_offsets_1=output_offsets_1,
+        recv_sizes_1=recv_sizes_1,
+        group_sizes_1=group_sizes_1,
+        valid_count_1=valid_count_1,
+        input_offsets_2_1=input_offsets_2_1,
+        output_offsets_2_1=output_offsets_2_1,
+        max_recv_1=max_recv_1,
+        valid_1_2d=in_e1.reshape((t_shard, topk)),
+        inv_perm_0=inv_perm,
+        inv_perm_1=inv_perm_1,
+        e0_local=e0_local,
+        e1_local=e1_local,
+    )
+
+
+def _run_local_moe_compute(
+    recv_buf: jax.Array,
+    group_sizes: jax.Array,
+    valid_count: jax.Array,
+    *,
+    tier_cap: int,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    expert_output_scale: jax.Array,
+    group_offset: jax.Array,
+    hidden_size: int,
+    padded_hidden_size: int,
+    out_dtype: jnp.dtype,
+    rhs_quant_dtype: jnp.dtype | None,
+    expert_output_norm_eps: float,
+    use_large_prefix_tile: bool,
+    use_fused_retile: bool,
+    use_gmm_mid_tiling: bool,
+    scale_buf_count: int,
+    use_fuse_gmm_relu2: bool,
+    use_fused_norm: bool,
+) -> jax.Array:
+    """Execute retile -> GMM1 -> ReLU2 -> GMM2 -> output norm on ``recv_buf``."""
+    gmm1_in = _retile_dispatch_prefix(
+        recv_buf,
+        valid_count,
+        use_large_prefix_tile=use_large_prefix_tile,
+        fuse_retile_prefix=use_fused_retile,
+    )
+    if padded_hidden_size > hidden_size:
+        gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    gmm2_res = _run_moe_gmm_ffn(
+        (
+            gmm1_in,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            group_sizes,
+            group_offset,
+            valid_count,
+        ),
+        recv_capacity=tier_cap,
+        out_dtype=out_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        use_large_prefix_tile=use_large_prefix_tile,
+        gmm_mid_tiling=use_gmm_mid_tiling,
+        rhs_scale_buffer_count=scale_buf_count,
+        fuse_gmm_relu2=use_fuse_gmm_relu2,
+    )
+    return _apply_expert_output_norm(
+        gmm2_res,
+        group_sizes,
+        expert_output_scale,
+        eps=expert_output_norm_eps,
+        out_dtype=out_dtype,
+        combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
+        use_large_prefix_tile=use_large_prefix_tile,
+        fuse_output_norm=use_fused_norm,
+    )
 
 
 def ergo_ep_all_to_all_local(
@@ -1668,6 +1995,8 @@ def ergo_ep_all_to_all_local(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
+    expert_split2: bool | None = None,
+    expert_split2_min_t_shard: int | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -1737,201 +2066,339 @@ def ergo_ep_all_to_all_local(
         if slot_map_override is not None
         else jnp.asarray(expert_to_slot, dtype=jnp.int32)
     )
-
-    (
-        perm,
-        inv_perm,
-        valid_2d,
-        all_counts,
-        all_send_offsets,
-        dst_offsets_by_dst_e_src,
-    ) = compute_a2a_routing_tables(
-        topk_ids,
-        slot_map,
-        ep_size,
-        num_experts,
-        axis_name,
-        num_slots=effective_slots,
-        topk=topk,
-        me=me,
-    )
-
-    input_offsets_1 = lax.dynamic_slice(
-        all_send_offsets, (me, 0), (1, effective_slots)
-    ).reshape((effective_slots,))
-    send_sizes_1 = lax.dynamic_slice(all_counts, (me, 0), (1, effective_slots)).reshape(
-        (effective_slots,)
-    )
-    output_offsets_1 = lax.dynamic_slice(
-        dst_offsets_by_dst_e_src, (0, 0, me), (ep_size, e_local, 1)
-    ).reshape((effective_slots,))
-    recv_sizes_1 = lax.dynamic_slice(
-        all_counts, (0, me * e_local), (ep_size, e_local)
-    ).reshape((effective_slots,))
-
-    # Distinct top-k experts per token (and at most one copy per rank) bound any
-    # rank's received rows to global_tokens * min(topk, e_local) without dropping.
-    full_recv_capacity = ep_size * t_shard * min(topk, e_local)
-    split_dispatch = (
-        full_recv_capacity > _PREFIX_TILE_M
-        and hidden_size > _RAGGED_A2A_CHUNK_COLS
-        and hidden_size % 2 == 0
-    )
-    # Compute token index directly from sorted route index:
-    # pair_tok[perm] == perm // topk, avoiding a gather on SC.
-    tok_idx = perm // topk
-    use_fused_dispatch = (
-        bool(envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER)
-        if fuse_dispatch_gather is None
-        else fuse_dispatch_gather
-    )
-    dispatch_buf = _prepare_dispatch_buffer(
-        x_shard,
-        tok_idx,
-        split_dispatch=split_dispatch,
-        fuse_dispatch_gather=use_fused_dispatch,
-    )
-
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale is not None and w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
     padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
-    group_sizes = lax.dynamic_slice(
-        all_counts, (0, me * e_local), (ep_size, e_local)
-    ).sum(axis=0, dtype=jnp.int32)
-    valid_count = group_sizes.sum(dtype=jnp.int32)
     group_offset = jnp.array([0], dtype=jnp.int32)
-
-    input_offsets_2 = (
-        lax.dynamic_slice(dst_offsets_by_dst_e_src, (me, 0, 0), (1, e_local, ep_size))
-        .reshape((e_local, ep_size))
-        .T.reshape((effective_slots,))
+    use_fused_dispatch = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER)
+        if fuse_dispatch_gather is None
+        else fuse_dispatch_gather
     )
-    output_offsets_2 = lax.dynamic_slice(
-        all_send_offsets, (0, me * e_local), (ep_size, e_local)
-    ).reshape((effective_slots,))
-
-    def run_tier(
-        _unused: None = None, *, tier_cap: int
-    ) -> jax.Array | tuple[jax.Array, jax.Array]:
-        recv_buf = lax.ragged_all_to_all(
-            dispatch_buf,
-            jnp.empty((tier_cap, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
-            input_offsets_1,
-            send_sizes_1,
-            output_offsets_1,
-            recv_sizes_1,
-            axis_name=axis_name,
-        )
-        use_fused_retile = (
-            bool(envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX)
-            if fuse_retile_prefix is None
-            else fuse_retile_prefix
-        )
-        gmm1_in = _retile_dispatch_prefix(
-            recv_buf,
-            valid_count,
-            use_large_prefix_tile=use_large_prefix_tile,
-            fuse_retile_prefix=use_fused_retile,
-        )
-        if padded_hidden_size > hidden_size:
-            gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
-        gmm2_res = _run_moe_gmm_ffn(
-            (
-                gmm1_in,
-                w1,
-                w1_scale,
-                w2,
-                w2_scale,
-                group_sizes,
-                group_offset,
-                valid_count,
-            ),
-            recv_capacity=tier_cap,
-            out_dtype=x_shard.dtype,
-            rhs_quant_dtype=rhs_quant_dtype,
-            use_large_prefix_tile=use_large_prefix_tile,
-            gmm_mid_tiling=use_gmm_mid_tiling,
-            rhs_scale_buffer_count=scale_buf_count,
-            fuse_gmm_relu2=use_fuse_gmm_relu2,
-        )
-        use_fused_norm = (
-            bool(envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM)
-            if fuse_output_norm is None
-            else fuse_output_norm
-        )
-        normed = _apply_expert_output_norm(
-            gmm2_res,
-            group_sizes,
-            expert_output_scale,
-            eps=expert_output_norm_eps,
-            out_dtype=x_shard.dtype,
-            combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
-            use_large_prefix_tile=use_large_prefix_tile,
-            fuse_output_norm=use_fused_norm,
-        )
-        combine_res = lax.ragged_all_to_all(
-            normed,
-            jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
-            input_offsets_2,
-            recv_sizes_1,
-            output_offsets_2,
-            send_sizes_1,
-            axis_name=axis_name,
-        )
-        if has_shared:
-            assert (
-                x_full is not None
-                and shared_up_w is not None
-                and shared_down_w is not None
-            )
-            return combine_res, _shared_expert_partial(
-                x_full, shared_up_w, shared_down_w
-            )
-        return combine_res
-
-    tiers = _select_recv_capacity_tiers(
-        full_recv_capacity, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+    use_fused_retile = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX)
+        if fuse_retile_prefix is None
+        else fuse_retile_prefix
     )
-    if len(tiers) == 1:
-        tier_res = run_tier(tier_cap=tiers[0])
-    else:
-        recv_by_rank = all_counts.reshape((ep_size, ep_size, e_local)).sum(
-            axis=(0, 2), dtype=jnp.int32
-        )
-        max_recv = jnp.max(recv_by_rank)
-        branch_idx = _select_tier_branch_idx(max_recv, tiers)
-        tier_res = lax.switch(
-            branch_idx,
-            [functools.partial(run_tier, tier_cap=c) for c in tiers],
-            None,
-        )
-    if has_shared:
-        assert isinstance(tier_res, tuple)
-        combine_out, shared_partial = tier_res
-    else:
-        assert not isinstance(tier_res, tuple)
-        combine_out = tier_res
-        shared_partial = None
-
+    use_fused_norm = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM)
+        if fuse_output_norm is None
+        else fuse_output_norm
+    )
     use_fused_combine = (
         bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
         if fuse_combine_reduce is None
         else fuse_combine_reduce
     )
-    out_shard = _reduce_combine_outputs(
-        combine_out,
-        inv_perm,
-        valid_2d,
-        topk_weights,
-        t_shard=t_shard,
-        topk=topk,
-        hidden_size=hidden_size,
-        topk_weights_float32=topk_weights_float32,
-        out_dtype=x_shard.dtype,
-        fuse_combine_reduce=use_fused_combine,
+    es2_enabled = (
+        bool(envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2)
+        if expert_split2 is None
+        else bool(expert_split2)
     )
+    es2_min_t = (
+        _EXPERT_SPLIT2_MIN_T_SHARD
+        if expert_split2_min_t_shard is None
+        else int(expert_split2_min_t_shard)
+    )
+    use_es2 = es2_enabled and t_shard >= es2_min_t and e_local >= 2
+
+    def _run_local_compute(
+        recv_buf: jax.Array,
+        group_sizes: jax.Array,
+        valid_count: jax.Array,
+        tier_cap: int,
+    ) -> jax.Array:
+        return _run_local_moe_compute(
+            recv_buf,
+            group_sizes,
+            valid_count,
+            tier_cap=tier_cap,
+            w1=w1,
+            w1_scale=w1_scale,
+            w2=w2,
+            w2_scale=w2_scale,
+            expert_output_scale=expert_output_scale,
+            group_offset=group_offset,
+            hidden_size=hidden_size,
+            padded_hidden_size=padded_hidden_size,
+            out_dtype=x_shard.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            expert_output_norm_eps=expert_output_norm_eps,
+            use_large_prefix_tile=use_large_prefix_tile,
+            use_fused_retile=use_fused_retile,
+            use_gmm_mid_tiling=use_gmm_mid_tiling,
+            scale_buf_count=scale_buf_count,
+            use_fuse_gmm_relu2=use_fuse_gmm_relu2,
+            use_fused_norm=use_fused_norm,
+        )
+
+    if use_es2:
+        e0_local = sum(1 for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 0)
+        e1_local = e_local - e0_local
+        e0_full_cap = ep_size * t_shard * min(topk, e0_local)
+        e1_full_cap = ep_size * t_shard * min(topk, e1_local)
+        max_full_cap = max(e0_full_cap, e1_full_cap)
+        split_dispatch = (
+            min(e0_full_cap, e1_full_cap) >= _PREFIX_TILE_M
+            and hidden_size > _RAGGED_A2A_CHUNK_COLS
+            and hidden_size % 2 == 0
+        )
+        es2 = _prepare_es2_routing(
+            x_shard,
+            topk_ids,
+            slot_map,
+            ep_size=ep_size,
+            num_experts=num_experts,
+            e_local=e_local,
+            effective_slots=effective_slots,
+            topk=topk,
+            axis_name=axis_name,
+            me=me,
+            split_dispatch=split_dispatch,
+            fuse_dispatch_gather=use_fused_dispatch,
+        )
+
+        def run_es2_tier(
+            _unused: None = None, *, tier_cap: int
+        ) -> jax.Array | tuple[jax.Array, jax.Array]:
+            cap0 = min(tier_cap, e0_full_cap)
+            cap1 = min(tier_cap, e1_full_cap)
+            recv_0 = lax.ragged_all_to_all(
+                es2.dispatch_buf,
+                jnp.empty((cap0, *es2.dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                es2.input_offsets_0,
+                es2.send_sizes_0,
+                es2.output_offsets_0,
+                es2.recv_sizes_0,
+                axis_name=axis_name,
+            )
+            recv_1 = lax.ragged_all_to_all(
+                es2.dispatch_buf,
+                jnp.empty((cap1, *es2.dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                es2.input_offsets_1,
+                es2.send_sizes_1,
+                es2.output_offsets_1,
+                es2.recv_sizes_1,
+                axis_name=axis_name,
+            )
+            normed_0 = _run_local_compute(
+                recv_0, es2.group_sizes_0, es2.valid_count_0, cap0
+            )
+            comb_0 = lax.ragged_all_to_all(
+                normed_0,
+                jnp.empty((n_routes, *normed_0.shape[1:]), dtype=x_shard.dtype),
+                es2.input_offsets_2_0,
+                es2.recv_sizes_0,
+                es2.output_offsets_2_0,
+                es2.send_sizes_0,
+                axis_name=axis_name,
+            )
+            normed_1 = _run_local_compute(
+                recv_1, es2.group_sizes_1, es2.valid_count_1, cap1
+            )
+            comb_1 = lax.ragged_all_to_all(
+                normed_1,
+                jnp.empty((n_routes, *normed_1.shape[1:]), dtype=x_shard.dtype),
+                es2.input_offsets_2_1,
+                es2.recv_sizes_1,
+                es2.output_offsets_2_1,
+                es2.send_sizes_1,
+                axis_name=axis_name,
+            )
+            out_0 = _reduce_combine_outputs(
+                comb_0,
+                es2.inv_perm_0,
+                es2.valid_0_2d,
+                topk_weights,
+                t_shard=t_shard,
+                topk=topk,
+                hidden_size=hidden_size,
+                topk_weights_float32=topk_weights_float32,
+                out_dtype=jnp.float32,
+                fuse_combine_reduce=use_fused_combine,
+            )
+            shared_res = None
+            if has_shared:
+                assert (
+                    x_full is not None
+                    and shared_up_w is not None
+                    and shared_down_w is not None
+                )
+                shared_res = _shared_expert_partial(x_full, shared_up_w, shared_down_w)
+            out_1 = _reduce_combine_outputs(
+                comb_1,
+                es2.inv_perm_1,
+                es2.valid_1_2d,
+                topk_weights,
+                t_shard=t_shard,
+                topk=topk,
+                hidden_size=hidden_size,
+                topk_weights_float32=topk_weights_float32,
+                out_dtype=jnp.float32,
+                fuse_combine_reduce=use_fused_combine,
+            )
+            out_joined = (out_0 + out_1).astype(x_shard.dtype)
+            if shared_res is not None:
+                return out_joined, shared_res
+            return out_joined
+
+        es2_tiers = _select_recv_capacity_tiers(
+            max_full_cap, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+        )
+        if len(es2_tiers) == 1:
+            es2_res = run_es2_tier(tier_cap=es2_tiers[0])
+        else:
+            max_recv = jnp.maximum(es2.max_recv_0, es2.max_recv_1)
+            branch_idx = _select_tier_branch_idx(max_recv, es2_tiers)
+            es2_res = lax.switch(
+                branch_idx,
+                [functools.partial(run_es2_tier, tier_cap=c) for c in es2_tiers],
+                None,
+            )
+        if has_shared:
+            assert isinstance(es2_res, tuple)
+            out_shard, shared_partial = es2_res
+        else:
+            assert not isinstance(es2_res, tuple)
+            out_shard = es2_res
+            shared_partial = None
+    else:
+        (
+            perm,
+            inv_perm,
+            valid_2d,
+            all_counts,
+            all_send_offsets,
+            dst_offsets_by_dst_e_src,
+        ) = compute_a2a_routing_tables(
+            topk_ids,
+            slot_map,
+            ep_size,
+            num_experts,
+            axis_name,
+            num_slots=effective_slots,
+            topk=topk,
+            me=me,
+        )
+
+        input_offsets_1 = lax.dynamic_slice(
+            all_send_offsets, (me, 0), (1, effective_slots)
+        ).reshape((effective_slots,))
+        send_sizes_1 = lax.dynamic_slice(
+            all_counts, (me, 0), (1, effective_slots)
+        ).reshape((effective_slots,))
+        output_offsets_1 = lax.dynamic_slice(
+            dst_offsets_by_dst_e_src, (0, 0, me), (ep_size, e_local, 1)
+        ).reshape((effective_slots,))
+        recv_sizes_1 = lax.dynamic_slice(
+            all_counts, (0, me * e_local), (ep_size, e_local)
+        ).reshape((effective_slots,))
+
+        # Distinct top-k experts per token (and at most one copy per rank) bound any
+        # rank's received rows to global_tokens * min(topk, e_local) without dropping.
+        full_recv_capacity = ep_size * t_shard * min(topk, e_local)
+        split_dispatch = (
+            full_recv_capacity > _PREFIX_TILE_M
+            and hidden_size > _RAGGED_A2A_CHUNK_COLS
+            and hidden_size % 2 == 0
+        )
+        # Compute token index directly from sorted route index:
+        # pair_tok[perm] == perm // topk, avoiding a gather on SC.
+        tok_idx = perm // topk
+        dispatch_buf = _prepare_dispatch_buffer(
+            x_shard,
+            tok_idx,
+            split_dispatch=split_dispatch,
+            fuse_dispatch_gather=use_fused_dispatch,
+        )
+
+        group_sizes = lax.dynamic_slice(
+            all_counts, (0, me * e_local), (ep_size, e_local)
+        ).sum(axis=0, dtype=jnp.int32)
+        valid_count = group_sizes.sum(dtype=jnp.int32)
+
+        input_offsets_2 = (
+            lax.dynamic_slice(
+                dst_offsets_by_dst_e_src, (me, 0, 0), (1, e_local, ep_size)
+            )
+            .reshape((e_local, ep_size))
+            .T.reshape((effective_slots,))
+        )
+        output_offsets_2 = lax.dynamic_slice(
+            all_send_offsets, (0, me * e_local), (ep_size, e_local)
+        ).reshape((effective_slots,))
+
+        def run_tier(
+            _unused: None = None, *, tier_cap: int
+        ) -> jax.Array | tuple[jax.Array, jax.Array]:
+            recv_buf = lax.ragged_all_to_all(
+                dispatch_buf,
+                jnp.empty((tier_cap, *dispatch_buf.shape[1:]), dtype=x_shard.dtype),
+                input_offsets_1,
+                send_sizes_1,
+                output_offsets_1,
+                recv_sizes_1,
+                axis_name=axis_name,
+            )
+            normed = _run_local_compute(recv_buf, group_sizes, valid_count, tier_cap)
+            combine_res = lax.ragged_all_to_all(
+                normed,
+                jnp.empty((n_routes, *normed.shape[1:]), dtype=x_shard.dtype),
+                input_offsets_2,
+                recv_sizes_1,
+                output_offsets_2,
+                send_sizes_1,
+                axis_name=axis_name,
+            )
+            if has_shared:
+                assert (
+                    x_full is not None
+                    and shared_up_w is not None
+                    and shared_down_w is not None
+                )
+                return combine_res, _shared_expert_partial(
+                    x_full, shared_up_w, shared_down_w
+                )
+            return combine_res
+
+        tiers = _select_recv_capacity_tiers(
+            full_recv_capacity, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+        )
+        if len(tiers) == 1:
+            tier_res = run_tier(tier_cap=tiers[0])
+        else:
+            recv_by_rank = all_counts.reshape((ep_size, ep_size, e_local)).sum(
+                axis=(0, 2), dtype=jnp.int32
+            )
+            max_recv = jnp.max(recv_by_rank)
+            branch_idx = _select_tier_branch_idx(max_recv, tiers)
+            tier_res = lax.switch(
+                branch_idx,
+                [functools.partial(run_tier, tier_cap=c) for c in tiers],
+                None,
+            )
+        if has_shared:
+            assert isinstance(tier_res, tuple)
+            combine_out, shared_partial = tier_res
+        else:
+            assert not isinstance(tier_res, tuple)
+            combine_out = tier_res
+            shared_partial = None
+
+        out_shard = _reduce_combine_outputs(
+            combine_out,
+            inv_perm,
+            valid_2d,
+            topk_weights,
+            t_shard=t_shard,
+            topk=topk,
+            hidden_size=hidden_size,
+            topk_weights_float32=topk_weights_float32,
+            out_dtype=x_shard.dtype,
+            fuse_combine_reduce=use_fused_combine,
+        )
     if use_dp_interleave:
         assert dp_groups is not None
         out_shard = _dp_all_to_all(out_shard, axis_name=axis_name, dp_groups=dp_groups)
@@ -1973,6 +2440,8 @@ def ergo_ep_all_to_all(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
+    expert_split2: bool | None = None,
+    expert_split2_min_t_shard: int | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -1987,28 +2456,30 @@ def ergo_ep_all_to_all(
         raise ValueError(
             "x_full, shared_up_w, and shared_down_w must all be provided together"
         )
-    common_kw = dict(
-        ep_size=ep_size,
-        num_experts=num_experts,
-        topk=topk,
-        activation=activation,
-        expert_to_slot=expert_to_slot,
-        rhs_quant_dtype=rhs_quant_dtype,
-        topk_weights_float32=topk_weights_float32,
-        expert_output_norm_eps=expert_output_norm_eps,
-        axis_name=axis_name,
-        num_slots=num_slots,
-        dp_groups=dp_groups,
-        dp_interleave=dp_interleave,
-        dp_interleave_min_t_shard=dp_interleave_min_t_shard,
-        fuse_combine_reduce=fuse_combine_reduce,
-        gmm_mid_tiling=gmm_mid_tiling,
-        gmm_scale_buf3=gmm_scale_buf3,
-        fuse_gmm_relu2=fuse_gmm_relu2,
-        fuse_output_norm=fuse_output_norm,
-        fuse_dispatch_gather=fuse_dispatch_gather,
-        fuse_retile_prefix=fuse_retile_prefix,
-    )
+    common_kw: _LocalA2AKw = {
+        "ep_size": ep_size,
+        "num_experts": num_experts,
+        "topk": topk,
+        "activation": activation,
+        "expert_to_slot": expert_to_slot,
+        "rhs_quant_dtype": rhs_quant_dtype,
+        "topk_weights_float32": topk_weights_float32,
+        "expert_output_norm_eps": expert_output_norm_eps,
+        "axis_name": axis_name,
+        "num_slots": num_slots,
+        "dp_groups": dp_groups,
+        "dp_interleave": dp_interleave,
+        "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
+        "fuse_combine_reduce": fuse_combine_reduce,
+        "gmm_mid_tiling": gmm_mid_tiling,
+        "gmm_scale_buf3": gmm_scale_buf3,
+        "fuse_gmm_relu2": fuse_gmm_relu2,
+        "fuse_output_norm": fuse_output_norm,
+        "fuse_dispatch_gather": fuse_dispatch_gather,
+        "fuse_retile_prefix": fuse_retile_prefix,
+        "expert_split2": expert_split2,
+        "expert_split2_min_t_shard": expert_split2_min_t_shard,
+    }
 
     base_args: tuple[jax.Array, ...] = (
         (
@@ -2123,11 +2594,14 @@ def _build_ergo_ep_a2a_op(
     fuse_output_norm: bool = False,
     fuse_dispatch_gather: bool = False,
     fuse_retile_prefix: bool = False,
+    expert_split2: bool = False,
+    expert_split2_min_t_shard: int = _EXPERT_SPLIT2_MIN_T_SHARD,
     include_shared_expert: bool = False,
 ) -> Callable[..., Any]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
     idp_min_key = dp_interleave_min_t_shard if dp_groups is not None else 0
+    es2_min_key = expert_split2_min_t_shard if expert_split2 else 0
     key = (
         ep_size,
         num_experts,
@@ -2150,6 +2624,8 @@ def _build_ergo_ep_a2a_op(
         fuse_output_norm,
         fuse_dispatch_gather,
         fuse_retile_prefix,
+        expert_split2,
+        es2_min_key,
         include_shared_expert,
     )
     cached = _OPS.get(key)
@@ -2157,27 +2633,29 @@ def _build_ergo_ep_a2a_op(
         return cached
 
     name = ERGO_EP_A2A_OP_NAME if not _OPS else f"{ERGO_EP_A2A_OP_NAME}_{len(_OPS)}"
-    kw = dict(
-        mesh=mesh,
-        ep_size=ep_size,
-        num_experts=num_experts,
-        topk=topk,
-        activation=activation,
-        expert_to_slot=expert_to_slot,
-        rhs_quant_dtype=rhs_quant_dtype,
-        topk_weights_float32=topk_weights_float32,
-        expert_output_norm_eps=expert_output_norm_eps,
-        num_slots=effective_slots,
-        dp_groups=dp_groups,
-        dp_interleave_min_t_shard=dp_interleave_min_t_shard,
-        fuse_combine_reduce=fuse_combine_reduce,
-        gmm_mid_tiling=gmm_mid_tiling,
-        gmm_scale_buf3=gmm_scale_buf3,
-        fuse_gmm_relu2=fuse_gmm_relu2,
-        fuse_output_norm=fuse_output_norm,
-        fuse_dispatch_gather=fuse_dispatch_gather,
-        fuse_retile_prefix=fuse_retile_prefix,
-    )
+    kw: _A2AKw = {
+        "mesh": mesh,
+        "ep_size": ep_size,
+        "num_experts": num_experts,
+        "topk": topk,
+        "activation": activation,
+        "expert_to_slot": expert_to_slot,
+        "rhs_quant_dtype": rhs_quant_dtype,
+        "topk_weights_float32": topk_weights_float32,
+        "expert_output_norm_eps": expert_output_norm_eps,
+        "num_slots": effective_slots,
+        "dp_groups": dp_groups,
+        "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
+        "fuse_combine_reduce": fuse_combine_reduce,
+        "gmm_mid_tiling": gmm_mid_tiling,
+        "gmm_scale_buf3": gmm_scale_buf3,
+        "fuse_gmm_relu2": fuse_gmm_relu2,
+        "fuse_output_norm": fuse_output_norm,
+        "fuse_dispatch_gather": fuse_dispatch_gather,
+        "fuse_retile_prefix": fuse_retile_prefix,
+        "expert_split2": expert_split2,
+        "expert_split2_min_t_shard": expert_split2_min_t_shard,
+    }
 
     def run_bf16(
         x_shard: jax.Array,
@@ -2503,6 +2981,8 @@ def prebuild_ergo_ep_all_to_all(
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
     fuse_retile_prefix: bool | None = None,
+    expert_split2: bool | None = None,
+    expert_split2_min_t_shard: int | None = None,
     include_shared_expert: bool = False,
 ) -> tuple[Callable[..., Any], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
@@ -2566,6 +3046,16 @@ def prebuild_ergo_ep_all_to_all(
         if fuse_retile_prefix is None
         else fuse_retile_prefix
     )
+    use_es2 = (
+        bool(envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2)
+        if expert_split2 is None
+        else bool(expert_split2)
+    )
+    es2_min_t = (
+        _EXPERT_SPLIT2_MIN_T_SHARD
+        if expert_split2_min_t_shard is None
+        else int(expert_split2_min_t_shard)
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -2589,6 +3079,8 @@ def prebuild_ergo_ep_all_to_all(
         fuse_output_norm=use_fused_norm,
         fuse_dispatch_gather=use_fused_dispatch,
         fuse_retile_prefix=use_fused_retile,
+        expert_split2=use_es2,
+        expert_split2_min_t_shard=es2_min_t,
         include_shared_expert=include_shared_expert,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
@@ -2596,7 +3088,8 @@ def prebuild_ergo_ep_all_to_all(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
-        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | overlap_shared=%s",
+        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | es2=%s (min_t=%d)"
+        " | overlap_shared=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -2613,6 +3106,8 @@ def prebuild_ergo_ep_all_to_all(
         use_fused_norm,
         use_fused_dispatch,
         use_fused_retile,
+        use_es2,
+        es2_min_t,
         include_shared_expert,
     )
     return op, rank_buf

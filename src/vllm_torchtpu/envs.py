@@ -233,6 +233,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
     VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
     VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
+    VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
@@ -1495,6 +1496,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiered all-to-all branches while keeping TP reduce-scatter after switch.
     "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT": env_bool(
         "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", default=False
+    ),
+    # Split Ergo EP local slots into two balanced expert subsets inside a single
+    # tiered branch for large buckets (t_shard >= 64) so XLA LHS overlaps
+    # dispatch/combine collectives with TensorCore MoE compute at 1x weight reads.
+    "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2": env_bool(
+        "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

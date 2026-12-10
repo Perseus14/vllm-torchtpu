@@ -2877,13 +2877,341 @@ def test_call_ep_a2a_op_shared_inputs_wiring(monkeypatch, quantization, use_slot
         )
 
 
-if __name__ == "__main__":
-    ep_arg = int(sys.argv[1])
-    n_exp_arg = int(sys.argv[2])
-    t_arg = int(sys.argv[3])
-    k_arg = int(sys.argv[4])
-    order_arg = (
-        None if sys.argv[5] == "none" else tuple(map(int, sys.argv[5].split(",")))
+def test_expert_split2_env_default_off_and_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_EXPERT_SPLIT2`` is default-off and compile-hashed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2 is False
+    assert "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_EXPERT_SPLIT2"]
+        is False
     )
-    mxfp4_arg = bool(int(sys.argv[6]))
-    _run_jax_shard_map_case(ep_arg, n_exp_arg, t_arg, k_arg, order_arg, mxfp4_arg)
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", "1")
+    assert envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2 is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_EXPERT_SPLIT2"]
+        is True
+    )
+
+
+def test_prebuild_ergo_ep_all_to_all_keys_expert_split2_flag(monkeypatch):
+    """``prebuild_ergo_ep_all_to_all`` reads env default and keys es2 flag."""
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+    built_ops: list[tuple[str, object]] = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del mesh, input_partition_specs, output_partition_specs
+        built_ops.append((name, fn))
+
+        class _FakeOp:
+            def register_fake(self, _fake_fn):
+                return None
+
+        return _FakeOp()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    kw = dict(
+        num_experts=16,
+        topk=4,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=None,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+        has_scales=False,
+        device=torch.device("cpu"),
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", False)
+    built_off = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    built_off_again = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_off is not None and built_off_again is not None
+    assert built_off[0] is built_off_again[0]
+    assert len(built_ops) == 1
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", True)
+    built_on = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_on is not None
+    assert built_on[0] is not built_off[0]
+    assert len(built_ops) == 2
+
+
+def test_expert_split2_export_splits_only_above_min_t_shard(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_EXPERT_SPLIT2=1`` splits only when ``t_shard>=64 & e>=2``."""
+    ep_size, num_experts, topk, hidden, inter = 32, 256, 8, 8192, 4096
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", "1")
+
+    def _trace(t_shard: int, *, num_slots: int, with_shared: bool):
+        e_local = num_slots // ep_size
+        seen_r2a: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+        def _rec_r2a(x, out, *a, **kw):
+            del a, kw
+            seen_r2a.append((x.shape, out.shape))
+            return out + x[:1].sum().astype(out.dtype) * 0
+
+        def _rec_gmm(lhs, rhs, *a, **kw):
+            del a, kw
+            return jnp.zeros((lhs.shape[0], rhs.shape[-1]), dtype=lhs.dtype) + (
+                lhs[:, :1].astype(lhs.dtype) * 0
+            )
+
+        def _body(x, w1, w2, w1s, w2s, tw, ti, eos, rk, xf=None, shu=None, shd=None):
+            return a2a_ops.ergo_ep_all_to_all_local(
+                x,
+                w1,
+                w2,
+                w1s,
+                w2s,
+                tw,
+                ti,
+                eos,
+                rk,
+                ep_size=ep_size,
+                num_experts=num_experts,
+                num_slots=num_slots,
+                topk=topk,
+                activation="relu2_no_mul",
+                expert_to_slot=tuple(range(num_experts)),
+                rhs_quant_dtype=jnp.float4_e2m1fn,
+                topk_weights_float32=True,
+                expert_output_norm_eps=1e-6,
+                x_full=xf,
+                shared_up_w=shu,
+                shared_down_w=shd,
+            )
+
+        base_args = [
+            jax.ShapeDtypeStruct((t_shard, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_local, hidden, inter), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, inter, hidden), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, hidden // 32, 1, inter), jnp.float32),
+            jax.ShapeDtypeStruct((e_local, inter // 32, 1, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.int32),
+            jax.ShapeDtypeStruct((e_local, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((1, 1), jnp.int32),
+        ]
+        if with_shared:
+            base_args.extend(
+                [
+                    jax.ShapeDtypeStruct((t_shard * 2, hidden), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((hidden, 512), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((512, hidden), jnp.bfloat16),
+                ]
+            )
+        with (
+            patch.object(jax.lax, "ragged_all_to_all", _rec_r2a),
+            patch.object(fused_moe_gmm, "gmm_wrapper", _rec_gmm),
+        ):
+            exp = jax.export.export(jax.jit(_body), platforms=["tpu"])(*base_args)
+        payload_r2a = [s for s in seen_r2a if len(s[0]) == 3]
+        return exp.mlir_module(), payload_r2a
+
+    # t_shard=32 < 64 stays single-batch: 4 tiers * 2 r2a = 8.
+    mlir_32, r2a_32 = _trace(32, num_slots=288, with_shared=False)
+    assert "stablehlo.case" in mlir_32
+    assert len(r2a_32) == 8
+
+    # t_shard=64 >= 64 with e_local=9 (e0=5, e1=4): caps 512,1024,4096,8192,10240.
+    mlir_64, r2a_64 = _trace(64, num_slots=288, with_shared=True)
+    assert "stablehlo.case" in mlir_64
+    assert len(r2a_64) == 20
+    disp_64 = [r2a_64[4 * t + j][1][0] for t in range(5) for j in (0, 1)]
+    assert disp_64 == [512, 512, 1024, 1024, 4096, 4096, 8192, 8192, 10240, 8192]
+
+    # e_local=1 stays single-batch even at t_shard=64 (full_cap=2048 -> 2 r2a).
+    _, r2a_e1 = _trace(64, num_slots=32, with_shared=False)
+    assert len(r2a_e1) == 2
+
+
+def _run_es2_shard_map_parity(mode: str) -> None:
+    ep, num_experts, num_slots, t_shard, topk = 4, 16, 36, 8, 4
+    devices = jax.devices("cpu")
+    if len(devices) < ep:
+        flags = [
+            f
+            for f in os.environ.get("XLA_FLAGS", "").split()
+            if not f.startswith(_DEVICE_COUNT_FLAG)
+        ]
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+        py_paths = [repo_root, os.path.join(repo_root, "src")]
+        if existing_pp := os.environ.get("PYTHONPATH"):
+            py_paths.append(existing_pp)
+        env = dict(
+            os.environ,
+            JAX_PLATFORMS="cpu",
+            PYTHONPATH=os.pathsep.join(py_paths),
+            XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={ep}"]),
+            VLLM_TPU_ERGO_EP_DP_INTERLEAVE="1",
+            VLLM_TPU_ERGO_EP_EXPERT_SPLIT2="1",
+        )
+        proc = subprocess.run(
+            [sys.executable, __file__, "es2_parity", mode],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+        return
+
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    e_local = num_slots // ep
+    hidden, inter, sh_inter = 256, 128, 64
+    has_shared = mode == "with_shared"
+    rng = torch.Generator().manual_seed(960 + sum(map(ord, mode)))
+    x_all = (torch.randn(ep, t_shard, hidden, generator=rng) / 2).bfloat16()
+    scores = torch.rand(ep, t_shard, num_experts, generator=rng)
+    topk_vals, topk_ids = torch.topk(scores, topk, dim=-1)
+    topk_weights = torch.softmax(topk_vals, dim=-1).bfloat16().float()
+    if mode == "empty_e1":
+        # Route every token strictly into E0 slots (local_slot 0 on each rank).
+        topk_ids = (
+            torch.arange(topk, dtype=torch.int32).repeat(ep, t_shard, 1) * e_local
+        )
+    elif mode == "empty_e0":
+        # Route every token strictly into E1 slots (local_slot 1 on each rank).
+        topk_ids = (
+            torch.arange(topk, dtype=torch.int32).repeat(ep, t_shard, 1) * e_local + 1
+        )
+    else:
+        topk_ids[0, :3] = -1
+        topk_weights[0, :3] = 0.0
+        topk_ids[3, :] = -1
+        topk_weights[3, :] = 0.0
+
+    w1_t = (torch.randn(ep * e_local, hidden, inter, generator=rng) / 8).bfloat16()
+    w2_t = (torch.randn(ep * e_local, inter, hidden, generator=rng) / 8).bfloat16()
+    eos_t = (1.0 + 0.1 * torch.randn(ep * e_local, hidden, generator=rng)).float()
+
+    # Build 2-copy slot map covering both E0/E1 and multiple local slots.
+    if mode in ("empty_e0", "empty_e1"):
+        c0 = [i * e_local + (1 if mode == "empty_e0" else 0) for i in range(4)] * 4
+        c1 = list(c0)
+    else:
+        c0 = list(range(num_experts))
+        c1 = [(i * 7 + 3) % num_slots for i in range(num_experts)]
+    sm_arr = torch.tensor([[c0, c1]] * ep, dtype=torch.int32)
+
+    mesh = Mesh(np.array(devices[:ep]), (a2a_ops.EP_AXIS_NAME,))
+    sharding = NamedSharding(mesh, P(a2a_ops.EP_AXIS_NAME))
+
+    def to_sh(t: torch.Tensor, dt):
+        arr = jnp.asarray(
+            t.float().numpy() if t.dtype == torch.bfloat16 else t.numpy(), dtype=dt
+        )
+        return jax.device_put(arr, sharding)
+
+    peers = a2a_ops.build_dp_peer_groups(ep, 2, None)
+    args = [
+        to_sh(x_all.reshape(ep * t_shard, hidden), jnp.bfloat16),
+        to_sh(w1_t, jnp.bfloat16),
+        to_sh(w2_t, jnp.bfloat16),
+        None,
+        None,
+        to_sh(topk_weights.reshape(ep * t_shard, topk), jnp.float32),
+        to_sh(topk_ids.reshape(ep * t_shard, topk), jnp.int32),
+        to_sh(eos_t, jnp.float32),
+        jax.device_put(jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1), sharding),
+    ]
+    sm_j = to_sh(sm_arr, jnp.int32)
+    shared_kw: dict[str, jax.Array | None] = {
+        "x_full": None,
+        "shared_up_w": None,
+        "shared_down_w": None,
+    }
+    if has_shared:
+        x_full_t = (torch.randn(ep, t_shard * 2, hidden, generator=rng) / 2).bfloat16()
+        sh_up_t = (torch.randn(ep, hidden, sh_inter, generator=rng) / 4).bfloat16()
+        sh_dn_t = (torch.randn(ep, sh_inter, hidden, generator=rng) / 4).bfloat16()
+        shared_kw = {
+            "x_full": to_sh(x_full_t.reshape(ep * t_shard * 2, hidden), jnp.bfloat16),
+            "shared_up_w": to_sh(sh_up_t.reshape(ep * hidden, sh_inter), jnp.bfloat16),
+            "shared_down_w": to_sh(
+                sh_dn_t.reshape(ep * sh_inter, hidden), jnp.bfloat16
+            ),
+        }
+
+    orig_tiers = a2a_ops._RECV_CAPACITY_TIERS
+    a2a_ops._RECV_CAPACITY_TIERS = (32, 64)
+    try:
+        with (
+            patch.object(jax.lax, "ragged_all_to_all", _semantic_ragged_all_to_all),
+            patch.object(fused_moe_gmm, "gmm_wrapper", _semantic_gmm_wrapper),
+        ):
+            call = jax.jit(
+                lambda es2, *a: a2a_ops.ergo_ep_all_to_all(
+                    *a,
+                    mesh=mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    num_slots=num_slots,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=tuple(range(num_experts)),
+                    rhs_quant_dtype=None,
+                    topk_weights_float32=False,
+                    expert_output_norm_eps=1e-6,
+                    slot_map_override=sm_j,
+                    dp_groups=peers,
+                    dp_interleave_min_t_shard=2,
+                    fuse_combine_reduce=True,
+                    fuse_output_norm=True,
+                    fuse_dispatch_gather=True,
+                    fuse_retile_prefix=True,
+                    expert_split2=es2,
+                    expert_split2_min_t_shard=4,
+                    **shared_kw,
+                ),
+                static_argnums=(0,),
+            )
+            res_on = call(None, *args)
+            res_off = call(False, *args)
+    finally:
+        a2a_ops._RECV_CAPACITY_TIERS = orig_tiers
+
+    if has_shared:
+        routed_on, shared_on = res_on
+        routed_off, shared_off = res_off
+        np.testing.assert_array_equal(
+            np.asarray(jax.device_get(shared_on), dtype=np.float32),
+            np.asarray(jax.device_get(shared_off), dtype=np.float32),
+        )
+    else:
+        routed_on, routed_off = res_on, res_off
+
+    routed_on_np = np.asarray(jax.device_get(routed_on), dtype=np.float32)
+    routed_off_np = np.asarray(jax.device_get(routed_off), dtype=np.float32)
+    np.testing.assert_array_equal(routed_on_np, routed_off_np)
+    assert np.all(np.isfinite(routed_on_np))
+    if mode == "routed":
+        assert np.all(routed_on_np.reshape(ep, t_shard, hidden)[3] == 0.0)
+
+
+@pytest.mark.parametrize("mode", ["routed", "with_shared", "empty_e1", "empty_e0"])
+def test_jax_shard_map_expert_split2_parity(mode: str):
+    """``ES2`` matches single-batch bit-for-bit with 4 fusions + 2-copy slot_map."""
+    _run_es2_shard_map_parity(mode)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "es2_parity":
+        _run_es2_shard_map_parity(sys.argv[2])
+    else:
+        ep_arg = int(sys.argv[1])
+        n_exp_arg = int(sys.argv[2])
+        t_arg = int(sys.argv[3])
+        k_arg = int(sys.argv[4])
+        order_arg = (
+            None if sys.argv[5] == "none" else tuple(map(int, sys.argv[5].split(",")))
+        )
+        mxfp4_arg = bool(int(sys.argv[6]))
+        _run_jax_shard_map_case(ep_arg, n_exp_arg, t_arg, k_arg, order_arg, mxfp4_arg)
