@@ -923,3 +923,91 @@ def test_ergo_dspark_draft_at_8_verify_first_k_matches_full_block(
     assert conf_k.shape == (1, verify_k)
     assert torch.equal(drafts_k, drafts_8[:, :verify_k])
     assert torch.equal(conf_k, conf_8[:, :verify_k])
+
+
+@torch.inference_mode()
+def test_ergo_aux_states_bf16_flag_sp_and_non_sp_dspark_parity(dist_ctx, monkeypatch):
+    """VLLM_TPU_ERGO_AUX_STATES_BF16 casts before SP gather, guarantees
+    contiguous outputs, matches default DSpark projections, and stays compile-hashed.
+    """
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+    from vllm_torchtpu.models.ergo import model as ergo_model
+    from vllm_torchtpu.models.vllm.qwen3_dspark import TPUQwen3DSparkForCausalLM
+
+    assert envs.VLLM_TPU_ERGO_AUX_STATES_BF16 is False
+    assert "VLLM_TPU_ERGO_AUX_STATES_BF16" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    # 1) _all_gather_aux_states: casts before cat/AG and returns contiguous tensors.
+    seen_ag_dtypes: list[torch.dtype] = []
+
+    def fake_ag(shard: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        seen_ag_dtypes.append(shard.dtype)
+        return torch.cat([shard, shard + 0.5], dim=0)[:num_tokens]
+
+    monkeypatch.setattr(dense_sequence_parallel, "all_gather_tokens", fake_ag)
+    s0 = torch.randn(4, 16, dtype=torch.float32)
+    s1 = torch.randn(4, 16, dtype=torch.float32)
+
+    out_f32_multi = ergo_model._all_gather_aux_states([s0, s1], 8, out_dtype=None)
+    assert [t.dtype for t in out_f32_multi] == [torch.float32, torch.float32]
+    assert not out_f32_multi[0].is_contiguous()
+
+    seen_ag_dtypes.clear()
+    out_bf16_single = ergo_model._all_gather_aux_states(
+        [s0], 8, out_dtype=torch.bfloat16
+    )
+    out_bf16_multi = ergo_model._all_gather_aux_states(
+        [s0, s1], 8, out_dtype=torch.bfloat16
+    )
+    assert seen_ag_dtypes == [torch.bfloat16, torch.bfloat16]
+    assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in out_bf16_single)
+    assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in out_bf16_multi)
+
+    # 2) Non-SP ErgoForCausalLM + TPUQwen3DSparkForCausalLM parity vs float32 path.
+    monkeypatch.setattr(ergo_model, "Attention", _EagerAttention)
+    monkeypatch.setattr(qwen3_dflash, "Attention", _EagerAttention)
+    target_hf = _target_hf_config(full_size=False)
+    draft_hf = _draft_hf_config(full_size=False)
+    vllm_cfg = _make_vllm_config(target_hf, draft_hf)
+    with (
+        set_current_vllm_config(vllm_cfg),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.inference_mode(False),
+    ):
+        target = ergo_model.ErgoForCausalLM(vllm_config=vllm_cfg)
+        draft = TPUQwen3DSparkForCausalLM(vllm_config=vllm_cfg)
+    for param in target.parameters():
+        if param.dtype.is_floating_point:
+            param.data.normal_(std=0.02)
+    draft.load_weights(_tiny_draft_weights(draft_hf))
+    for mod in (target, draft):
+        for child in mod.modules():
+            qm = getattr(child, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(child)
+    monkeypatch.setattr(qwen3_dflash.current_platform, "is_cpu", lambda: False)
+    draft.process_weights_after_loading()
+    target_layers = tuple(i + 1 for i in draft_hf.dflash_config["target_layer_ids"])
+    target.set_aux_hidden_state_layers(target_layers)
+
+    input_ids = torch.tensor([1, 4, 7, 12], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+
+    assert target.aux_hidden_state_dtype == torch.float32
+    out_off, aux_off = target(input_ids, positions)
+    assert all(t.dtype == torch.float32 for t in aux_off)
+    comb_off = draft.combine_hidden_states(torch.cat(aux_off, dim=-1))
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_AUX_STATES_BF16", True)
+    assert target.aux_hidden_state_dtype == torch.bfloat16
+    out_on, aux_on = target(input_ids, positions)
+    torch.testing.assert_close(out_on, out_off, rtol=0, atol=0)
+    assert len(aux_on) == len(aux_off)
+    assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in aux_on)
+    comb_on = draft.combine_hidden_states(torch.cat(aux_on, dim=-1))
+    torch.testing.assert_close(comb_on, comb_off, rtol=0, atol=0)

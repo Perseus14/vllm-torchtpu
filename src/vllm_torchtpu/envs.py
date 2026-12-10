@@ -1491,6 +1491,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).
     "VLLM_TPU_ERGO_EP_PLACEMENT_PATH": env_str("VLLM_TPU_ERGO_EP_PLACEMENT_PATH", ""),
+    # Cast Ergo auxiliary hidden states for DSpark/DFlash to model dtype (bfloat16)
+    # before sequence-parallel all-gather and return contiguous views (off: float32).
+    "VLLM_TPU_ERGO_AUX_STATES_BF16": env_bool(
+        "VLLM_TPU_ERGO_AUX_STATES_BF16", default=False
+    ),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }
 

@@ -1222,7 +1222,13 @@ class DFlashProposer:
         # matching what the runner hands the real update.
         target_hidden = self.vllm_config.model_config.get_hidden_size()
         assert self.draft_model is not None
-        dtype = self.draft_model.model.embed_tokens.weight.dtype
+        target_model = getattr(runner, "model", None)
+        aux_dtype = getattr(target_model, "aux_hidden_state_dtype", None)
+        dtype = (
+            aux_dtype
+            if isinstance(aux_dtype, torch.dtype)
+            else self.draft_model.model.embed_tokens.weight.dtype
+        )
         dummy_hidden = [
             torch.zeros((num_tokens, target_hidden), dtype=dtype, device=runner.device)
             for _ in self._target_layer_ids

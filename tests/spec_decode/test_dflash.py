@@ -1513,3 +1513,29 @@ def test_fuse_ctx_kv_gating_and_routing(monkeypatch):
 
     calls, _ = _run([16, 16])
     assert calls == ["kv_unfused", "prep", "fwd_unfused", "prep", "fwd_unfused"]
+
+
+def test_dummy_kv_update_follows_target_aux_hidden_state_dtype():
+    """Target models exposing aux_hidden_state_dtype govern dummy KV buffer dtype
+    even when shared embed_tokens stay FP32; non-dtype attributes fall back safely.
+    """
+    proposer = _make_proposer(draft_tp=1)
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=torch.empty(1, 1, dtype=torch.float32))
+        )
+    )
+
+    # MagicMock runner (default in _make_proposer) has non-dtype attr -> FP32 fallback.
+    hidden_fallback, _ = proposer._dummy_kv_update_inputs(
+        num_tokens=8, num_reqs=4, num_blocks=2
+    )
+    assert all(t.dtype == torch.float32 for t in hidden_fallback)
+
+    # Explicit aux_hidden_state_dtype=bfloat16 overrides FP32 shared embed_tokens.
+    proposer.runner.model = SimpleNamespace(aux_hidden_state_dtype=torch.bfloat16)
+    hidden_bf16, _ = proposer._dummy_kv_update_inputs(
+        num_tokens=16, num_reqs=4, num_blocks=2
+    )
+    assert all(t.dtype == torch.bfloat16 for t in hidden_bf16)

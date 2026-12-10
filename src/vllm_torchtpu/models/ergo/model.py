@@ -59,6 +59,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
@@ -243,17 +244,25 @@ class ErgoDecoderLayer(nn.Module):
 def _all_gather_aux_states(
     aux_hidden_states: list[torch.Tensor],
     num_tokens: int | torch.SymInt,
+    out_dtype: torch.dtype | None = None,
 ) -> list[torch.Tensor]:
     if not aux_hidden_states:
         return []
-    if len(aux_hidden_states) == 1:
-        return [
-            dense_sequence_parallel.all_gather_tokens(aux_hidden_states[0], num_tokens)
-        ]
-    hidden_size = aux_hidden_states[0].shape[-1]
-    packed = torch.cat(aux_hidden_states, dim=-1)
+    casted = (
+        [state.to(out_dtype) for state in aux_hidden_states]
+        if out_dtype is not None
+        else aux_hidden_states
+    )
+    if len(casted) == 1:
+        gathered_one = dense_sequence_parallel.all_gather_tokens(casted[0], num_tokens)
+        return [gathered_one.contiguous() if out_dtype is not None else gathered_one]
+    hidden_size = casted[0].shape[-1]
+    packed = torch.cat(casted, dim=-1)
     gathered = dense_sequence_parallel.all_gather_tokens(packed, num_tokens)
-    return list(gathered.split(hidden_size, dim=-1))
+    chunks = gathered.split(hidden_size, dim=-1)
+    if out_dtype is not None:
+        return [chunk.contiguous() for chunk in chunks]
+    return list(chunks)
 
 
 @support_torch_compile
@@ -285,6 +294,11 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+    @property
+    def aux_hidden_state_dtype(self) -> torch.dtype:
+        """Dtype of returned auxiliary hidden states."""
+        return self.dtype if envs.VLLM_TPU_ERGO_AUX_STATES_BF16 else self.residual_dtype
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -324,9 +338,16 @@ class ErgoModel(nn.Module):
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_states.append(x)
         out = self.norm(x, out_dtype=self.dtype)
+        aux_out_dtype = self.dtype if envs.VLLM_TPU_ERGO_AUX_STATES_BF16 else None
         if sp:
             out = dense_sequence_parallel.all_gather_tokens(out, num_tokens)
-            aux_hidden_states = _all_gather_aux_states(aux_hidden_states, num_tokens)
+            aux_hidden_states = _all_gather_aux_states(
+                aux_hidden_states, num_tokens, out_dtype=aux_out_dtype
+            )
+        elif aux_out_dtype is not None and aux_hidden_states:
+            aux_hidden_states = [
+                state.to(aux_out_dtype).contiguous() for state in aux_hidden_states
+            ]
         if self.aux_hidden_state_layers:
             return out, aux_hidden_states
         return out
@@ -432,6 +453,11 @@ class ErgoForCausalLM(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    @property
+    def aux_hidden_state_dtype(self) -> torch.dtype:
+        """Dtype of returned auxiliary hidden states for DSpark KV warmup."""
+        return self.model.aux_hidden_state_dtype
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         """Tag layers whose post-layer state feeds an eagle/DSpark draft."""
