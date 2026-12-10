@@ -1084,13 +1084,15 @@ def test_jax_shard_map_replica_parity(use_mxfp4: bool):
 def test_jax_shard_map_dp_interleave_parity(use_mxfp4: bool, mode: str):
     """CPU ``shard_map`` parity for DP interleave alone and with v2 replicas."""
     _run_jax_shard_map_slot_map_case(
-        use_mxfp4, mode=mode, dp_interleave=True, t_shard=12
+        use_mxfp4, mode=mode, dp_interleave=True, t_shard=36
     )
 
 
-@pytest.mark.parametrize("t_shard", [8, 10], ids=["t8_verify", "t10_unaligned"])
+@pytest.mark.parametrize(
+    "t_shard", [16, 32, 34], ids=["t16_ver128", "t32_ver256", "t34_unaligned"]
+)
 def test_jax_shard_map_dp_interleave_guards(t_shard: int):
-    """``t_shard <= 8`` and ``t_shard % dp_size != 0`` skip DP interleave."""
+    """``t_shard <= 32`` and ``t_shard % dp_size != 0`` skip DP interleave."""
     _run_jax_shard_map_slot_map_case(
         False, mode="v1", dp_interleave=True, t_shard=t_shard
     )
@@ -1102,9 +1104,129 @@ def test_jax_shard_map_stack2_all_flags_on_parity():
         True,
         mode="v2_replica",
         dp_interleave=True,
-        t_shard=12,
+        t_shard=36,
         fuse_combine_reduce=True,
     )
+
+
+def test_dp_interleave_bf16_id_roundtrip_and_fallback():
+    """Verifies exact ``-1..255`` BF16 packed round-trip and ``>256`` s32 fallback."""
+    devices = jax.devices("cpu")
+    if len(devices) < 4:
+        # Execute inside the multi-device helper path via subprocess so 4 peers run.
+        flags = [
+            f
+            for f in os.environ.get("XLA_FLAGS", "").split()
+            if not f.startswith("--xla_force_host_platform_device_count")
+        ]
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+        py_paths = [repo_root, os.path.join(repo_root, "src")]
+        if existing_pp := os.environ.get("PYTHONPATH"):
+            py_paths.append(existing_pp)
+        env = dict(
+            os.environ,
+            JAX_PLATFORMS="cpu",
+            PYTHONPATH=os.pathsep.join(py_paths),
+            XLA_FLAGS=" ".join([*flags, "--xla_force_host_platform_device_count=4"]),
+        )
+        proc = subprocess.run(
+            [sys.executable, __file__, "0", "bf16_pack_roundtrip"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+        return
+    _run_bf16_pack_roundtrip_check()
+
+
+def _run_bf16_pack_roundtrip_check() -> None:
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    ep, t_shard, topk, hidden = 4, 36, 8, 16
+    devices = jax.devices("cpu")[:ep]
+    mesh = Mesh(np.array(devices), (a2a_ops.EP_AXIS_NAME,))
+    sharding = NamedSharding(mesh, P(a2a_ops.EP_AXIS_NAME))
+    dp_groups = ((0, 1, 2, 3),)
+
+    ids_all = np.arange(-1, 256, dtype=np.int32)
+    flat_ids = np.resize(ids_all, ep * t_shard * topk).reshape(ep * t_shard, topk)
+    rng = np.random.default_rng(17)
+    x_np = rng.normal(0.0, 1.0, size=(ep * t_shard, hidden)).astype(np.float32)
+    w_np = rng.uniform(0.05, 0.5, size=(ep * t_shard, topk)).astype(np.float32)
+
+    x_j = jax.device_put(jnp.asarray(x_np, dtype=jnp.bfloat16), sharding)
+    w_j = jax.device_put(jnp.asarray(w_np, dtype=jnp.bfloat16), sharding)
+    i_j = jax.device_put(jnp.asarray(flat_ids, dtype=jnp.int32), sharding)
+
+    def _run_twice(num_experts: int):
+        fn = jax.jit(
+            jax.shard_map(
+                lambda x, w, i: a2a_ops._dp_interleave_inputs(
+                    x,
+                    w,
+                    i,
+                    axis_name=a2a_ops.EP_AXIS_NAME,
+                    dp_groups=dp_groups,
+                    num_experts=num_experts,
+                    topk_weights_float32=False,
+                ),
+                mesh=mesh,
+                in_specs=(P(a2a_ops.EP_AXIS_NAME),) * 3,
+                out_specs=(P(a2a_ops.EP_AXIS_NAME),) * 3,
+                check_vma=False,
+            ),
+            out_shardings=(sharding,) * 3,
+        )
+        low = fn.lower(x_j, w_j, i_j).as_text()
+        y1 = fn(x_j, w_j, i_j)
+        y2 = fn(*y1)
+        return low, y2
+
+    low_256, (xb, wb, ib) = _run_twice(256)
+    a2a_lines_256 = [ln for ln in low_256.splitlines() if "stablehlo.all_to_all" in ln]
+    assert len(a2a_lines_256) == 2
+    assert all("i32>)" not in ln for ln in a2a_lines_256)
+    np.testing.assert_array_equal(np.asarray(jax.device_get(ib)), flat_ids)
+    np.testing.assert_array_equal(
+        np.asarray(jax.device_get(xb).astype(jnp.float32)),
+        np.asarray(x_j.astype(jnp.float32)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.device_get(wb).astype(jnp.float32)),
+        np.asarray(w_j.astype(jnp.float32)),
+    )
+
+    # num_experts > 256 (e.g. 512) falls back to int32 dp_all_to_all cleanly.
+    ids_512 = np.resize(
+        np.arange(-1, 512, dtype=np.int32), ep * t_shard * topk
+    ).reshape(ep * t_shard, topk)
+    i512_j = jax.device_put(jnp.asarray(ids_512, dtype=jnp.int32), sharding)
+    low_512 = (
+        jax.jit(
+            jax.shard_map(
+                lambda x, w, i: a2a_ops._dp_interleave_inputs(
+                    x,
+                    w,
+                    i,
+                    axis_name=a2a_ops.EP_AXIS_NAME,
+                    dp_groups=dp_groups,
+                    num_experts=512,
+                    topk_weights_float32=False,
+                ),
+                mesh=mesh,
+                in_specs=(P(a2a_ops.EP_AXIS_NAME),) * 3,
+                out_specs=(P(a2a_ops.EP_AXIS_NAME),) * 3,
+                check_vma=False,
+            ),
+            out_shardings=(sharding,) * 3,
+        )
+        .lower(x_j, w_j, i512_j)
+        .as_text()
+    )
+    assert low_512.count("stablehlo.all_to_all") == 3
 
 
 def _make_v2_replica_payload(
@@ -1654,8 +1776,9 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
         assert kwargs["fuse_combine_reduce"] is True
         assert kwargs["rhs_quant_dtype"] == jnp.float4_e2m1fn
 
-    # Verify AbstractMesh("TPU7x") lowering emits DP A2A and Pallas combine kernel.
-    ep, dp, num_experts, num_slots, topk, t_shard = 4, 2, 16, 20, 2, 16
+    # Verify AbstractMesh("TPU7x") lowering: t_shard=16 (VER_128) skips DP A2A,
+    # while t_shard=64 (PRE_512) emits 3 BF16 DP A2As + Pallas combine kernel.
+    ep, dp, num_experts, num_slots, topk = 4, 2, 16, 20, 2
     hidden, inter = 256, 64
     e_local = num_slots // ep
     abstract_mesh = AbstractMesh(
@@ -1672,20 +1795,47 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
             shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
         )
 
-    abstract_args = (
-        _aval((ep * t_shard, hidden), jnp.bfloat16),
-        _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
-        _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
-        _aval((ep * e_local, hidden // 32, 1, inter), jnp.float32),
-        _aval((ep * e_local, inter // 32, 1, hidden), jnp.float32),
-        _aval((ep * t_shard, topk), jnp.bfloat16),
-        _aval((ep * t_shard, topk), jnp.int32),
-        _aval((ep * e_local, hidden), jnp.bfloat16),
-        _aval((ep, 1), jnp.int32),
-        _aval((ep, 2, num_experts), jnp.int32),
-    )
+    def _make_args(ts: int):
+        return (
+            _aval((ep * ts, hidden), jnp.bfloat16),
+            _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+            _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+            _aval((ep * e_local, hidden // 32, 1, inter), jnp.float32),
+            _aval((ep * e_local, inter // 32, 1, hidden), jnp.float32),
+            _aval((ep * ts, topk), jnp.bfloat16),
+            _aval((ep * ts, topk), jnp.int32),
+            _aval((ep * e_local, hidden), jnp.bfloat16),
+            _aval((ep, 1), jnp.int32),
+            _aval((ep, 2, num_experts), jnp.int32),
+        )
+
     expert_to_slot = tuple(range(num_experts))
     with jax.sharding.use_abstract_mesh(abstract_mesh):
+        hlo_ver128 = (
+            jax.jit(
+                lambda *a: a2a_ops.ergo_ep_all_to_all(
+                    *a[:-1],
+                    mesh=abstract_mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=expert_to_slot,
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    topk_weights_float32=False,
+                    expert_output_norm_eps=1e-6,
+                    slot_map_override=a[-1],
+                    num_slots=num_slots,
+                    dp_groups=dp_groups,
+                    dp_interleave=True,
+                    fuse_combine_reduce=True,
+                ),
+                out_shardings=NamedSharding(abstract_mesh, spec),
+            )
+            .trace(*_make_args(16))
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
         hlo_all_on = (
             jax.jit(
                 lambda *a: a2a_ops.ergo_ep_all_to_all(
@@ -1707,18 +1857,19 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
                 ),
                 out_shardings=NamedSharding(abstract_mesh, spec),
             )
-            .trace(*abstract_args)
+            .trace(*_make_args(64))
             .lower(lowering_platforms=("tpu",))
             .as_text()
         )
+        t_off = 64
         abstract_off_args = (
-            _aval((ep * t_shard, hidden), jnp.bfloat16),
+            _aval((ep * t_off, hidden), jnp.bfloat16),
             _aval((num_experts, hidden, inter), jnp.float4_e2m1fn),
             _aval((num_experts, inter, hidden), jnp.float4_e2m1fn),
             _aval((num_experts, hidden // 32, 1, inter), jnp.float32),
             _aval((num_experts, inter // 32, 1, hidden), jnp.float32),
-            _aval((ep * t_shard, topk), jnp.bfloat16),
-            _aval((ep * t_shard, topk), jnp.int32),
+            _aval((ep * t_off, topk), jnp.bfloat16),
+            _aval((ep * t_off, topk), jnp.int32),
             _aval((num_experts, hidden), jnp.bfloat16),
             _aval((ep, 1), jnp.int32),
         )
@@ -1748,17 +1899,26 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
             .as_text()
         )
 
-    assert hlo_all_on.count("stablehlo.all_to_all") == 4
+    assert "stablehlo.all_to_all" not in hlo_ver128
+    assert "_combine_reduce_kernel" in hlo_ver128
+    assert hlo_all_on.count("stablehlo.all_to_all") == 3
+    a2a_lines_on = [
+        ln for ln in hlo_all_on.splitlines() if "stablehlo.all_to_all" in ln
+    ]
+    assert all("i32>)" not in ln for ln in a2a_lines_on)
     assert "_combine_reduce_kernel" in hlo_all_on
     assert "stablehlo.all_to_all" not in hlo_all_off
     assert "_combine_reduce_kernel" not in hlo_all_off
 
 
 if __name__ == "__main__":
-    _run_jax_shard_map_slot_map_case(
-        bool(int(sys.argv[1])),
-        sys.argv[2] if len(sys.argv) > 2 else "v1",
-        dp_interleave=bool(int(sys.argv[3])) if len(sys.argv) > 3 else False,
-        t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
-        fuse_combine_reduce=bool(int(sys.argv[5])) if len(sys.argv) > 5 else False,
-    )
+    if len(sys.argv) > 2 and sys.argv[2] == "bf16_pack_roundtrip":
+        _run_bf16_pack_roundtrip_check()
+    else:
+        _run_jax_shard_map_slot_map_case(
+            bool(int(sys.argv[1])),
+            sys.argv[2] if len(sys.argv) > 2 else "v1",
+            dp_interleave=bool(int(sys.argv[3])) if len(sys.argv) > 3 else False,
+            t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
+            fuse_combine_reduce=bool(int(sys.argv[5])) if len(sys.argv) > 5 else False,
+        )

@@ -815,6 +815,74 @@ def test_prefix_threshold_tpu_export_gates_while_loop():
             assert "tensor<128x8192xbf16>" in mlir
 
 
+def test_prefix_large_m_uses_512_tile_and_matches_reference():
+    """``m >= 4096`` widens prefix ``while`` loops from 128 to 512 rows."""
+    m_rows, valid_count, cols, e_local = 4096, 513, 256, 4
+    exp_relu = jax.export.export(a2a_ops._apply_relu2_prefix, platforms=["tpu"])(
+        jax.ShapeDtypeStruct((m_rows, cols), jnp.bfloat16),
+        jax.ShapeDtypeStruct((), jnp.int32),
+    ).mlir_module()
+    exp_retile = jax.export.export(a2a_ops._retile_dispatch_prefix, platforms=["tpu"])(
+        jax.ShapeDtypeStruct((m_rows, 2, 4096), jnp.bfloat16),
+        jax.ShapeDtypeStruct((), jnp.int32),
+    ).mlir_module()
+    exp_norm = jax.export.export(
+        jax.jit(
+            lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+                r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
+            )
+        ),
+        platforms=["tpu"],
+    )(
+        jax.ShapeDtypeStruct((m_rows, 8192), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8,), jnp.int32),
+        jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+    ).mlir_module()
+    assert f"tensor<512x{cols}xbf16>" in exp_relu
+    assert "tensor<512x8192xbf16>" in exp_retile
+    assert "tensor<512x8192xbf16>" in exp_norm
+    assert "tensor<512x2x4096xbf16>" in exp_norm
+
+    rng = np.random.default_rng(4096)
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    poisoned = jnp.where(jnp.arange(m_rows)[:, None] < valid_count, raw, jnp.nan)
+    act_out = jax.jit(a2a_ops._apply_relu2_prefix)(poisoned, jnp.int32(valid_count))
+    act_ref = jnp.square(jax.nn.relu(raw.astype(jnp.float32))).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(act_out[:valid_count].astype(jnp.float32)),
+        np.asarray(act_ref[:valid_count].astype(jnp.float32)),
+    )
+
+    counts = np.array([129, 128, 128, 128], dtype=np.int32)
+    group_sizes = jnp.asarray(counts, dtype=jnp.int32)
+    scale = jnp.asarray(
+        (1.0 + 0.1 * rng.normal(size=(e_local, cols))).astype(np.float32)
+    )
+    norm_out = jax.jit(
+        lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+            r, gs, s, eps=1e-6, out_dtype=jnp.bfloat16
+        )
+    )(poisoned, group_sizes, scale)
+    ends = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    norm_ref = a2a_ops._norm_prefix_rows(
+        raw,
+        0,
+        jnp.int32(valid_count),
+        ends,
+        scale,
+        e_local,
+        eps=1e-6,
+        out_dtype=jnp.bfloat16,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(norm_out[:valid_count].astype(jnp.float32)),
+        np.asarray(norm_ref[:valid_count].astype(jnp.float32)),
+    )
+    assert np.all(np.asarray(norm_out[valid_count:1024].astype(jnp.float32)) == 0.0)
+
+
 @pytest.mark.parametrize("m_rows", [512, 1024])
 @pytest.mark.parametrize("valid_count", [0, 1, 64, 65, 128, 130])
 def test_dispatch_retile_matches_reference_at_8192(m_rows: int, valid_count: int):

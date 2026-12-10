@@ -48,6 +48,8 @@ logger = init_logger(__name__)
 ERGO_EP_A2A_OP_NAME = "pallas::ergo_ep_all_to_all"
 _PREFIX_FAST_TILE_M = 64
 _PREFIX_TILE_M = 128
+_PREFIX_LARGE_TILE_M = 512
+_PREFIX_LARGE_MIN_ROWS = 4096
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
@@ -71,7 +73,8 @@ _GATHER_CHUNK_ROWS = 1024
 # buckets (full_cap > _MID_GMM_MAX_ROWS), avoiding 1 GiB+ HBM transfers when
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
-_DP_INTERLEAVE_MIN_T_SHARD = 8
+_DP_INTERLEAVE_MIN_T_SHARD = 32
+_BF16_EXACT_MAX_EXPERTS = 256
 _COMBINE_T_CHUNK = 128
 _COMBINE_R_TILE = 1024
 _COMBINE_C_TILE_LARGE = 512
@@ -119,6 +122,56 @@ def _dp_all_to_all(
         axis_index_groups=dp_groups,
         tiled=True,
     )
+
+
+def _dp_interleave_inputs(
+    x_shard: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    axis_name: str,
+    dp_groups: tuple[tuple[int, ...], ...],
+    num_experts: int,
+    topk_weights_float32: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Interleave ``(x_shard, topk_weights, topk_ids)`` across DP peers.
+
+    When ``num_experts <= 256``, every valid id in ``[0, num_experts)`` and the
+    normalized sentinel ``-1`` are exact and finite in ``bfloat16``, avoiding
+    XLA's slow ``s32`` collective path and packing ``(topk_weights, topk_ids)``
+    into one ``bf16`` collective whenever ``topk_weights`` uses activation dtype.
+    """
+    x_shard = _dp_all_to_all(x_shard, axis_name=axis_name, dp_groups=dp_groups)
+    if num_experts <= _BF16_EXACT_MAX_EXPERTS:
+        valid_ids = (topk_ids >= 0) & (topk_ids < num_experts)
+        safe_ids = jnp.where(valid_ids, topk_ids, -1)
+        if not topk_weights_float32 and x_shard.dtype == jnp.bfloat16:
+            packed_meta = jnp.concatenate(
+                [topk_weights.astype(jnp.bfloat16), safe_ids.astype(jnp.bfloat16)],
+                axis=-1,
+            )
+            packed_meta = _dp_all_to_all(
+                packed_meta, axis_name=axis_name, dp_groups=dp_groups
+            )
+            tw_bf16, ti_bf16 = jnp.split(packed_meta, 2, axis=-1)
+            return (
+                x_shard,
+                tw_bf16.astype(topk_weights.dtype),
+                ti_bf16.astype(jnp.int32),
+            )
+        topk_weights = _dp_all_to_all(
+            topk_weights, axis_name=axis_name, dp_groups=dp_groups
+        )
+        ti_bf16 = _dp_all_to_all(
+            safe_ids.astype(jnp.bfloat16), axis_name=axis_name, dp_groups=dp_groups
+        )
+        return x_shard, topk_weights, ti_bf16.astype(jnp.int32)
+
+    topk_weights = _dp_all_to_all(
+        topk_weights, axis_name=axis_name, dp_groups=dp_groups
+    )
+    topk_ids = _dp_all_to_all(topk_ids, axis_name=axis_name, dp_groups=dp_groups)
+    return x_shard, topk_weights, topk_ids
 
 
 def _resolve_dp_world_size() -> int:
@@ -283,6 +336,12 @@ def _retile_full(recv_buf: jax.Array, *, cols: int) -> jax.Array:
     return recv_buf.reshape((recv_buf.shape[0], cols))
 
 
+def _select_large_prefix_tile_m(m: int) -> int:
+    if m >= _PREFIX_LARGE_MIN_ROWS and m % _PREFIX_LARGE_TILE_M == 0:
+        return _PREFIX_LARGE_TILE_M
+    return _PREFIX_TILE_M
+
+
 @jax.jit
 def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.Array:
     """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
@@ -290,7 +349,9 @@ def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.
         return recv_buf
     m = recv_buf.shape[0]
     cols = recv_buf.shape[1] * recv_buf.shape[2]
-    tile_m = _PREFIX_FAST_TILE_M if m <= _PREFIX_MIN_ROWS else _PREFIX_TILE_M
+    tile_m = (
+        _PREFIX_FAST_TILE_M if m <= _PREFIX_MIN_ROWS else _select_large_prefix_tile_m(m)
+    )
     if m <= _PREFIX_TILE_M or m % tile_m != 0:
         return _retile_full(recv_buf, cols=cols)
     num_tiles = (valid_count + (tile_m - 1)) // tile_m
@@ -333,9 +394,9 @@ def _relu2_single_tile(x: jax.Array, *, cols: int, tile_m: int) -> jax.Array:
 def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
     """Apply ``relu(x) ** 2`` only over the valid ``[0:valid_count)`` prefix."""
     m, cols = x.shape
-    if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
-        return _relu2_full(x)
     if m <= _PREFIX_MIN_ROWS:
+        if m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+            return _relu2_full(x)
         return lax.switch(
             _small_batch_branch_idx(valid_count),
             [
@@ -347,9 +408,12 @@ def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
             ],
             x,
         )
-    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
+    tile_m = _select_large_prefix_tile_m(m)
+    if m % tile_m != 0:
+        return _relu2_full(x)
+    num_tiles = (valid_count + (tile_m - 1)) // tile_m
     return lax.fori_loop(
-        0, num_tiles, functools.partial(_relu2_tile_step, cols=cols), x
+        0, num_tiles, functools.partial(_relu2_tile_step, cols=cols, tile_m=tile_m), x
     )
 
 
@@ -483,7 +547,8 @@ def _apply_expert_output_norm(
     split_combine = scale_hidden == cols and cols > chunk_cols and cols % 2 == 0
     valid_count = group_sizes.sum(dtype=jnp.int32)
     ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
-    if scale_hidden != cols or m <= _PREFIX_TILE_M or m % _PREFIX_TILE_M != 0:
+    tile_m = _PREFIX_TILE_M if m <= _PREFIX_MIN_ROWS else _select_large_prefix_tile_m(m)
+    if scale_hidden != cols or m <= _PREFIX_TILE_M or m % tile_m != 0:
         return _norm_full_branch(
             (None, gmm2_res, valid_count, ends, expert_output_scale),
             m=m,
@@ -529,7 +594,7 @@ def _apply_expert_output_norm(
             ],
             (dst_buf, gmm2_res, valid_count, ends, expert_output_scale),
         )
-    num_tiles = (valid_count + (_PREFIX_TILE_M - 1)) // _PREFIX_TILE_M
+    num_tiles = (valid_count + (tile_m - 1)) // tile_m
     step = functools.partial(
         _norm_tile_step,
         src=gmm2_res,
@@ -540,6 +605,7 @@ def _apply_expert_output_norm(
         scale_hidden=scale_hidden,
         eps=eps,
         out_dtype=out_dtype,
+        tile_m=tile_m,
     )
     return lax.fori_loop(0, num_tiles, step, dst_buf)
 
@@ -1078,11 +1144,15 @@ def ergo_ep_all_to_all_local(
     )
     if use_dp_interleave:
         assert dp_groups is not None
-        x_shard = _dp_all_to_all(x_shard, axis_name=axis_name, dp_groups=dp_groups)
-        topk_weights = _dp_all_to_all(
-            topk_weights, axis_name=axis_name, dp_groups=dp_groups
+        x_shard, topk_weights, topk_ids = _dp_interleave_inputs(
+            x_shard,
+            topk_weights,
+            topk_ids,
+            axis_name=axis_name,
+            dp_groups=dp_groups,
+            num_experts=num_experts,
+            topk_weights_float32=topk_weights_float32,
         )
-        topk_ids = _dp_all_to_all(topk_ids, axis_name=axis_name, dp_groups=dp_groups)
     effective_slots = num_experts if num_slots is None else num_slots
     e_local = effective_slots // ep_size
     n_routes = t_shard * topk
