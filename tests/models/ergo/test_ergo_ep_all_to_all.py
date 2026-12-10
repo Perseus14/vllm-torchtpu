@@ -843,11 +843,42 @@ def test_prefix_large_m_uses_512_tile_and_matches_reference():
     assert "tensor<512x8192xbf16>" in exp_norm
     assert "tensor<512x2x4096xbf16>" in exp_norm
 
+    exp_norm_small_tile = jax.export.export(
+        jax.jit(
+            lambda r, gs, s: a2a_ops._apply_expert_output_norm(
+                r,
+                gs,
+                s,
+                eps=1e-6,
+                out_dtype=jnp.bfloat16,
+                use_large_prefix_tile=False,
+            )
+        ),
+        platforms=["tpu"],
+    )(
+        jax.ShapeDtypeStruct((m_rows, 8192), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8,), jnp.int32),
+        jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+    ).mlir_module()
+    assert "tensor<128x8192xbf16>" in exp_norm_small_tile
+    assert "tensor<512x8192xbf16>" not in exp_norm_small_tile
+
     rng = np.random.default_rng(4096)
     raw = jnp.asarray(
         rng.normal(0.0, 1.0, size=(m_rows, cols)).astype(np.float32)
     ).astype(jnp.bfloat16)
     poisoned = jnp.where(jnp.arange(m_rows)[:, None] < valid_count, raw, jnp.nan)
+    raw_3d = raw.reshape((m_rows, 2, cols // 2))
+    poisoned_3d = jnp.where(
+        jnp.arange(m_rows)[:, None, None] < valid_count, raw_3d, jnp.nan
+    )
+    retile_out = jax.jit(a2a_ops._retile_dispatch_prefix)(
+        poisoned_3d, jnp.int32(valid_count)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(retile_out[:valid_count].astype(jnp.float32)),
+        np.asarray(raw[:valid_count].astype(jnp.float32)),
+    )
     act_out = jax.jit(a2a_ops._apply_relu2_prefix)(poisoned, jnp.int32(valid_count))
     act_ref = jnp.square(jax.nn.relu(raw.astype(jnp.float32))).astype(jnp.bfloat16)
     np.testing.assert_array_equal(

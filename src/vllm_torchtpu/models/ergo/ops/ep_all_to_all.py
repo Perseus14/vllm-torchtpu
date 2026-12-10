@@ -50,6 +50,7 @@ _PREFIX_FAST_TILE_M = 64
 _PREFIX_TILE_M = 128
 _PREFIX_LARGE_TILE_M = 512
 _PREFIX_LARGE_MIN_ROWS = 4096
+_PREFIX_LARGE_MIN_T_SHARD = 64
 # Below this capacity (e.g. T=16 where m=512), lax.switch over (64, 128, full)
 # avoids lax.fori_loop overhead while halving active tile work at c=1..16.
 _PREFIX_MIN_ROWS = 512
@@ -336,21 +337,32 @@ def _retile_full(recv_buf: jax.Array, *, cols: int) -> jax.Array:
     return recv_buf.reshape((recv_buf.shape[0], cols))
 
 
-def _select_large_prefix_tile_m(m: int) -> int:
-    if m >= _PREFIX_LARGE_MIN_ROWS and m % _PREFIX_LARGE_TILE_M == 0:
+def _select_large_prefix_tile_m(m: int, *, use_large_prefix_tile: bool = True) -> int:
+    if (
+        use_large_prefix_tile
+        and m >= _PREFIX_LARGE_MIN_ROWS
+        and m % _PREFIX_LARGE_TILE_M == 0
+    ):
         return _PREFIX_LARGE_TILE_M
     return _PREFIX_TILE_M
 
 
-@jax.jit
-def _retile_dispatch_prefix(recv_buf: jax.Array, valid_count: jax.Array) -> jax.Array:
+@functools.partial(jax.jit, static_argnames=("use_large_prefix_tile",))
+def _retile_dispatch_prefix(
+    recv_buf: jax.Array,
+    valid_count: jax.Array,
+    *,
+    use_large_prefix_tile: bool = True,
+) -> jax.Array:
     """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
     if recv_buf.ndim == 2:
         return recv_buf
     m = recv_buf.shape[0]
     cols = recv_buf.shape[1] * recv_buf.shape[2]
     tile_m = (
-        _PREFIX_FAST_TILE_M if m <= _PREFIX_MIN_ROWS else _select_large_prefix_tile_m(m)
+        _PREFIX_FAST_TILE_M
+        if m <= _PREFIX_MIN_ROWS
+        else _select_large_prefix_tile_m(m, use_large_prefix_tile=use_large_prefix_tile)
     )
     if m <= _PREFIX_TILE_M or m % tile_m != 0:
         return _retile_full(recv_buf, cols=cols)
@@ -390,8 +402,13 @@ def _relu2_single_tile(x: jax.Array, *, cols: int, tile_m: int) -> jax.Array:
     return _relu2_tile_step(jnp.int32(0), x, cols=cols, tile_m=tile_m)
 
 
-@jax.jit
-def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
+@functools.partial(jax.jit, static_argnames=("use_large_prefix_tile",))
+def _apply_relu2_prefix(
+    x: jax.Array,
+    valid_count: jax.Array,
+    *,
+    use_large_prefix_tile: bool = True,
+) -> jax.Array:
     """Apply ``relu(x) ** 2`` only over the valid ``[0:valid_count)`` prefix."""
     m, cols = x.shape
     if m <= _PREFIX_MIN_ROWS:
@@ -408,7 +425,7 @@ def _apply_relu2_prefix(x: jax.Array, valid_count: jax.Array) -> jax.Array:
             ],
             x,
         )
-    tile_m = _select_large_prefix_tile_m(m)
+    tile_m = _select_large_prefix_tile_m(m, use_large_prefix_tile=use_large_prefix_tile)
     if m % tile_m != 0:
         return _relu2_full(x)
     num_tiles = (valid_count + (tile_m - 1)) // tile_m
@@ -528,7 +545,10 @@ def _norm_full_branch(
     return out
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "out_dtype", "combine_chunk_cols"))
+@functools.partial(
+    jax.jit,
+    static_argnames=("eps", "out_dtype", "combine_chunk_cols", "use_large_prefix_tile"),
+)
 def _apply_expert_output_norm(
     gmm2_res: jax.Array,
     group_sizes: jax.Array,
@@ -537,6 +557,7 @@ def _apply_expert_output_norm(
     eps: float,
     out_dtype: jnp.dtype,
     combine_chunk_cols: int | None = None,
+    use_large_prefix_tile: bool = True,
 ) -> jax.Array:
     """Compact FP32 RMSNorm + per-expert scale over ``[0:valid_count)``."""
     e_local, scale_hidden = expert_output_scale.shape
@@ -547,7 +568,11 @@ def _apply_expert_output_norm(
     split_combine = scale_hidden == cols and cols > chunk_cols and cols % 2 == 0
     valid_count = group_sizes.sum(dtype=jnp.int32)
     ends = jnp.cumsum(group_sizes, dtype=jnp.int32) if e_local > 1 else None
-    tile_m = _PREFIX_TILE_M if m <= _PREFIX_MIN_ROWS else _select_large_prefix_tile_m(m)
+    tile_m = (
+        _PREFIX_TILE_M
+        if m <= _PREFIX_MIN_ROWS
+        else _select_large_prefix_tile_m(m, use_large_prefix_tile=use_large_prefix_tile)
+    )
     if scale_hidden != cols or m <= _PREFIX_TILE_M or m % tile_m != 0:
         return _norm_full_branch(
             (None, gmm2_res, valid_count, ends, expert_output_scale),
@@ -652,6 +677,7 @@ def _run_moe_gmm_pair(
     out_dtype: jnp.dtype,
     rhs_quant_dtype: jnp.dtype | None,
     tile_info: Any = None,
+    use_large_prefix_tile: bool = True,
 ) -> jax.Array:
     """Execute GMM1 -> prefix ReLU^2 -> GMM2 with an optional tiling policy."""
     (
@@ -677,7 +703,9 @@ def _run_moe_gmm_pair(
         rhs_quant_dtype=rhs_quant_dtype,
         **tile_kw,
     )
-    gmm1_act = _apply_relu2_prefix(gmm1_res, valid_count)
+    gmm1_act = _apply_relu2_prefix(
+        gmm1_res, valid_count, use_large_prefix_tile=use_large_prefix_tile
+    )
     return fused_moe_gmm.gmm_wrapper(
         gmm1_act,
         w2,
@@ -698,6 +726,7 @@ def _run_moe_gmm_ffn(
     recv_capacity: int,
     out_dtype: jnp.dtype,
     rhs_quant_dtype: jnp.dtype | None,
+    use_large_prefix_tile: bool = True,
 ) -> jax.Array:
     """Dispatch tiered MXFP4 tiling across small, dynamic mid-M, and large batches."""
     if rhs_quant_dtype is not None and recv_capacity <= _SMALL_GMM_MAX_ROWS:
@@ -706,10 +735,15 @@ def _run_moe_gmm_ffn(
             out_dtype=out_dtype,
             rhs_quant_dtype=rhs_quant_dtype,
             tile_info=_small_m_mx_tiling,
+            use_large_prefix_tile=use_large_prefix_tile,
         )
     if rhs_quant_dtype is not None and recv_capacity <= _MID_GMM_MAX_ROWS:
         group_sizes = operands[5]
-        branch_kw = dict(out_dtype=out_dtype, rhs_quant_dtype=rhs_quant_dtype)
+        branch_kw = dict(
+            out_dtype=out_dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            use_large_prefix_tile=use_large_prefix_tile,
+        )
         return lax.cond(
             jnp.max(group_sizes) <= _PREFIX_FAST_TILE_M,
             functools.partial(
@@ -725,6 +759,7 @@ def _run_moe_gmm_ffn(
         out_dtype=out_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=None,
+        use_large_prefix_tile=use_large_prefix_tile,
     )
 
 
@@ -1123,6 +1158,7 @@ def ergo_ep_all_to_all_local(
     num_slots: int | None = None,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
+    dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
@@ -1133,13 +1169,19 @@ def ergo_ep_all_to_all_local(
     if dp_interleave is True and dp_groups is None:
         raise ValueError("dp_interleave=True requires explicit dp_groups")
     t_shard, hidden_size = x_shard.shape
+    use_large_prefix_tile = t_shard >= _PREFIX_LARGE_MIN_T_SHARD
     dp_size = len(dp_groups[0]) if dp_groups else 0
     idp_active = bool(dp_groups) if dp_interleave is None else bool(dp_interleave)
+    min_t_shard = (
+        _DP_INTERLEAVE_MIN_T_SHARD
+        if dp_interleave_min_t_shard is None
+        else dp_interleave_min_t_shard
+    )
     use_dp_interleave = (
         idp_active
         and dp_groups is not None
         and dp_size > 1
-        and t_shard > _DP_INTERLEAVE_MIN_T_SHARD
+        and t_shard > min_t_shard
         and t_shard % dp_size == 0
     )
     if use_dp_interleave:
@@ -1240,7 +1282,9 @@ def ergo_ep_all_to_all_local(
             recv_sizes_1,
             axis_name=axis_name,
         )
-        gmm1_in = _retile_dispatch_prefix(recv_buf, valid_count)
+        gmm1_in = _retile_dispatch_prefix(
+            recv_buf, valid_count, use_large_prefix_tile=use_large_prefix_tile
+        )
         if padded_hidden_size > hidden_size:
             gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
         gmm2_res = _run_moe_gmm_ffn(
@@ -1257,6 +1301,7 @@ def ergo_ep_all_to_all_local(
             recv_capacity=tier_cap,
             out_dtype=x_shard.dtype,
             rhs_quant_dtype=rhs_quant_dtype,
+            use_large_prefix_tile=use_large_prefix_tile,
         )
         normed = _apply_expert_output_norm(
             gmm2_res,
@@ -1265,6 +1310,7 @@ def ergo_ep_all_to_all_local(
             eps=expert_output_norm_eps,
             out_dtype=x_shard.dtype,
             combine_chunk_cols=_RAGGED_A2A_CHUNK_COLS,
+            use_large_prefix_tile=use_large_prefix_tile,
         )
         return lax.ragged_all_to_all(
             normed,
@@ -1341,6 +1387,7 @@ def ergo_ep_all_to_all(
     num_slots: int | None = None,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
+    dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
@@ -1360,6 +1407,7 @@ def ergo_ep_all_to_all(
         num_slots=num_slots,
         dp_groups=dp_groups,
         dp_interleave=dp_interleave,
+        dp_interleave_min_t_shard=dp_interleave_min_t_shard,
         fuse_combine_reduce=fuse_combine_reduce,
     )
 
@@ -1439,10 +1487,12 @@ def _build_ergo_ep_a2a_op(
     num_slots: int | None = None,
     slot_map_copies: int = 1,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
+    dp_interleave_min_t_shard: int = _DP_INTERLEAVE_MIN_T_SHARD,
     fuse_combine_reduce: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
+    idp_min_key = dp_interleave_min_t_shard if dp_groups is not None else 0
     key = (
         ep_size,
         num_experts,
@@ -1457,6 +1507,7 @@ def _build_ergo_ep_a2a_op(
         use_slot_map_input,
         copies_key,
         dp_groups,
+        idp_min_key,
         fuse_combine_reduce,
     )
     cached = _OPS.get(key)
@@ -1476,6 +1527,7 @@ def _build_ergo_ep_a2a_op(
         expert_output_norm_eps=expert_output_norm_eps,
         num_slots=effective_slots,
         dp_groups=dp_groups,
+        dp_interleave_min_t_shard=dp_interleave_min_t_shard,
         fuse_combine_reduce=fuse_combine_reduce,
     )
 
@@ -1652,6 +1704,7 @@ def prebuild_ergo_ep_all_to_all(
     slot_map_copies: int = 1,
     dp_interleave: bool | None = None,
     dp_size: int | None = None,
+    dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
@@ -1675,6 +1728,11 @@ def prebuild_ergo_ep_all_to_all(
         if (use_idp and resolved_dp_size > 1)
         else None
     )
+    idp_min_t = (
+        int(envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD)
+        if dp_interleave_min_t_shard is None
+        else int(dp_interleave_min_t_shard)
+    )
     use_fused_combine = (
         bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
         if fuse_combine_reduce is None
@@ -1695,12 +1753,14 @@ def prebuild_ergo_ep_all_to_all(
         num_slots=effective_slots,
         slot_map_copies=slot_map_copies,
         dp_groups=dp_groups,
+        dp_interleave_min_t_shard=idp_min_t,
         fuse_combine_reduce=use_fused_combine,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
-        " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d) | fuse_combine=%s",
+        " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
+        " | fuse_combine=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -1709,6 +1769,7 @@ def prebuild_ergo_ep_all_to_all(
         use_slot_map_input,
         dp_groups is not None,
         resolved_dp_size,
+        idp_min_t,
         use_fused_combine,
     )
     return op, rank_buf

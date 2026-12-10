@@ -223,6 +223,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
+    VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD: int = 32
     VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
@@ -1432,10 +1433,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(
         "VLLM_TPU_ERGO_EP_ALL_TO_ALL", default=False
     ),
-    # Interleave MoE tokens across DP peer cores at fixed TP rank for prefill
-    # buckets (t_shard > 8 and t_shard % dp_size == 0) inside Ergo EP A2A.
+    # Interleave MoE tokens across DP peer cores at fixed TP rank for buckets
+    # with t_shard > VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD and % dp == 0.
     "VLLM_TPU_ERGO_EP_DP_INTERLEAVE": env_bool(
         "VLLM_TPU_ERGO_EP_DP_INTERLEAVE", default=False
+    ),
+    # Strict lower bound (t_shard > threshold) for VLLM_TPU_ERGO_EP_DP_INTERLEAVE.
+    "VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD": env_nonnegative_int(
+        "VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD", 32
     ),
     # Fuse Ergo EP post-combine unpermute and top-k weighted reduction into a
     # column-tiled Pallas MXU kernel (eliminating HBM gather_fusion/copy).

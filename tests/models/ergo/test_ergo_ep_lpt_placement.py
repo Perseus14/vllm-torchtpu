@@ -85,19 +85,24 @@ def test_placement_env_default_off_and_compile_hashed(monkeypatch):
 
 
 def test_dp_interleave_env_default_off_and_compile_hashed(monkeypatch):
-    """``VLLM_TPU_ERGO_EP_DP_INTERLEAVE`` defaults False and is compile-hashed."""
+    """``VLLM_TPU_ERGO_EP_DP_INTERLEAVE`` + ``_MIN_T_SHARD`` are compile-hashed."""
     monkeypatch.delenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE", raising=False)
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD", raising=False)
     assert envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE is False
+    assert envs.VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD == 32
     assert "VLLM_TPU_ERGO_EP_DP_INTERLEAVE" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert (
-        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"]
-        is False
+        "VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     )
+    factors_off = tpu_compiler._tpu_compile_env_factors()
+    assert factors_off["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"] is False
+    assert factors_off["VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD"] == 32
     monkeypatch.setenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE", "1")
-    assert (
-        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"]
-        is True
-    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD", "8")
+    factors_on = tpu_compiler._tpu_compile_env_factors()
+    assert factors_on["VLLM_TPU_ERGO_EP_DP_INTERLEAVE"] is True
+    assert factors_on["VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD"] == 8
 
 
 def test_build_dp_peer_groups_and_prebuild_ops_keying(monkeypatch):
@@ -152,9 +157,13 @@ def test_build_dp_peer_groups_and_prebuild_ops_keying(monkeypatch):
     op_on, _ = a2a_ops.prebuild_ergo_ep_all_to_all(
         **common, dp_interleave=True, dp_size=4
     )
+    op_on_t8, _ = a2a_ops.prebuild_ergo_ep_all_to_all(
+        **common, dp_interleave=True, dp_size=4, dp_interleave_min_t_shard=8
+    )
     assert op_dp1 is op_off
     assert op_on is not op_off
-    assert len(a2a_ops._OPS) == 2
+    assert op_on_t8 is not op_on
+    assert len(a2a_ops._OPS) == 3
 
 
 def test_parse_placement_validation_and_bijection():
@@ -1909,6 +1918,84 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
     assert "_combine_reduce_kernel" in hlo_all_on
     assert "stablehlo.all_to_all" not in hlo_all_off
     assert "_combine_reduce_kernel" not in hlo_all_off
+
+
+def test_ergo_stack3_ver128_prefix_tile_and_min_t_shard_export():
+    """``VER_128`` (``t_shard=16, m>=4096``) keeps 128-row prefix tiles + A/B min_t."""
+    from jax._src.lib.mlir import ir  # noqa: F401
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    ep, dp, num_experts, topk, hidden, inter = 32, 4, 256, 8, 8192, 2048
+    e_local = 8
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+    dp_groups = a2a_ops.build_dp_peer_groups(ep, dp, tuple(range(ep)))
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    def _export(ts: int, min_t: int) -> str:
+        args = (
+            _aval((ep * ts, hidden), jnp.bfloat16),
+            _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+            _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+            _aval((ep * e_local, hidden // 32, 1, inter), jnp.float32),
+            _aval((ep * e_local, inter // 32, 1, hidden), jnp.float32),
+            _aval((ep * ts, topk), jnp.bfloat16),
+            _aval((ep * ts, topk), jnp.int32),
+            _aval((ep * e_local, hidden), jnp.bfloat16),
+            _aval((ep, 1), jnp.int32),
+        )
+        with jax.sharding.use_abstract_mesh(abstract_mesh):
+            return (
+                jax.jit(
+                    lambda *a: a2a_ops.ergo_ep_all_to_all(
+                        *a,
+                        mesh=abstract_mesh,
+                        ep_size=ep,
+                        num_experts=num_experts,
+                        topk=topk,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=False,
+                        expert_output_norm_eps=1e-6,
+                        dp_groups=dp_groups,
+                        dp_interleave=True,
+                        dp_interleave_min_t_shard=min_t,
+                        fuse_combine_reduce=True,
+                    ),
+                    out_shardings=NamedSharding(abstract_mesh, spec),
+                )
+                .trace(*args)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+
+    hlo_ver_default = _export(16, 32)
+    hlo_ver_t8 = _export(16, 8)
+    hlo_pre64 = _export(64, 32)
+
+    def _has_512_prefix_slice(mlir: str) -> bool:
+        return any(
+            "stablehlo.dynamic_slice" in ln and "-> tensor<512x8192xbf16>" in ln
+            for ln in mlir.splitlines()
+        )
+
+    assert "stablehlo.all_to_all" not in hlo_ver_default
+    assert not _has_512_prefix_slice(hlo_ver_default)
+    assert hlo_ver_t8.count("stablehlo.all_to_all") == 3
+    assert not _has_512_prefix_slice(hlo_ver_t8)
+    assert hlo_pre64.count("stablehlo.all_to_all") == 3
+    assert _has_512_prefix_slice(hlo_pre64)
 
 
 if __name__ == "__main__":
