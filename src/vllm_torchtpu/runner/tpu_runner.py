@@ -1259,6 +1259,8 @@ class TPUModelRunner(GPUModelRunner):
         self._bf16_moe_skip_policy = moe_skip_policy.Bf16MoeSkipPolicy(enabled=False)
         # Set at load when TPU_GREEDY_TOP_TOKENS is on.
         self._greedy_head_owner: torch.nn.Module | None = None
+        # DP-wide agreement from _dp_coordinated_step on using top_tokens.
+        self._dp_step_top_tokens: bool = False
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
         # Set at load when TPU_SHARDED_SPEC_VERIFY=1 with an eligible TP lm_head.
@@ -4344,6 +4346,7 @@ class TPUModelRunner(GPUModelRunner):
         local_has_prefill: int = 0,
         local_prefill_wait_steps: int = 0,
         local_has_decode: int = 0,
+        local_top_tokens: bool = True,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
@@ -4351,6 +4354,7 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_running_reqs_bounds = None
         self._dp_step_prefill_sync = None
         self._dp_step_mk_pre_decision = None
+        self._dp_step_top_tokens = False
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4370,6 +4374,9 @@ class TPUModelRunner(GPUModelRunner):
         # num_tokens_across_dp, so set_forward_context does not run a second
         # DP synchronization.
         running_reqs = int(local_running_reqs)
+        local_wants_top_tokens = bool(
+            local_top_tokens and getattr(self, "_greedy_head_owner", None) is not None
+        )
         t = torch.tensor(
             [
                 int(local_num_tokens),
@@ -4388,6 +4395,7 @@ class TPUModelRunner(GPUModelRunner):
                 -int(bool(local_has_prefill)),
                 int(local_prefill_wait_steps),
                 int(bool(local_has_decode)),
+                int(not local_wants_top_tokens),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4404,6 +4412,7 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
         self._dp_step_running_reqs_bounds = (-int(t[8].item()), int(t[7].item()))
+        self._dp_step_top_tokens = int(t[14].item()) == 0
         if envs.TPU_DP_SCHED_PREFILL_BARRIER:
             self._dp_step_prefill_sync = (
                 -int(t[11].item()) == 1,
@@ -4625,6 +4634,7 @@ class TPUModelRunner(GPUModelRunner):
             local_has_prefill=int(dp_prefill_state[0]),
             local_prefill_wait_steps=int(dp_prefill_state[1]),
             local_has_decode=int(dp_prefill_state[2]),
+            local_top_tokens=self._greedy_top_tokens_this_step(),
         )
         try:
             self._dp_step_num_chunks = target_num_chunks
@@ -4722,7 +4732,12 @@ class TPUModelRunner(GPUModelRunner):
                 tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
             ] = []
             is_draft_model = self._is_async_drafter
-            top_tokens = self._greedy_top_tokens_this_step()
+            dp_lockstep_fn = getattr(self, "_dp_lockstep_enabled", None)
+            top_tokens = (
+                getattr(self, "_dp_step_top_tokens", False)
+                if callable(dp_lockstep_fn) and dp_lockstep_fn()
+                else self._greedy_top_tokens_this_step()
+            )
             can_use_distributed = (
                 not top_tokens and self._distributed_sampling_step_eligible()
             )
@@ -7370,7 +7385,10 @@ class TPUModelRunner(GPUModelRunner):
                     logits_num_reqs,
                     dtype=torch.int32,
                 ).to(out.device)
-                _ = self.compute_selected_logits(out, _idx)
+                if getattr(self, "_dp_step_top_tokens", False):
+                    _ = self.compute_selected_top_tokens(out, _idx)
+                else:
+                    _ = self.compute_selected_logits(out, _idx)
             if not dp_lockstep:
                 synchronize_tensors(out)
             elapsed_ms = (time.perf_counter() - started) * 1000.0

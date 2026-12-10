@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 
+from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -47,19 +48,75 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Module:
+class _ArgmaxPassthroughProbe(torch.nn.Module):
+    """Sentinel logits_processor proving ``model.compute_logits`` preserves argmax."""
+
+    def __init__(self, expected_head: torch.nn.Module) -> None:
+        super().__init__()
+        self.expected_head = expected_head
+        self.sentinel_in = object()
+        self.sentinel_out = torch.tensor([[-100.0, 0.0, 100.0]], dtype=torch.bfloat16)
+        self.matched = False
+
+    def forward(
+        self,
+        lm_head: torch.nn.Module,
+        hidden_states: object,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        expected_bias = getattr(self.expected_head, "bias", None)
+        self.matched = (
+            lm_head is self.expected_head
+            and hidden_states is self.sentinel_in
+            and embedding_bias is expected_bias
+        )
+        return self.sentinel_out
+
+
+def _verify_argmax_passthrough_compute_logits(
+    model: torch.nn.Module, owner: torch.nn.Module
+) -> bool:
+    """True when ``model.compute_logits`` delegates straight to
+    ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``
+    (optionally followed by a lossless floating-point dtype cast such as
+    ``.float()``)."""
+    compute_logits = getattr(model, "compute_logits", None)
+    if not callable(compute_logits):
+        return True
+    probe = _ArgmaxPassthroughProbe(cast(torch.nn.Module, owner.lm_head))
+    orig_processor = owner.logits_processor
+    owner.logits_processor = probe
+    out: object = None
+    try:
+        out = compute_logits(probe.sentinel_in)
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+    finally:
+        owner.logits_processor = orig_processor
+    if not probe.matched or not isinstance(out, torch.Tensor):
+        return False
+    out_tensor = cast(torch.Tensor, out)
+    if out_tensor is probe.sentinel_out:
+        return True
+    return (
+        out_tensor.shape == probe.sentinel_out.shape
+        and out_tensor.is_floating_point()
+        and bool(torch.equal(out_tensor.float(), probe.sentinel_out.float()))
+    )
+
+
+def resolve_head_owner(
+    model: torch.nn.Module, dp_lockstep: bool = False
+) -> torch.nn.Module:
     """The module holding ``lm_head`` and its ``logits_processor``.
 
     Qwen3.5's wrapper keeps both on ``language_model``. Raises when the model
-    cannot be served by the vocabulary-parallel argmax.
+    cannot be served by the vocabulary-parallel argmax. Under EP-DP lockstep
+    (``dp_lockstep=True``), busy and idle engines agree per step via
+    ``_dp_coordinated_step`` whether to run ``get_top_tokens`` or fall back to
+    full logits.
     """
-    compute_logits = getattr(type(model), "compute_logits", None)
-    if getattr(compute_logits, "__module__", "").startswith("vllm_torchtpu."):
-        raise NotImplementedError(
-            f"TPU_GREEDY_TOP_TOKENS: {type(model).__name__} computes its logits "
-            "in a TPU-specific compute_logits that get_top_tokens does not "
-            "reproduce; unset TPU_GREEDY_TOP_TOKENS for this model."
-        )
+    del dp_lockstep
     for module in model.modules():
         processor = getattr(module, "logits_processor", None)
         head = getattr(module, "lm_head", None)
@@ -85,13 +142,23 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
             "TPU_GREEDY_TOP_TOKENS: the argmax reduction needs a positive "
             f"logit scale, got {processor.scale}; unset TPU_GREEDY_TOP_TOKENS."
         )
-    if dp_lockstep and head.tp_size > 1:
-        # An idle engine issues the full-logits collective in lockstep with
-        # its busy peers, which would be waiting in the pair exchange.
+    if (
+        getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+        or getattr(head, "parallel_group", None) is not None
+    ):
         raise NotImplementedError(
-            "TPU_GREEDY_TOP_TOKENS with expert-parallel data parallelism and a "
-            "tensor-parallel LM head is not supported; unset "
-            "TPU_GREEDY_TOP_TOKENS or use tensor parallelism alone."
+            "TPU_GREEDY_TOP_TOKENS does not support lm_head sharded over an "
+            "EP/custom group (TPU_DP_VOCAB_PARALLEL); unset "
+            "TPU_GREEDY_TOP_TOKENS."
+        )
+    compute_logits = getattr(type(model), "compute_logits", None)
+    if getattr(compute_logits, "__module__", "").startswith(
+        "vllm_torchtpu."
+    ) and not _verify_argmax_passthrough_compute_logits(model, module):
+        raise NotImplementedError(
+            f"TPU_GREEDY_TOP_TOKENS: {type(model).__name__} computes its logits "
+            "in a TPU-specific compute_logits that get_top_tokens does not "
+            "reproduce; unset TPU_GREEDY_TOP_TOKENS for this model."
         )
     return module
 
@@ -108,7 +175,12 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
         return torch.argmax(processor(head, hidden_states), dim=-1, keepdim=True)
-    tokens = processor.get_top_tokens(head, hidden_states)
+    bias = getattr(head, "bias", None)
+    tokens = (
+        processor.get_top_tokens(head, hidden_states, embedding_bias=bias)
+        if bias is not None
+        else processor.get_top_tokens(head, hidden_states)
+    )
     return tokens.to(torch.int64).view(-1, 1)
 
 
