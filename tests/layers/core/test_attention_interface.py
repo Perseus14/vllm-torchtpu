@@ -554,19 +554,23 @@ def test_ergo_rpa_tuned_blocks_flag_default_and_compile_hashed(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "flag, num_tokens, sw, pages_per_seq, expected",
+    "flag, num_tokens, sw, pages_per_seq, kv_dtype, expected",
     [
-        (False, 128, 512, 80, None),
-        (True, 128, 512, 80, (8, 512, 8, 512)),
-        (True, 128, None, 80, (8, 4096, 8, 512)),
-        (True, 1024, 512, 80, (512, 512, 128, 512)),
-        (True, 1024, None, 80, (256, 2048, 128, 512)),
-        (True, 128, None, 12, (8, 1536, 8, 512)),
-        (True, 128, 32768, 80, None),
+        (False, 128, 512, 80, jnp.float8_e4m3fn, None),
+        (True, 128, 512, 80, jnp.float8_e4m3fn, (8, 512, 8, 512)),
+        (True, 128, None, 80, jnp.float8_e4m3fn, (8, 4096, 8, 512)),
+        (True, 1024, 512, 80, jnp.float8_e4m3fn, (512, 512, 128, 512)),
+        (True, 1024, None, 80, jnp.float8_e4m3fn, (256, 2048, 128, 512)),
+        (True, 128, None, 12, jnp.float8_e4m3fn, (8, 1536, 8, 512)),
+        # DSpark sw=32768 bf16 KV caps bkv at 2048 (~4 MiB double-buffered VMEM).
+        (True, 128, 32768, 80, jnp.bfloat16, (8, 2048, 8, 512)),
+        (True, 128, 32768, 80, jnp.float8_e4m3fn, (8, 4096, 8, 512)),
+        (True, 1024, 32768, 80, jnp.bfloat16, (256, 2048, 128, 512)),
+        (True, 128, 0, 80, jnp.float8_e4m3fn, None),
     ],
 )
 def test_ergo_rpa_tuned_blocks_sharded_dispatch(
-    monkeypatch, flag, num_tokens, sw, pages_per_seq, expected
+    monkeypatch, flag, num_tokens, sw, pages_per_seq, kv_dtype, expected
 ):
     """``sharded_ragged_paged_attention`` sets Ergo ``m_block_sizes`` when eligible."""
     monkeypatch.setattr(
@@ -583,9 +587,10 @@ def test_ergo_rpa_tuned_blocks_sharded_dispatch(
     mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
     max_seqs = 16
     q = jnp.zeros((num_tokens, 8, 128), jnp.bfloat16)
-    k = jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn)
-    v = jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn)
-    kv_cache = jnp.zeros((4, 128, 1, 4, 128), jnp.float8_e4m3fn)
+    k = jnp.zeros((num_tokens, 1, 128), kv_dtype)
+    v = jnp.zeros((num_tokens, 1, 128), kv_dtype)
+    packing = 4 if kv_dtype == jnp.float8_e4m3fn else 2
+    kv_cache = jnp.zeros((4, 128, 1, packing, 128), kv_dtype)
     kv_lens = jnp.zeros((max_seqs,), jnp.int32)
     page_indices = jnp.zeros((max_seqs * pages_per_seq,), jnp.int32)
     cu_q_lens = jnp.zeros((max_seqs + 1,), jnp.int32)

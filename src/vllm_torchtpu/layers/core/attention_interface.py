@@ -414,6 +414,7 @@ def _ergo_rpa_tuned_m_block_sizes(
     page_size: int,
     pages_per_seq: int,
     sliding_window: int | None,
+    kv_dtype: Any = None,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
 ) -> tuple[int, int, int, int] | None:
     """Returns TPU v7x LLO-tuned RPAm `(bq, bkv, bq_c, bkv_c)` for Ergo, if eligible."""
@@ -425,13 +426,17 @@ def _ergo_rpa_tuned_m_block_sizes(
         return None
     if num_q_heads // num_kv_heads > 8 or pages_per_seq < 1:
         return None
-    if sliding_window is not None and not (0 < sliding_window <= 512):
+    if sliding_window is not None and sliding_window <= 0:
         return None
 
-    is_swa_512 = sliding_window is not None
+    is_swa_512 = sliding_window is not None and sliding_window <= 512
+    # bf16 KV uses 2x the bytes/token of fp8 KV; cap bkv at 2048 so double-buffered
+    # KV stays ~4 MiB in VMEM (e.g. DSpark sw=32768 bf16).
+    is_bf16_kv = kv_dtype is not None and jnp.dtype(kv_dtype) == jnp.bfloat16
+    global_bkv_sz = 2048 if is_bf16_kv else 4096
     if max_num_tokens <= 256:
         bq_sz, bkv_sz, bq_csz, bkv_csz = (
-            (8, 512, 8, 512) if is_swa_512 else (8, 4096, 8, 512)
+            (8, 512, 8, 512) if is_swa_512 else (8, global_bkv_sz, 8, 512)
         )
     else:
         bq_sz, bkv_sz, bq_csz, bkv_csz = (
@@ -565,6 +570,7 @@ def sharded_ragged_paged_attention(
             page_size=page_size,
             pages_per_seq=page_indices.shape[0] // max_num_seqs,
             sliding_window=attention_chunk_size,
+            kv_dtype=kv_cache.dtype,
             kv_layout=kv_layout,
         )
         if tuned is not None:
@@ -663,6 +669,7 @@ def attention_bundled(
             page_size=kv_cache_bundle.shape[2],
             pages_per_seq=md.block_tables.shape[0] // max_num_seqs,
             sliding_window=attention_chunk_size,
+            kv_dtype=kv_cache_bundle.dtype,
         )
         if tuned is not None:
             block_kwargs["m_block_sizes"] = tuned
