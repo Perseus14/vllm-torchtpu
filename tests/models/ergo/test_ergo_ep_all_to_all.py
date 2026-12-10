@@ -2153,6 +2153,150 @@ def test_pallas_dispatch_gather_tpu_export_eliminates_hbm_gather():
     assert "stablehlo.gather" not in mlir
 
 
+def test_fuse_retile_prefix_env_default_off_and_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX`` is default-off and compile-hashed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX is False
+    assert (
+        "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", "1")
+    assert envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX"]
+        is True
+    )
+
+
+def test_prebuild_ergo_ep_all_to_all_keys_fuse_retile_prefix_flag(monkeypatch):
+    """``prebuild_ergo_ep_all_to_all`` reads env default and keys retile flag."""
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+    built_ops: list[tuple[str, object]] = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del mesh, input_partition_specs, output_partition_specs
+        built_ops.append((name, fn))
+
+        class _FakeOp:
+            def register_fake(self, _fake_fn):
+                return None
+
+        return _FakeOp()
+
+    monkeypatch.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+    monkeypatch.setattr(a2a_ops, "jax_op", fake_jax_op)
+    monkeypatch.setattr(a2a_ops, "_OPS", {})
+    monkeypatch.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+    kw = dict(
+        num_experts=16,
+        topk=4,
+        activation="relu2_no_mul",
+        rhs_quant_dtype=None,
+        topk_weights_float32=True,
+        expert_output_norm_eps=1e-6,
+        has_scales=False,
+        device=torch.device("cpu"),
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", False)
+    built_off = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    built_off_again = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_off is not None and built_off_again is not None
+    assert built_off[0] is built_off_again[0]
+    assert len(built_ops) == 1
+
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", True)
+    built_on = a2a_ops.prebuild_ergo_ep_all_to_all(**kw)
+    assert built_on is not None
+    assert built_on[0] is not built_off[0]
+    assert len(built_ops) == 2
+
+
+@pytest.mark.parametrize(
+    ("m_rows", "valid_count", "use_large_prefix_tile"),
+    [
+        (512, 0, False),
+        (512, 65, False),
+        (1024, 129, False),
+        (4096, 128, False),
+        (4096, 513, True),
+    ],
+    ids=[
+        "m512_vc0",
+        "m512_vc65",
+        "m1024_vc129",
+        "m4096_vc128_small",
+        "m4096_vc513_large",
+    ],
+)
+def test_pallas_retile_dispatch_matches_reference_and_isolates_nans(
+    m_rows: int, valid_count: int, use_large_prefix_tile: bool
+):
+    """Pallas retile matches stock ``(m, 2, 4096) -> (m, 8192)`` bit-for-bit."""
+    cols = 256
+    rng = np.random.default_rng(
+        9000 + m_rows + valid_count * 7 + int(use_large_prefix_tile)
+    )
+    raw = jnp.asarray(
+        rng.normal(0.0, 1.0, size=(m_rows, 2, cols // 2)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    poisoned = jnp.where(jnp.arange(m_rows)[:, None, None] < valid_count, raw, jnp.nan)
+    out = jax.jit(
+        lambda r, vc: a2a_ops._retile_dispatch_prefix(
+            r,
+            vc,
+            use_large_prefix_tile=use_large_prefix_tile,
+            fuse_retile_prefix=True,
+        )
+    )(poisoned, jnp.int32(valid_count))
+    assert out.shape == (m_rows, cols)
+    if valid_count > 0:
+        np.testing.assert_array_equal(
+            np.asarray(out[:valid_count].astype(jnp.float32)),
+            np.asarray(raw.reshape((m_rows, cols))[:valid_count].astype(jnp.float32)),
+        )
+
+
+def test_pallas_retile_dispatch_tpu_export_eliminates_while_and_dus():
+    """Pallas retile emits ``tpu_custom_call`` with no ``while``, ``DUS``, or ``DS``."""
+    abstract_mesh = jax.sharding.AbstractMesh(
+        (),
+        (),
+        (),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    with jax.sharding.use_abstract_mesh(abstract_mesh):
+        for use_large in (False, True):
+            exp_retile = jax.export.export(
+                jax.jit(
+                    lambda r, vc, _large=use_large: a2a_ops._retile_dispatch_prefix(
+                        r,
+                        vc,
+                        use_large_prefix_tile=_large,
+                        fuse_retile_prefix=True,
+                    )
+                ),
+                platforms=["tpu"],
+            )(
+                jax.ShapeDtypeStruct((4096, 2, 4096), jnp.bfloat16),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            mlir = exp_retile.mlir_module()
+            assert "tpu_custom_call" in mlir
+            assert "tensor<4096x8192xbf16>" in mlir
+            assert "stablehlo.while" not in mlir
+            assert "stablehlo.dynamic_update_slice" not in mlir
+            assert "stablehlo.dynamic_slice" not in mlir
+
+
 if __name__ == "__main__":
     ep_arg = int(sys.argv[1])
     n_exp_arg = int(sys.argv[2])

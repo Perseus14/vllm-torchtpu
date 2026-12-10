@@ -230,6 +230,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3: bool = False
     VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER: bool = False
     VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
+    VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1475,6 +1476,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pallas kernel writing directly to native 3D/2D combine buffers.
     "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM": env_bool(
         "VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM", default=False
+    ),
+    # Replace Ergo EP post-dispatch 3D->2D prefix retile loop with a tiled
+    # VMEM Pallas kernel over active [0:valid_count) rows.
+    "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX": env_bool(
+        "VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

@@ -80,6 +80,7 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | `VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3` | `False` | Opt-in. Sets `pipeline_mode=Buffered(buffer_count=3)` on `rhs_scale` inside Ergo EP All-to-All `gmm_v2` calls to match weight triple-buffering. |
 | `VLLM_TPU_ERGO_EP_FUSE_DISPATCH_GATHER` | `False` | Opt-in. Replaces the Ergo EP pre-dispatch HBM row gather with a VMEM-resident Pallas TensorCore kernel writing directly to the dispatch input layout. |
 | `VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM` | `False` | Opt-in. Runs the Ergo EP per-expert output RMSNorm and scale lookup in a single-pass VMEM-resident Pallas kernel writing directly to the combine input layout, eliminating HBM scale gathers and dynamic-update-slice copies. |
+| `VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX` | `False` | Opt-in. Replaces the Ergo EP post-dispatch ``(m, 2, hidden // 2) -> (m, hidden)`` prefix retile loop with a VMEM-tiled Pallas kernel over active rows. |
 | `ONEHOT_MOE_PERMUTE_THRESHOLD` | `None` | Token threshold for switching between one-hot matmul and SparseCore sort/permute in MoE routing. |
 | `USE_MOE_FUSED_EP_KERNEL` | `False` | Enables the fused Expert-Parallel (`EP`) Pallas MoE kernel. |
 | `MOE_FUSED_EP_KERNEL_IMPL` | `None` | Selects a specific fused EP MoE kernel implementation (`"v2"` or `"adaptive"`); setting it also enables fused EP. |

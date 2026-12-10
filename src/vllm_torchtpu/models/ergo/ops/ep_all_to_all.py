@@ -87,6 +87,8 @@ _OUTPUT_NORM_VMEM_FRACTION = 0.8
 _DISPATCH_GATHER_R_TILE = 128
 _DISPATCH_GATHER_MAX_T_SHARD = 256
 _DISPATCH_GATHER_VMEM_FRACTION = 0.8
+_RETILE_LARGE_TILE_M = 256
+_RETILE_VMEM_FRACTION = 0.8
 _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -353,18 +355,93 @@ def _select_large_prefix_tile_m(m: int, *, use_large_prefix_tile: bool = True) -
     return _PREFIX_TILE_M
 
 
-@functools.partial(jax.jit, static_argnames=("use_large_prefix_tile",))
+def _can_use_pallas_retile_dispatch(recv_buf: jax.Array, *, tile_m: int) -> bool:
+    """Return whether 3D->2D dispatch retile fits the VMEM Pallas kernel."""
+    if recv_buf.ndim != 3 or recv_buf.shape[1] != 2:
+        return False
+    m, _, half_cols = recv_buf.shape
+    return (
+        recv_buf.dtype == jnp.bfloat16
+        and m >= tile_m
+        and m % tile_m == 0
+        and half_cols % 128 == 0
+    )
+
+
+def _retile_dispatch_kernel(
+    in_ref: Any,
+    out_ref: Any,
+    *,
+    tile_m: int,
+    cols: int,
+) -> None:
+    """Reshape ``(tile_m, 2, cols // 2)`` -> ``(tile_m, cols)`` inside VMEM."""
+    out_ref[...] = in_ref[...].reshape((tile_m, cols))
+
+
+def _run_pallas_retile_dispatch(
+    recv_buf: jax.Array,
+    valid_count: jax.Array,
+    *,
+    tile_m: int,
+) -> jax.Array:
+    """Run pipelined VMEM Pallas retile over active ``[0:valid_count)`` prefix tiles."""
+    m, two, half_cols = recv_buf.shape
+    cols = two * half_cols
+    num_tiles = pl.cdiv(valid_count, tile_m)
+    tpu_info = _try_get_tpu_info()
+    interpret = tpu_info is None
+    compiler_params = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=int(tpu_info.vmem_capacity_bytes * _RETILE_VMEM_FRACTION),
+        )
+    )
+    return pl.pallas_call(
+        functools.partial(_retile_dispatch_kernel, tile_m=tile_m, cols=cols),
+        out_shape=jax.ShapeDtypeStruct((m, cols), recv_buf.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(num_tiles,),
+            in_specs=[pl.BlockSpec((tile_m, 2, half_cols), lambda i: (i, 0, 0))],
+            out_specs=pl.BlockSpec((tile_m, cols), lambda i: (i, 0)),
+        ),
+        compiler_params=compiler_params,
+        interpret=interpret,
+    )(recv_buf)
+
+
+@functools.partial(
+    jax.jit, static_argnames=("use_large_prefix_tile", "fuse_retile_prefix")
+)
 def _retile_dispatch_prefix(
     recv_buf: jax.Array,
     valid_count: jax.Array,
     *,
     use_large_prefix_tile: bool = True,
+    fuse_retile_prefix: bool = False,
 ) -> jax.Array:
     """Convert 3D dispatch ``(m, 2, cols // 2)`` -> ``(m, cols)`` on active tiles."""
     if recv_buf.ndim == 2:
         return recv_buf
     m = recv_buf.shape[0]
     cols = recv_buf.shape[1] * recv_buf.shape[2]
+    if fuse_retile_prefix:
+        pallas_tile_m = (
+            _PREFIX_FAST_TILE_M
+            if m <= _PREFIX_MIN_ROWS
+            else (
+                _RETILE_LARGE_TILE_M
+                if use_large_prefix_tile and m >= _PREFIX_LARGE_MIN_ROWS
+                else _PREFIX_TILE_M
+            )
+        )
+        if _can_use_pallas_retile_dispatch(recv_buf, tile_m=pallas_tile_m):
+            return _run_pallas_retile_dispatch(
+                recv_buf, valid_count, tile_m=pallas_tile_m
+            )
     tile_m = (
         _PREFIX_FAST_TILE_M
         if m <= _PREFIX_MIN_ROWS
@@ -1512,6 +1589,7 @@ def ergo_ep_all_to_all_local(
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
+    fuse_retile_prefix: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -1657,8 +1735,16 @@ def ergo_ep_all_to_all_local(
             recv_sizes_1,
             axis_name=axis_name,
         )
+        use_fused_retile = (
+            bool(envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX)
+            if fuse_retile_prefix is None
+            else fuse_retile_prefix
+        )
         gmm1_in = _retile_dispatch_prefix(
-            recv_buf, valid_count, use_large_prefix_tile=use_large_prefix_tile
+            recv_buf,
+            valid_count,
+            use_large_prefix_tile=use_large_prefix_tile,
+            fuse_retile_prefix=use_fused_retile,
         )
         if padded_hidden_size > hidden_size:
             gmm1_in = jnp.pad(gmm1_in, ((0, 0), (0, padded_hidden_size - hidden_size)))
@@ -1778,6 +1864,7 @@ def ergo_ep_all_to_all(
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
+    fuse_retile_prefix: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -1803,6 +1890,7 @@ def ergo_ep_all_to_all(
         fuse_gmm_relu2=fuse_gmm_relu2,
         fuse_output_norm=fuse_output_norm,
         fuse_dispatch_gather=fuse_dispatch_gather,
+        fuse_retile_prefix=fuse_retile_prefix,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -1888,6 +1976,7 @@ def _build_ergo_ep_a2a_op(
     fuse_gmm_relu2: bool = False,
     fuse_output_norm: bool = False,
     fuse_dispatch_gather: bool = False,
+    fuse_retile_prefix: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -1913,6 +2002,7 @@ def _build_ergo_ep_a2a_op(
         fuse_gmm_relu2,
         fuse_output_norm,
         fuse_dispatch_gather,
+        fuse_retile_prefix,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1938,6 +2028,7 @@ def _build_ergo_ep_a2a_op(
         fuse_gmm_relu2=fuse_gmm_relu2,
         fuse_output_norm=fuse_output_norm,
         fuse_dispatch_gather=fuse_dispatch_gather,
+        fuse_retile_prefix=fuse_retile_prefix,
     )
 
     def run_bf16(
@@ -2120,6 +2211,7 @@ def prebuild_ergo_ep_all_to_all(
     fuse_gmm_relu2: bool | None = None,
     fuse_output_norm: bool | None = None,
     fuse_dispatch_gather: bool | None = None,
+    fuse_retile_prefix: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -2177,6 +2269,11 @@ def prebuild_ergo_ep_all_to_all(
         if fuse_dispatch_gather is None
         else fuse_dispatch_gather
     )
+    use_fused_retile = (
+        bool(envs.VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX)
+        if fuse_retile_prefix is None
+        else fuse_retile_prefix
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -2199,13 +2296,14 @@ def prebuild_ergo_ep_all_to_all(
         fuse_gmm_relu2=use_fuse_gmm_relu2,
         fuse_output_norm=use_fused_norm,
         fuse_dispatch_gather=use_fused_dispatch,
+        fuse_retile_prefix=use_fused_retile,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
-        " | fuse_norm=%s | fuse_dispatch=%s",
+        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -2221,5 +2319,6 @@ def prebuild_ergo_ep_all_to_all(
         use_fuse_gmm_relu2,
         use_fused_norm,
         use_fused_dispatch,
+        use_fused_retile,
     )
     return op, rank_buf
