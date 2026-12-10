@@ -530,3 +530,164 @@ def test_split_q_plumbing(dcp: bool, split_q: bool, num_heads: int, expect_split
         assert mock_warn.call_args.args[3] == (num_heads, ROPE_DIM)
     else:
         mock_warn.assert_not_called()
+
+
+def test_ergo_rpa_tuned_blocks_flag_default_and_compile_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_RPA_TUNED_BLOCKS`` is default-off and compile-hashed."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", raising=False)
+    assert envs.VLLM_TPU_ERGO_RPA_TUNED_BLOCKS is False
+    assert "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_RPA_TUNED_BLOCKS"]
+        is False
+    )
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", "1")
+    assert envs.VLLM_TPU_ERGO_RPA_TUNED_BLOCKS is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_RPA_TUNED_BLOCKS"]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "flag, num_tokens, sw, pages_per_seq, expected",
+    [
+        (False, 128, 512, 80, None),
+        (True, 128, 512, 80, (8, 512, 8, 512)),
+        (True, 128, None, 80, (8, 4096, 8, 512)),
+        (True, 1024, 512, 80, (512, 512, 128, 512)),
+        (True, 1024, None, 80, (512, 2048, 128, 512)),
+        (True, 128, None, 12, (8, 1536, 8, 512)),
+        (True, 128, 32768, 80, None),
+    ],
+)
+def test_ergo_rpa_tuned_blocks_sharded_dispatch(
+    monkeypatch, flag, num_tokens, sw, pages_per_seq, expected
+):
+    """``sharded_ragged_paged_attention`` sets Ergo ``m_block_sizes`` when eligible."""
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", flag
+    )
+
+    recorded: dict[str, object] = {}
+
+    def fake_rpa(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args
+        recorded["m_block_sizes"] = kwargs.get("m_block_sizes")
+        return q, kv_cache
+
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+    max_seqs = 16
+    q = jnp.zeros((num_tokens, 8, 128), jnp.bfloat16)
+    k = jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn)
+    v = jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn)
+    kv_cache = jnp.zeros((4, 128, 1, 4, 128), jnp.float8_e4m3fn)
+    kv_lens = jnp.zeros((max_seqs,), jnp.int32)
+    page_indices = jnp.zeros((max_seqs * pages_per_seq,), jnp.int32)
+    cu_q_lens = jnp.zeros((max_seqs + 1,), jnp.int32)
+    distribution = jnp.zeros((3,), jnp.int32)
+
+    with (
+        mock.patch.object(
+            attention_interface.rpa_default, "ragged_paged_attention", fake_rpa
+        ),
+        mock.patch.object(attention_interface, "ragged_paged_attention", fake_rpa),
+    ):
+        attention_interface.sharded_ragged_paged_attention(
+            mesh,
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            attention_sink=None,
+            sm_scale=128**-0.5,
+            attention_chunk_size=sw,
+            rpa_func=fake_rpa,
+        )
+
+    assert recorded["m_block_sizes"] == expected
+
+
+def test_ergo_rpa_tuned_blocks_bundled_and_local_draft_guard(monkeypatch):
+    """Bundled path sets tuned ``m_block_sizes``; local ``kv_block_cap`` stays."""
+    import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_v3_kernel
+
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", True
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+    max_seqs = 16
+    pages_per_seq = 80
+    md = AttentionMetadata(
+        input_positions=None,
+        block_tables=jnp.zeros((max_seqs * pages_per_seq,), jnp.int32),
+        seq_lens=jnp.zeros((max_seqs,), jnp.int32),
+        query_start_loc=jnp.zeros((max_seqs + 1,), jnp.int32),
+        request_distribution=jnp.zeros((3,), jnp.int32),
+    )
+
+    recorded_bundled: list[object] = []
+
+    def fake_bundled(q, k, v, flat_bundle, layer_idx, *args, **kwargs):
+        del k, v, layer_idx, args
+        recorded_bundled.append(kwargs.get("m_block_sizes"))
+        return q, flat_bundle
+
+    with mock.patch.object(
+        rpa_v3_kernel, "ragged_paged_attention_bundled", fake_bundled
+    ):
+        for num_tokens, sw in [(128, 512), (1024, None)]:
+            attention_interface.attention_bundled(
+                jnp.zeros((4, 2, 128, 1, 4, 128), jnp.float8_e4m3fn),
+                jnp.int32(0),
+                jnp.zeros((num_tokens, 8, 128), jnp.bfloat16),
+                jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn),
+                jnp.zeros((num_tokens, 1, 128), jnp.float8_e4m3fn),
+                md,
+                mesh,
+                attention_chunk_size=sw,
+            )
+
+    assert recorded_bundled == [(8, 512, 8, 512), (512, 2048, 128, 512)]
+
+    # Local draft (shard=False, kv_block_cap=1024) keeps capped defaults.
+    recorded_local: dict[str, object] = {}
+
+    def fake_local(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args
+        recorded_local["m_block_sizes"] = kwargs.get("m_block_sizes")
+        return q, kv_cache
+
+    with (
+        mock.patch.object(
+            attention_interface.rpa_default, "get_tpu_version", return_value=7
+        ),
+        mock.patch.object(attention_interface, "ragged_paged_attention", fake_local),
+    ):
+        attention_interface.sharded_ragged_paged_attention(
+            mesh,
+            jnp.zeros((128, 8, 128), jnp.bfloat16),
+            jnp.zeros((128, 1, 128), jnp.float8_e4m3fn),
+            jnp.zeros((128, 1, 128), jnp.float8_e4m3fn),
+            jnp.zeros((4, 128, 1, 4, 128), jnp.float8_e4m3fn),
+            md.seq_lens,
+            md.block_tables,
+            md.query_start_loc,
+            md.request_distribution,
+            attention_sink=None,
+            sm_scale=128**-0.5,
+            attention_chunk_size=None,
+            rpa_func=fake_local,
+            shard=False,
+            kv_block_cap=1024,
+        )
+
+    assert recorded_local["m_block_sizes"] == (64, 1024, 64, 512)

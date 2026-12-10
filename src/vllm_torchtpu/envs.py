@@ -233,6 +233,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
     VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
+    VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1495,6 +1496,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before sequence-parallel all-gather and return contiguous views (off: float32).
     "VLLM_TPU_ERGO_AUX_STATES_BF16": env_bool(
         "VLLM_TPU_ERGO_AUX_STATES_BF16", default=False
+    ),
+    # Override RPA v3 mixed-case m_block_sizes for Ergo GQA + FP8 KV (head_dim=128,
+    # page_size=128) across decode/verify (<=256 tokens) and prefill (>256 tokens),
+    # differentiating SWA-512 vs global NoPE layers.
+    "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS": env_bool(
+        "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", default=False
     ),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }

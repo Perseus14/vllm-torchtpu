@@ -405,6 +405,47 @@ def _live_rows(
     )
 
 
+def _ergo_rpa_tuned_m_block_sizes(
+    *,
+    max_num_tokens: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    pages_per_seq: int,
+    sliding_window: int | None,
+    kv_layout: batched_rpa_configs.KVLayout | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Returns TPU v7x LLO-tuned RPAm `(bq, bkv, bq_c, bkv_c)` for Ergo, if eligible."""
+    if not envs.VLLM_TPU_ERGO_RPA_TUNED_BLOCKS:
+        return None
+    if kv_layout is not None or page_size != 128 or head_dim != 128:
+        return None
+    if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        return None
+    if num_q_heads // num_kv_heads > 8 or pages_per_seq < 1:
+        return None
+    if sliding_window is not None and not (0 < sliding_window <= 512):
+        return None
+
+    is_swa_512 = sliding_window is not None
+    if max_num_tokens <= 256:
+        bq_sz, bkv_sz, bq_csz, bkv_csz = (
+            (8, 512, 8, 512) if is_swa_512 else (8, 4096, 8, 512)
+        )
+    else:
+        bq_sz, bkv_sz, bq_csz, bkv_csz = (
+            (512, 512, 128, 512) if is_swa_512 else (512, 2048, 128, 512)
+        )
+
+    max_kv_len = pages_per_seq * page_size
+    bkv_sz = max(page_size, min(bkv_sz, max_kv_len))
+    bkv_csz = min(bkv_csz, bkv_sz)
+    if bkv_sz % bkv_csz != 0:
+        bkv_csz = max(page_size, (math.gcd(bkv_sz, bkv_csz) // page_size) * page_size)
+    return (bq_sz, bkv_sz, bq_csz, bkv_csz)
+
+
 def sharded_ragged_paged_attention(
     mesh: Mesh,
     q: jax.Array,
@@ -508,6 +549,26 @@ def sharded_ragged_paged_attention(
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
         if attention_chunk_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
+    elif (
+        shard
+        and kv_block_cap is None
+        and not use_hd64
+        and rpa_func is ragged_paged_attention
+    ):
+        page_size = kv_cache.shape[page_size_axis]
+        max_num_seqs = kv_lens.shape[0]
+        tuned = _ergo_rpa_tuned_m_block_sizes(
+            max_num_tokens=q.shape[0],
+            num_q_heads=q.shape[1],
+            num_kv_heads=k.shape[1],
+            head_dim=q.shape[2],
+            page_size=page_size,
+            pages_per_seq=page_indices.shape[0] // max_num_seqs,
+            sliding_window=attention_chunk_size,
+            kv_layout=kv_layout,
+        )
+        if tuned is not None:
+            block_kwargs["m_block_sizes"] = tuned
 
     def _ragged_paged_attention(*args):
         return func(
@@ -591,6 +652,21 @@ def attention_bundled(
     if sm_scale is None:
         sm_scale = head_dim_original**-0.5
 
+    block_kwargs: dict[str, Any] = {}
+    if md.seq_lens is not None and md.block_tables is not None:
+        max_num_seqs = md.seq_lens.shape[0]
+        tuned = _ergo_rpa_tuned_m_block_sizes(
+            max_num_tokens=q.shape[0],
+            num_q_heads=q.shape[1],
+            num_kv_heads=k.shape[1],
+            head_dim=q.shape[2],
+            page_size=kv_cache_bundle.shape[2],
+            pages_per_seq=md.block_tables.shape[0] // max_num_seqs,
+            sliding_window=attention_chunk_size,
+        )
+        if tuned is not None:
+            block_kwargs["m_block_sizes"] = tuned
+
     def _run(
         q,
         k,
@@ -619,6 +695,7 @@ def attention_bundled(
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            **block_kwargs,
         )
         return new_bundle, output
 
