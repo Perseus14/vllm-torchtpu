@@ -209,6 +209,7 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     tile_info=None,
+    rhs_scale_buffer_count: int = 2,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -230,6 +231,7 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
         **tile_kw,
     )
 

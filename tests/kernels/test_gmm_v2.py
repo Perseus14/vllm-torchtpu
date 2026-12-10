@@ -874,3 +874,73 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+def test_gmm_v2_unary_relu2_and_scale_buffer_count(monkeypatch):
+    """Unary ``fuse_act='relu2'`` and ``rhs_scale_buffer_count=3`` validate cleanly."""
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import make_gmm_configs
+
+    _validation_tpu_info(monkeypatch)
+    x = jnp.asarray([[-3.0, 0.0, 2.5, 4.0]], dtype=jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(apply_act_fn(x, "relu2")),
+        np.asarray([[0.0, 0.0, 6.25, 16.0]], dtype=np.float32),
+    )
+
+    abs_mesh = AbstractMesh((), (), abstract_device=AbstractDevice("TPU7x", 2, "tpu"))
+    lhs = jax.ShapeDtypeStruct((4096, 8192), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((9, 8192, 2048), jnp.float4_e2m1fn)
+    rhs_s = jax.ShapeDtypeStruct((9, 256, 1, 2048), jnp.float32)
+    gs = jax.ShapeDtypeStruct((9,), jnp.int32)
+    go = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    with use_abstract_mesh(abs_mesh):
+        cfgs = make_gmm_configs(
+            lhs,
+            rhs,
+            rhs_s,
+            None,
+            gs,
+            go,
+            tile_info=calculate_tiling,
+            vmem_limit_bytes=int(64 * 1024 * 1024 * 0.9),
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+            fuse_act="relu2",
+            rhs_quant_dtype=jnp.float4_e2m1fn,
+            rhs_scale_buffer_count=3,
+        )
+        assert cfgs.out_size_n == 2048
+        assert cfgs.rhs_scale_buffer_count == 3
+
+        hlo = (
+            jax.jit(
+                lambda lhs_a, rhs_a, scale_a, gs_a, go_a: gmm_v2(
+                    lhs_a,
+                    rhs_a,
+                    gs_a,
+                    rhs_scale=scale_a,
+                    group_offset=go_a,
+                    preferred_element_type=jnp.bfloat16,
+                    maybe_quantize_lhs=False,
+                    zero_initialize=False,
+                    fuse_act="relu2",
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    rhs_scale_buffer_count=3,
+                )
+            )
+            .trace(lhs, rhs, rhs_s, gs, go)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert "act_relu2" in hlo
+    assert '"rhs_scale_buffer_count":3' in hlo.replace("\\22", '"')
+    assert "tensor<4096x2048xf32>" not in hlo
+    assert "tensor<4096x2048xbf16>" in hlo
+
+    with pytest.raises(ValueError, match="rhs_scale_buffer_count"):
+        gmm_v2(lhs, rhs, gs, rhs_scale=rhs_s, group_offset=go, rhs_scale_buffer_count=0)

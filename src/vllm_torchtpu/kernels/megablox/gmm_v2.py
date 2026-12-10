@@ -97,15 +97,23 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
+_UNARY_FUSE_ACTS = frozenset({"relu2"})
+
+
+def _is_gated_fuse_act(fuse_act: str | None) -> bool:
+    return fuse_act is not None and fuse_act not in _UNARY_FUSE_ACTS
+
+
 def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     """Applies a fused activation function to the accumulator.
 
-    This function is used when an activation function is fused with the matrix
-    multiplication. The input accumulator `acc` is expected to contain
-    concatenated results for both the 'gate' and 'up' projections.
+    Gated activations split the last dimension ``2 * tile_n`` into ``gate``
+    and ``up`` projections via lane deinterleaving. Unary activations (such
+    as ``"relu2"``) operate elementwise on ``[tile_m, tile_n]``.
 
     Args:
-        acc: The accumulator array, with the last dimension being 2 * tile_n.
+        acc: The accumulator array, shaped ``[tile_m, 2 * tile_n]`` for gated
+            activations or ``[tile_m, tile_n]`` for unary activations.
         fuse_act: The name of the activation function to apply.
 
     Returns:
@@ -117,6 +125,8 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
 
     if fuse_act is None:
         return acc
+    if fuse_act == "relu2":
+        return jnp.square(jax.nn.relu(acc.astype(jnp.float32))).astype(acc.dtype)
 
     acc_gate, acc_up = deinterleave_lane(acc)
     match fuse_act:
@@ -335,6 +345,7 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    rhs_scale_buffer_count: int = 2
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -342,10 +353,9 @@ class GmmConfigs:
 
     @property
     def out_size_n(self) -> int:
-        if self.fuse_act is None:
-            return self.dims.size_n
-        else:
+        if _is_gated_fuse_act(self.fuse_act):
             return self.dims.size_n // 2
+        return self.dims.size_n
 
 
 TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
@@ -429,9 +439,15 @@ def generate_block_specs(
         scale_shape = (None, cfgs.num_quant_blocks_per_tile_k, cfgs.tiles.tile_n)
         if not cfgs.rhs_cfgs.has_compact_scale:
             scale_shape = (*scale_shape[:-1], 1, scale_shape[-1])
+        scale_kw = (
+            {"pipeline_mode": pl.Buffered(buffer_count=cfgs.rhs_scale_buffer_count)}
+            if cfgs.rhs_scale_buffer_count != 2
+            else {}
+        )
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
+            **scale_kw,
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -961,7 +977,7 @@ def kernel_main(
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
-    if cfgs.fuse_act is not None:
+    if _is_gated_fuse_act(cfgs.fuse_act):
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
@@ -995,6 +1011,7 @@ def calculate_tiling(
     rhs_cfgs: InputConfigs,
     vmem_limit_bytes: int,
     fuse_act: str | None = None,
+    rhs_scale_buffer_count: int = 2,
 ) -> TileSizes:
     """Calculate optimal tile sizes for GMM kernel."""
 
@@ -1022,8 +1039,8 @@ def calculate_tiling(
 
     size_n_per_rhs = dims.size_n
     fuse_act_factor = 1
-    if fuse_act is not None:
-        # When computing activation function, rhs is concatenated along dim n.
+    if _is_gated_fuse_act(fuse_act):
+        # When computing a gated activation function, rhs is concatenated along dim n.
         fuse_act_factor = 2
         size_n_per_rhs //= fuse_act_factor
         tile_n_limit //= fuse_act_factor
@@ -1065,7 +1082,9 @@ def calculate_tiling(
         num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
         rhs_per_channel_vmem = num_per_channel * tn * 4
         rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+            3 * rhs_weight_vmem
+            + rhs_scale_buffer_count * rhs_scale_vmem
+            + 2 * rhs_per_channel_vmem
         )
 
         # 3. Accumulator
@@ -1182,7 +1201,7 @@ def validate_inputs(
     assert group_offset.shape == (1,)
 
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
-    if fuse_act is not None:
+    if _is_gated_fuse_act(fuse_act):
         num_lanes = pltpu.get_tpu_info().num_lanes
         if size_n % (2 * num_lanes) != 0:
             raise ValueError(
@@ -1264,8 +1283,13 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    rhs_scale_buffer_count: int = 2,
 ):
     """Fills the GMM config for the GMM kernel."""
+    if rhs_scale_buffer_count < 1:
+        raise ValueError(
+            f"rhs_scale_buffer_count must be >= 1, got {rhs_scale_buffer_count}"
+        )
 
     packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
 
@@ -1345,6 +1369,15 @@ def make_gmm_configs(
 
     if isinstance(tile_info, TileSizes):
         tiles = tile_info
+    elif tile_info is calculate_tiling:
+        tiles = calculate_tiling(
+            dims,
+            lhs_cfgs,
+            rhs_cfgs,
+            vmem_limit_bytes,
+            fuse_act,
+            rhs_scale_buffer_count=rhs_scale_buffer_count,
+        )
     else:
         tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
 
@@ -1357,6 +1390,7 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
     )
 
 
@@ -1382,6 +1416,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "rhs_scale_buffer_count",
     ]
 )
 def gmm_v2(
@@ -1402,6 +1437,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    rhs_scale_buffer_count: int = 2,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1474,6 +1510,7 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -1525,7 +1562,7 @@ def gmm_v2(
 
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
-    acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
+    acc_cols = 2 * tiles.tile_n if _is_gated_fuse_act(cfgs.fuse_act) else tiles.tile_n
     scratch_shapes = [
         # partial_out_ref
         pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
