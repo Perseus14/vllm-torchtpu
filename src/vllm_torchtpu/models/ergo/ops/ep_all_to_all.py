@@ -678,6 +678,8 @@ def _run_moe_gmm_pair(
     rhs_quant_dtype: jnp.dtype | None,
     tile_info: Any = None,
     use_large_prefix_tile: bool = True,
+    rhs_scale_buffer_count: int = 2,
+    fuse_gmm_relu2: bool = False,
 ) -> jax.Array:
     """Execute GMM1 -> prefix ReLU^2 -> GMM2 with an optional tiling policy."""
     (
@@ -699,12 +701,18 @@ def _run_moe_gmm_pair(
         group_sizes,
         group_offset,
         zero_initialize=False,
+        fuse_act="relu2" if fuse_gmm_relu2 else None,
         preferred_element_type=out_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
         **tile_kw,
     )
-    gmm1_act = _apply_relu2_prefix(
-        gmm1_res, valid_count, use_large_prefix_tile=use_large_prefix_tile
+    gmm1_act = (
+        gmm1_res
+        if fuse_gmm_relu2
+        else _apply_relu2_prefix(
+            gmm1_res, valid_count, use_large_prefix_tile=use_large_prefix_tile
+        )
     )
     return fused_moe_gmm.gmm_wrapper(
         gmm1_act,
@@ -716,6 +724,7 @@ def _run_moe_gmm_pair(
         zero_initialize=False,
         preferred_element_type=out_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
         **tile_kw,
     )
 
@@ -727,39 +736,44 @@ def _run_moe_gmm_ffn(
     out_dtype: jnp.dtype,
     rhs_quant_dtype: jnp.dtype | None,
     use_large_prefix_tile: bool = True,
+    gmm_mid_tiling: bool = False,
+    rhs_scale_buffer_count: int = 2,
+    fuse_gmm_relu2: bool = False,
 ) -> jax.Array:
     """Dispatch tiered MXFP4 tiling across small, dynamic mid-M, and large batches."""
+    pair_kw = dict(
+        out_dtype=out_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        use_large_prefix_tile=use_large_prefix_tile,
+        rhs_scale_buffer_count=rhs_scale_buffer_count,
+        fuse_gmm_relu2=fuse_gmm_relu2,
+    )
     if rhs_quant_dtype is not None and recv_capacity <= _SMALL_GMM_MAX_ROWS:
         return _run_moe_gmm_pair(
             operands,
-            out_dtype=out_dtype,
-            rhs_quant_dtype=rhs_quant_dtype,
-            tile_info=_small_m_mx_tiling,
-            use_large_prefix_tile=use_large_prefix_tile,
+            tile_info=_mid_m_mx_tiling if gmm_mid_tiling else _small_m_mx_tiling,
+            **pair_kw,
         )
     if rhs_quant_dtype is not None and recv_capacity <= _MID_GMM_MAX_ROWS:
+        if gmm_mid_tiling:
+            return _run_moe_gmm_pair(
+                operands,
+                tile_info=_mid_m_mx_tiling,
+                **pair_kw,
+            )
         group_sizes = operands[5]
-        branch_kw = dict(
-            out_dtype=out_dtype,
-            rhs_quant_dtype=rhs_quant_dtype,
-            use_large_prefix_tile=use_large_prefix_tile,
-        )
         return lax.cond(
             jnp.max(group_sizes) <= _PREFIX_FAST_TILE_M,
             functools.partial(
-                _run_moe_gmm_pair, tile_info=_small_m_mx_tiling, **branch_kw
+                _run_moe_gmm_pair, tile_info=_small_m_mx_tiling, **pair_kw
             ),
-            functools.partial(
-                _run_moe_gmm_pair, tile_info=_mid_m_mx_tiling, **branch_kw
-            ),
+            functools.partial(_run_moe_gmm_pair, tile_info=_mid_m_mx_tiling, **pair_kw),
             operands,
         )
     return _run_moe_gmm_pair(
         operands,
-        out_dtype=out_dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
         tile_info=None,
-        use_large_prefix_tile=use_large_prefix_tile,
+        **pair_kw,
     )
 
 
@@ -1160,6 +1174,9 @@ def ergo_ep_all_to_all_local(
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    gmm_mid_tiling: bool | None = None,
+    gmm_scale_buf3: bool | None = None,
+    fuse_gmm_relu2: bool | None = None,
 ) -> jax.Array:
     """Shard body: dispatch -> local GMM + output norm -> combine -> weighted sum."""
     if activation != "relu2_no_mul":
@@ -1168,6 +1185,22 @@ def ergo_ep_all_to_all_local(
         )
     if dp_interleave is True and dp_groups is None:
         raise ValueError("dp_interleave=True requires explicit dp_groups")
+    use_gmm_mid_tiling = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
+        if gmm_mid_tiling is None
+        else gmm_mid_tiling
+    )
+    use_gmm_scale_buf3 = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3)
+        if gmm_scale_buf3 is None
+        else gmm_scale_buf3
+    )
+    use_fuse_gmm_relu2 = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2)
+        if fuse_gmm_relu2 is None
+        else fuse_gmm_relu2
+    )
+    scale_buf_count = 3 if use_gmm_scale_buf3 else 2
     t_shard, hidden_size = x_shard.shape
     use_large_prefix_tile = t_shard >= _PREFIX_LARGE_MIN_T_SHARD
     dp_size = len(dp_groups[0]) if dp_groups else 0
@@ -1302,6 +1335,9 @@ def ergo_ep_all_to_all_local(
             out_dtype=x_shard.dtype,
             rhs_quant_dtype=rhs_quant_dtype,
             use_large_prefix_tile=use_large_prefix_tile,
+            gmm_mid_tiling=use_gmm_mid_tiling,
+            rhs_scale_buffer_count=scale_buf_count,
+            fuse_gmm_relu2=use_fuse_gmm_relu2,
         )
         normed = _apply_expert_output_norm(
             gmm2_res,
@@ -1389,6 +1425,9 @@ def ergo_ep_all_to_all(
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    gmm_mid_tiling: bool | None = None,
+    gmm_scale_buf3: bool | None = None,
+    fuse_gmm_relu2: bool | None = None,
 ) -> jax.Array:
     """Run ``ergo_ep_all_to_all_local`` under ``jax.shard_map`` over ``mesh``."""
     spec = PartitionSpec(axis_name)
@@ -1409,6 +1448,9 @@ def ergo_ep_all_to_all(
         dp_interleave=dp_interleave,
         dp_interleave_min_t_shard=dp_interleave_min_t_shard,
         fuse_combine_reduce=fuse_combine_reduce,
+        gmm_mid_tiling=gmm_mid_tiling,
+        gmm_scale_buf3=gmm_scale_buf3,
+        fuse_gmm_relu2=fuse_gmm_relu2,
     )
 
     base_args: tuple[jax.Array, ...] = (
@@ -1489,6 +1531,9 @@ def _build_ergo_ep_a2a_op(
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave_min_t_shard: int = _DP_INTERLEAVE_MIN_T_SHARD,
     fuse_combine_reduce: bool = False,
+    gmm_mid_tiling: bool = False,
+    gmm_scale_buf3: bool = False,
+    fuse_gmm_relu2: bool = False,
 ) -> Callable[..., torch.Tensor]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
@@ -1509,6 +1554,9 @@ def _build_ergo_ep_a2a_op(
         dp_groups,
         idp_min_key,
         fuse_combine_reduce,
+        gmm_mid_tiling,
+        gmm_scale_buf3,
+        fuse_gmm_relu2,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -1529,6 +1577,9 @@ def _build_ergo_ep_a2a_op(
         dp_groups=dp_groups,
         dp_interleave_min_t_shard=dp_interleave_min_t_shard,
         fuse_combine_reduce=fuse_combine_reduce,
+        gmm_mid_tiling=gmm_mid_tiling,
+        gmm_scale_buf3=gmm_scale_buf3,
+        fuse_gmm_relu2=fuse_gmm_relu2,
     )
 
     def run_bf16(
@@ -1706,6 +1757,9 @@ def prebuild_ergo_ep_all_to_all(
     dp_size: int | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    gmm_mid_tiling: bool | None = None,
+    gmm_scale_buf3: bool | None = None,
+    fuse_gmm_relu2: bool | None = None,
 ) -> tuple[Callable[..., torch.Tensor], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -1738,6 +1792,21 @@ def prebuild_ergo_ep_all_to_all(
         if fuse_combine_reduce is None
         else fuse_combine_reduce
     )
+    use_gmm_mid_tiling = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
+        if gmm_mid_tiling is None
+        else bool(gmm_mid_tiling)
+    )
+    use_gmm_scale_buf3 = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3)
+        if gmm_scale_buf3 is None
+        else bool(gmm_scale_buf3)
+    )
+    use_fuse_gmm_relu2 = (
+        bool(envs.VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2)
+        if fuse_gmm_relu2 is None
+        else bool(fuse_gmm_relu2)
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -1755,12 +1824,15 @@ def prebuild_ergo_ep_all_to_all(
         dp_groups=dp_groups,
         dp_interleave_min_t_shard=idp_min_t,
         fuse_combine_reduce=use_fused_combine,
+        gmm_mid_tiling=use_gmm_mid_tiling,
+        gmm_scale_buf3=use_gmm_scale_buf3,
+        fuse_gmm_relu2=use_fuse_gmm_relu2,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
-        " | fuse_combine=%s",
+        " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -1771,5 +1843,8 @@ def prebuild_ergo_ep_all_to_all(
         resolved_dp_size,
         idp_min_t,
         use_fused_combine,
+        use_gmm_mid_tiling,
+        use_gmm_scale_buf3,
+        use_fuse_gmm_relu2,
     )
     return op, rank_buf

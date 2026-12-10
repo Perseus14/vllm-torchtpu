@@ -225,6 +225,9 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD: int = 32
     VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE: bool = False
+    VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2: bool = False
+    VLLM_TPU_ERGO_EP_GMM_MID_TILING: bool = False
+    VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1446,6 +1449,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # column-tiled Pallas MXU kernel (eliminating HBM gather_fusion/copy).
     "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE": env_bool(
         "VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE", default=False
+    ),
+    # Fuse unary relu2 activation into the first gmm_v2 kernel in Ergo EP A2A,
+    # eliminating _apply_relu2_prefix and the [M, I_moe] HBM round-trip.
+    "VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2": env_bool(
+        "VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2", default=False
+    ),
+    # Use _mid_m_mx_tiling (max_buckets=2, tm=128) for m <= _MID_GMM_MAX_ROWS in
+    # Ergo EP A2A instead of _small_m_mx_tiling (tm=64) when max(group) <= 64.
+    "VLLM_TPU_ERGO_EP_GMM_MID_TILING": env_bool(
+        "VLLM_TPU_ERGO_EP_GMM_MID_TILING", default=False
+    ),
+    # Triple-buffer (buffer_count=3) MXFP4 rhs_scale in Ergo EP A2A gmm_v2 calls.
+    "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3": env_bool(
+        "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

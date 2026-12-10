@@ -151,9 +151,17 @@ def _semantic_gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     tile_info=None,
+    rhs_scale_buffer_count=2,
 ):
     """Pure-JAX grouped matmul matching ``gmm_wrapper`` semantics on CPU."""
-    del rhs_bias, group_offset, zero_initialize, fuse_act, rhs_quant_dtype, tile_info
+    del (
+        rhs_bias,
+        group_offset,
+        zero_initialize,
+        rhs_quant_dtype,
+        tile_info,
+        rhs_scale_buffer_count,
+    )
     if rhs_scale is not None:
         e_local, k_dim, n_dim = rhs.shape
         blocks = rhs_scale.shape[1]
@@ -173,6 +181,10 @@ def _semantic_gmm_wrapper(
     exp_id = jnp.minimum((row_idx[:, None] >= ends[None, :]).sum(axis=1), e_local - 1)
     selected = rhs_f[exp_id]  # [M, K, N]
     acc = jnp.einsum("mk,mkn->mn", lhs.astype(jnp.float32), selected)
+    if fuse_act == "relu2":
+        acc = jnp.square(jax.nn.relu(acc))
+    elif fuse_act is not None:
+        raise NotImplementedError(f"Unsupported fuse_act in mock: {fuse_act!r}")
     return jnp.where(row_idx[:, None] < valid_count, acc.astype(out_dtype), 0)
 
 

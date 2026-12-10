@@ -808,6 +808,7 @@ def _run_jax_shard_map_slot_map_case(
     dp_interleave: bool = False,
     t_shard: int = 3,
     fuse_combine_reduce: bool = False,
+    dec_gmm_all: bool = False,
 ) -> None:
     ep, num_experts, topk = 4, 16, 4
     replicated = mode == "v2_replica"
@@ -840,6 +841,7 @@ def _run_jax_shard_map_slot_map_case(
                 str(int(dp_interleave)),
                 str(t_shard),
                 str(int(fuse_combine_reduce)),
+                str(int(dec_gmm_all)),
             ],
             env=env,
             capture_output=True,
@@ -1014,6 +1016,9 @@ def _run_jax_shard_map_slot_map_case(
             expert_output_norm_eps=1e-6,
             num_slots=num_slots,
             fuse_combine_reduce=fuse_combine_reduce,
+            gmm_mid_tiling=dec_gmm_all,
+            gmm_scale_buf3=dec_gmm_all,
+            fuse_gmm_relu2=dec_gmm_all,
         )
         jitted_idp = jax.jit(
             lambda *a: a2a_ops.ergo_ep_all_to_all(
@@ -1115,6 +1120,18 @@ def test_jax_shard_map_stack2_all_flags_on_parity():
         dp_interleave=True,
         t_shard=36,
         fuse_combine_reduce=True,
+    )
+
+
+def test_jax_shard_map_dec_gmm_all_flags_on_parity():
+    """CPU ``shard_map`` parity with stack3 + dec_gmm flags all ON."""
+    _run_jax_shard_map_slot_map_case(
+        True,
+        mode="v2_replica",
+        dp_interleave=True,
+        t_shard=36,
+        fuse_combine_reduce=True,
+        dec_gmm_all=True,
     )
 
 
@@ -1998,6 +2015,154 @@ def test_ergo_stack3_ver128_prefix_tile_and_min_t_shard_export():
     assert _has_512_prefix_slice(hlo_pre64)
 
 
+def test_ergo_dec_gmm_flags_ops_and_tpu_lowering(monkeypatch):
+    """dec_gmm flags: default-off, compile-hashed, _OPS key, TPU7x lowering."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    dec_flags = (
+        "VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2",
+        "VLLM_TPU_ERGO_EP_GMM_MID_TILING",
+        "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3",
+    )
+    for name in dec_flags:
+        monkeypatch.delenv(name, raising=False)
+        assert getattr(envs, name) is False
+        assert name not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+    built_ops: list[tuple[str, object]] = []
+    forwarded_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name, fn, *, mesh, input_partition_specs, output_partition_specs
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 2, 1, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+        mp.setattr(
+            a2a_ops,
+            "ergo_ep_all_to_all",
+            lambda *args, **kwargs: forwarded_calls.append((args, kwargs)),
+        )
+
+        seen_ops = []
+        for mid in (False, True):
+            for buf3 in (False, True):
+                for relu2 in (False, True):
+                    mp.setattr(envs, "VLLM_TPU_ERGO_EP_GMM_MID_TILING", mid)
+                    mp.setattr(envs, "VLLM_TPU_ERGO_EP_GMM_SCALE_BUF3", buf3)
+                    mp.setattr(envs, "VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2", relu2)
+                    built = a2a_ops.prebuild_ergo_ep_all_to_all(
+                        num_experts=16,
+                        topk=4,
+                        activation="relu2_no_mul",
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        has_scales=True,
+                        device=torch.device("cpu"),
+                        use_slot_map_input=True,
+                        num_slots=20,
+                        slot_map_copies=2,
+                        dp_size=2,
+                    )
+                    assert built is not None
+                    seen_ops.append(built[0])
+
+        assert len(built_ops) == 8
+        assert len({id(op) for op in seen_ops}) == 8
+
+        sentinels = tuple(f"a{i}" for i in range(10))
+        seen_ops[-1].fn(*sentinels)
+        args, kwargs = forwarded_calls[0]
+        assert args == sentinels[:9]
+        assert kwargs["slot_map_override"] == "a9"
+        assert kwargs["gmm_mid_tiling"] is True
+        assert kwargs["gmm_scale_buf3"] is True
+        assert kwargs["fuse_gmm_relu2"] is True
+
+    # Verify AbstractMesh("TPU7x") VER_128 production lowering (ep=32, s=288).
+    ep, num_experts, num_slots, topk, t_shard = 32, 256, 288, 8, 16
+    hidden, inter = 8192, 2048
+    e_local = num_slots // ep
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    args = (
+        _aval((ep * t_shard, hidden), jnp.bfloat16),
+        _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+        _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+        _aval((ep * e_local, hidden // 32, 1, inter), jnp.float32),
+        _aval((ep * e_local, inter // 32, 1, hidden), jnp.float32),
+        _aval((ep * t_shard, topk), jnp.bfloat16),
+        _aval((ep * t_shard, topk), jnp.int32),
+        _aval((ep * e_local, hidden), jnp.bfloat16),
+        _aval((ep, 1), jnp.int32),
+        _aval((ep, 2, num_experts), jnp.int32),
+    )
+
+    def _lower(dec_gmm: bool) -> str:
+        with jax.sharding.use_abstract_mesh(abstract_mesh):
+            return (
+                jax.jit(
+                    lambda *a: a2a_ops.ergo_ep_all_to_all(
+                        *a[:-1],
+                        mesh=abstract_mesh,
+                        ep_size=ep,
+                        num_experts=num_experts,
+                        topk=topk,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        slot_map_override=a[-1],
+                        num_slots=num_slots,
+                        dp_groups=None,
+                        dp_interleave=False,
+                        fuse_combine_reduce=True,
+                        gmm_mid_tiling=dec_gmm,
+                        gmm_scale_buf3=dec_gmm,
+                        fuse_gmm_relu2=dec_gmm,
+                    ),
+                    out_shardings=NamedSharding(abstract_mesh, spec),
+                )
+                .trace(*args)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+
+    hlo_base = _lower(False)
+    hlo_dec = _lower(True)
+
+    assert "act_None-n_2048-tm_64" in hlo_base
+    assert "act_relu2" not in hlo_base
+    assert "act_relu2-n_2048-tm_128" in hlo_dec
+    assert "act_None-n_8192-tm_128" in hlo_dec
+    assert "tm_64" not in hlo_dec
+    assert hlo_dec.count("gmm_v2-") < hlo_base.count("gmm_v2-")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] == "bf16_pack_roundtrip":
         _run_bf16_pack_roundtrip_check()
@@ -2008,4 +2173,5 @@ if __name__ == "__main__":
             dp_interleave=bool(int(sys.argv[3])) if len(sys.argv) > 3 else False,
             t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
             fuse_combine_reduce=bool(int(sys.argv[5])) if len(sys.argv) > 5 else False,
+            dec_gmm_all=bool(int(sys.argv[6])) if len(sys.argv) > 6 else False,
         )
