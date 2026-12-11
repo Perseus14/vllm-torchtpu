@@ -1285,6 +1285,15 @@ def test_select_recv_capacity_tiers_and_chunk_rows():
     )
     tiers_64k = a2a_ops._select_recv_capacity_tiers(65536, min_cap=128)
     assert tiers_64k == (512, 1024, 4096, 8192, 65536)
+    tiers_64k_2048 = a2a_ops._select_recv_capacity_tiers(
+        65536, min_cap=128, include_2048=True
+    )
+    assert tiers_64k_2048 == (512, 1024, 2048, 4096, 8192, 65536)
+    assert a2a_ops._select_recv_capacity_tiers(
+        4096, min_cap=128, include_2048=True
+    ) == (4096,)
+    assert int(a2a_ops._select_tier_branch_idx(jnp.int32(2048), tiers_64k_2048)) == 2
+    assert int(a2a_ops._select_tier_branch_idx(jnp.int32(2049), tiers_64k_2048)) == 3
 
     expected_idx = [
         (0, 0),
@@ -1415,6 +1424,135 @@ def test_ergo_ep_all_to_all_local_tiered_switch_emits_case():
         assert f"tensor<{cap}x2x4096xbf16>" in mlir
     # Combine stays in (2, 4096) until the post-reduction reshape to hidden=8192.
     assert "tensor<2048x8192xbf16>" not in mlir
+
+
+def test_recv_tier_2048_env_default_off_prebuild_key_and_mlir_case(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_RECV_TIER_2048`` is default-off, hashed, and emits 2048."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_RECV_TIER_2048", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048 is False
+    assert (
+        "VLLM_TPU_ERGO_EP_RECV_TIER_2048" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_RECV_TIER_2048"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_RECV_TIER_2048", "1")
+    assert envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048 is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_RECV_TIER_2048"]
+        is True
+    )
+
+    built_ops: list[tuple[str, object]] = []
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            device=torch.device("cpu"),
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_RECV_TIER_2048", False)
+        op_off = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_RECV_TIER_2048", True)
+        op_on = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        assert op_off is not None and op_on is not None
+        assert op_off[0] is not op_on[0]
+        assert len(built_ops) == 2
+
+    ep_size, num_experts, t_shard, topk = 32, 256, 256, 4
+    e_local = num_experts // ep_size
+    hidden, inter = 8192, 4096
+    seen_r2a_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _recording_r2a(x, out, *a, **kw):
+        del a, kw
+        seen_r2a_shapes.append((x.shape, out.shape))
+        return out + x[:1].sum().astype(out.dtype) * 0
+
+    def _recording_gmm(lhs, rhs, *a, **kw):
+        del a, kw
+        return jnp.zeros((lhs.shape[0], rhs.shape[-1]), dtype=lhs.dtype) + (
+            lhs[:, :1].astype(lhs.dtype) * 0
+        )
+
+    with (
+        patch.object(jax.lax, "ragged_all_to_all", _recording_r2a),
+        patch.object(fused_moe_gmm, "gmm_wrapper", _recording_gmm),
+    ):
+        exp = jax.export.export(
+            jax.jit(
+                lambda x, w1, w2, w1s, w2s, tw, ti, eos, rk: (
+                    a2a_ops.ergo_ep_all_to_all_local(
+                        x,
+                        w1,
+                        w2,
+                        w1s,
+                        w2s,
+                        tw,
+                        ti,
+                        eos,
+                        rk,
+                        ep_size=ep_size,
+                        num_experts=num_experts,
+                        topk=topk,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        recv_tier_2048=True,
+                    )
+                )
+            ),
+            platforms=["tpu"],
+        )(
+            jax.ShapeDtypeStruct((t_shard, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e_local, hidden, inter), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, inter, hidden), jnp.float4_e2m1fn),
+            jax.ShapeDtypeStruct((e_local, hidden // 32, 1, inter), jnp.float32),
+            jax.ShapeDtypeStruct((e_local, inter // 32, 1, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.float32),
+            jax.ShapeDtypeStruct((t_shard, topk), jnp.int32),
+            jax.ShapeDtypeStruct((e_local, hidden), jnp.float32),
+            jax.ShapeDtypeStruct((1, 1), jnp.int32),
+        )
+    assert sorted(
+        {
+            out_s[0]
+            for x_s, out_s in seen_r2a_shapes
+            if len(out_s) == 3 and x_s[0] == 1024
+        }
+    ) == [512, 1024, 2048, 4096, 8192, 32768]
+    mlir = exp.mlir_module()
+    assert "stablehlo.case" in mlir
+    for cap in (512, 1024, 2048, 4096, 8192, 32768):
+        assert f"tensor<{cap}x2x4096xbf16>" in mlir
 
 
 @pytest.mark.parametrize("chunk_rows", [5, 8])

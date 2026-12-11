@@ -2558,6 +2558,8 @@ def test_tpu_abstract_mesh_dyn_replica_skips_decode_all_reduce():
     assert "all_reduce" not in hlo_t16_dr
     assert "all_reduce" not in hlo_t128_off
     assert "all_reduce" in hlo_t128_on
+    assert "gather_offload" not in hlo_t128_on
+    assert "precision = [HIGHEST, HIGHEST]" in hlo_t128_on
 
 
 if __name__ == "__main__":

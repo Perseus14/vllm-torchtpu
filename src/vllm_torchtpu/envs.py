@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_DYN_REPLICA: bool = False
+    VLLM_TPU_ERGO_EP_RECV_TIER_2048: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
@@ -1511,6 +1512,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routing smaller buckets strictly through copy0.
     "VLLM_TPU_ERGO_EP_DYN_REPLICA": env_bool(
         "VLLM_TPU_ERGO_EP_DYN_REPLICA", default=False
+    ),
+    # Add 2048 to Ergo EP All-to-All receive capacity tiers for large buckets
+    # (full_cap > 4096), halving dispatch/compute/norm buffer capacities when
+    # per-rank max_recv falls in (1024, 2048].
+    "VLLM_TPU_ERGO_EP_RECV_TIER_2048": env_bool(
+        "VLLM_TPU_ERGO_EP_RECV_TIER_2048", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

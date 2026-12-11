@@ -74,6 +74,7 @@ _GATHER_CHUNK_ROWS = 1024
 # buckets (full_cap > _MID_GMM_MAX_ROWS), avoiding 1 GiB+ HBM transfers when
 # live rows per core are small (e.g. steady-state single-prompt prefill).
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
+_RECV_CAPACITY_TIERS_WITH_2048 = (512, 1024, 2048, 4096, 8192)
 _DP_INTERLEAVE_MIN_T_SHARD = 32
 _EXPERT_SPLIT2_MIN_T_SHARD = 64
 _DYN_REPLICA_MIN_T_SHARD = 128
@@ -287,6 +288,7 @@ def _select_dynamic_replica_slots(
     n_iters: int = _DYN_REPLICA_ITERS,
 ) -> jax.Array:
     """Route each entry in ``clipped_ids`` to a load-balanced replica slot."""
+    num_copies = slot_map.shape[0]
     rank_grid = slot_map // e_local
     if balance_es2_phases:
         local_s = slot_map % e_local
@@ -298,27 +300,28 @@ def _select_dynamic_replica_slots(
         num_buckets = ep_size
 
     # Binary unique mask M[e, b] so repeated blind-fallback entries in slot_map
-    # do not double-count load in multiplicative-weight updates.
-    bucket_iota = jnp.arange(num_buckets, dtype=jnp.int32)[None, None, :]
-    mask = jnp.any(bucket_grid[:, :, None] == bucket_iota, axis=0).astype(jnp.float32)
+    # do not double-count load in multiplicative-weight updates. Reusing
+    # bucket_oh for probs avoids SparseCore gather offload that stalls AG/a2a.
+    bucket_oh = jax.nn.one_hot(bucket_grid, num_buckets, dtype=jnp.float32)
+    mask = jnp.minimum(bucket_oh.sum(axis=0), 1.0)
     dup_cnt = (
         (slot_map[:, None, :] == slot_map[None, :, :]).sum(axis=0).astype(jnp.float32)
     )
 
     w = mask / jnp.maximum(mask.sum(axis=1, keepdims=True), 1.0)
     ec = global_ec.astype(jnp.float32)
+    # Row-normalized w keeps sum(ec @ w) == sum(ec) invariant across iterations,
+    # eliminating a scalar reduction inside every unrolled iteration.
+    mean_h = ec.sum() / float(num_buckets)
+    has_tokens = mean_h > 0.0
+    safe_mean_h = jnp.maximum(mean_h, 1.0)
     for _ in range(n_iters):
         h = ec @ w
-        mean_h = h.mean()
-        scale = jnp.power(
-            jnp.maximum(mean_h, 1.0) / jnp.maximum(h, 1.0),
-            _DYN_REPLICA_DAMP,
-        )
-        w = w * jnp.where(mean_h > 0.0, scale, 1.0)[None, :]
+        scale = jnp.power(safe_mean_h / jnp.maximum(h, 1.0), _DYN_REPLICA_DAMP)
+        w = w * jnp.where(has_tokens, scale, 1.0)[None, :]
         w = w / jnp.maximum(w.sum(axis=1, keepdims=True), 1e-12)
 
-    e_iota = jnp.arange(num_experts, dtype=jnp.int32)[None, :]
-    probs = w[e_iota, bucket_grid] / dup_cnt
+    probs = jnp.einsum("ceb,eb->ce", bucket_oh, w) / dup_cnt
     probs = probs / jnp.maximum(probs.sum(axis=0, keepdims=True), 1e-12)
     cdf_inner = jnp.cumsum(probs, axis=0)[:-1]
 
@@ -333,8 +336,19 @@ def _select_dynamic_replica_slots(
     h_val = h_val ^ (h_val >> jnp.uint32(15))
     u = (((h_val & jnp.uint32(0xFFF)).astype(jnp.float32)) + 0.5) * (1.0 / 4096.0)
 
-    copy_idx = (cdf_inner[:, clipped_ids] <= u[None, :]).sum(axis=0, dtype=jnp.int32)
-    return slot_map[copy_idx, clipped_ids]
+    # Share a single one-hot projection for both CDF lookup and slot selection so
+    # XLA keeps routing on TC/VPU without HBM/SC gather stalls before AG.
+    id_oh = jax.nn.one_hot(clipped_ids, num_experts, dtype=jnp.float32)
+    cdf_tok = id_oh @ cdf_inner.T
+    copy_idx = (cdf_tok <= u[:, None]).sum(axis=1, dtype=jnp.int32)
+    slot_tok = jnp.matmul(
+        id_oh,
+        slot_map.T.astype(jnp.float32),
+        precision=lax.Precision.HIGHEST,
+    ).astype(jnp.int32)
+    return (slot_tok * jax.nn.one_hot(copy_idx, num_copies, dtype=jnp.int32)).sum(
+        axis=1
+    )
 
 
 def _resolve_route_slots(
@@ -1412,13 +1426,18 @@ def _gather_rows_chunked(src: jax.Array, indices: jax.Array) -> jax.Array:
     )
 
 
-def _select_recv_capacity_tiers(full_cap: int, *, min_cap: int) -> tuple[int, ...]:
+def _select_recv_capacity_tiers(
+    full_cap: int, *, min_cap: int, include_2048: bool = False
+) -> tuple[int, ...]:
     """Return ascending receive capacity tiers for large buckets."""
     if full_cap <= _MID_GMM_MAX_ROWS:
         return (full_cap,)
-    return tuple(c for c in _RECV_CAPACITY_TIERS if min_cap < c < full_cap) + (
-        full_cap,
+    base_tiers = (
+        _RECV_CAPACITY_TIERS_WITH_2048
+        if include_2048 and _RECV_CAPACITY_TIERS == (512, 1024, 4096, 8192)
+        else _RECV_CAPACITY_TIERS
     )
+    return tuple(c for c in base_tiers if min_cap < c < full_cap) + (full_cap,)
 
 
 def _select_tier_branch_idx(max_recv: jax.Array, tiers: tuple[int, ...]) -> jax.Array:
@@ -1808,6 +1827,7 @@ class _SharedA2AKw(TypedDict):
     expert_split2: bool | None
     expert_split2_min_t_shard: int | None
     dyn_replica: bool | None
+    recv_tier_2048: bool | None
 
 
 class _LocalA2AKw(_SharedA2AKw):
@@ -2136,6 +2156,7 @@ def ergo_ep_all_to_all_local(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    recv_tier_2048: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -2194,6 +2215,11 @@ def ergo_ep_all_to_all_local(
         bool(envs.VLLM_TPU_ERGO_EP_DYN_REPLICA)
         if dyn_replica is None
         else bool(dyn_replica)
+    )
+    use_recv_tier_2048 = (
+        bool(envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048)
+        if recv_tier_2048 is None
+        else bool(recv_tier_2048)
     )
     has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
     # Launch global_ec psum before DP interleave so XLA LHS can overlap the 1 KiB
@@ -2402,7 +2428,9 @@ def ergo_ep_all_to_all_local(
             return out_joined
 
         es2_tiers = _select_recv_capacity_tiers(
-            max_full_cap, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+            max_full_cap,
+            min_cap=_PREFIX_TILE_M if split_dispatch else 0,
+            include_2048=use_recv_tier_2048,
         )
         if len(es2_tiers) == 1:
             es2_res = run_es2_tier(tier_cap=es2_tiers[0])
@@ -2523,7 +2551,9 @@ def ergo_ep_all_to_all_local(
             return combine_res
 
         tiers = _select_recv_capacity_tiers(
-            full_recv_capacity, min_cap=_PREFIX_TILE_M if split_dispatch else 0
+            full_recv_capacity,
+            min_cap=_PREFIX_TILE_M if split_dispatch else 0,
+            include_2048=use_recv_tier_2048,
         )
         if len(tiers) == 1:
             tier_res = run_tier(tier_cap=tiers[0])
@@ -2602,6 +2632,7 @@ def ergo_ep_all_to_all(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    recv_tier_2048: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -2640,6 +2671,7 @@ def ergo_ep_all_to_all(
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
         "dyn_replica": dyn_replica,
+        "recv_tier_2048": recv_tier_2048,
     }
 
     base_args: tuple[jax.Array, ...] = (
@@ -2758,6 +2790,7 @@ def _build_ergo_ep_a2a_op(
     expert_split2: bool = False,
     expert_split2_min_t_shard: int = _EXPERT_SPLIT2_MIN_T_SHARD,
     dyn_replica: bool = False,
+    recv_tier_2048: bool = False,
     include_shared_expert: bool = False,
 ) -> Callable[..., Any]:
     effective_slots = num_experts if num_slots is None else num_slots
@@ -2792,6 +2825,7 @@ def _build_ergo_ep_a2a_op(
         expert_split2,
         es2_min_key,
         dyn_replica_key,
+        recv_tier_2048,
         include_shared_expert,
     )
     cached = _OPS.get(key)
@@ -2822,6 +2856,7 @@ def _build_ergo_ep_a2a_op(
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
         "dyn_replica": dyn_replica,
+        "recv_tier_2048": recv_tier_2048,
     }
 
     def run_bf16(
@@ -3151,6 +3186,7 @@ def prebuild_ergo_ep_all_to_all(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    recv_tier_2048: bool | None = None,
     include_shared_expert: bool = False,
 ) -> tuple[Callable[..., Any], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
@@ -3229,6 +3265,11 @@ def prebuild_ergo_ep_all_to_all(
         if dyn_replica is None
         else bool(dyn_replica)
     )
+    use_recv_tier_2048 = (
+        bool(envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048)
+        if recv_tier_2048 is None
+        else bool(recv_tier_2048)
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -3255,6 +3296,7 @@ def prebuild_ergo_ep_all_to_all(
         expert_split2=use_es2,
         expert_split2_min_t_shard=es2_min_t,
         dyn_replica=use_dyn_replica,
+        recv_tier_2048=use_recv_tier_2048,
         include_shared_expert=include_shared_expert,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
@@ -3263,7 +3305,7 @@ def prebuild_ergo_ep_all_to_all(
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
         " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | es2=%s (min_t=%d)"
-        " | dyn_replica=%s | overlap_shared=%s",
+        " | dyn_replica=%s | recv_tier_2048=%s | overlap_shared=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -3283,6 +3325,7 @@ def prebuild_ergo_ep_all_to_all(
         use_es2,
         es2_min_t,
         use_dyn_replica,
+        use_recv_tier_2048,
         include_shared_expert,
     )
     return op, rank_buf
