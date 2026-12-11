@@ -236,6 +236,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
+    VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1517,6 +1518,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS": env_bool(
         "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", default=False
     ),
+    # Opt-in: lower Ergo's sequence-parallel token threshold from
+    # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank
+    # (num_tokens >= 128 at TP=8) so VER_128 runs on the SP path.
+    "VLLM_TPU_ERGO_DECODE_SP": env_bool("VLLM_TPU_ERGO_DECODE_SP", default=False),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }
 

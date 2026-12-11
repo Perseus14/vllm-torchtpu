@@ -60,6 +60,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
@@ -81,6 +82,22 @@ _STACKED_EXPERT_SUFFIXES = (
     ".feed_forward.up_proj_scale",
     ".feed_forward.down_proj_scale",
 )
+_DECODE_SP_MIN_TOKENS_PER_RANK = 16
+
+
+def _use_ergo_sequence_parallel(num_tokens: int | torch.SymInt, tp_size: int) -> bool:
+    """Whether Ergo uses sequence parallelism for ``num_tokens`` across ``tp_size``."""
+    if not envs.VLLM_TPU_ERGO_DECODE_SP:
+        return dense_sequence_parallel.use_sequence_parallel(num_tokens, tp_size)
+    min_per_rank = min(
+        dense_sequence_parallel.MIN_TOKENS_PER_RANK,
+        _DECODE_SP_MIN_TOKENS_PER_RANK,
+    )
+    return (
+        shape_variants.can_branch_on_token_count()
+        and num_tokens % tp_size == 0
+        and num_tokens // tp_size >= min_per_rank
+    )
 
 
 class ErgoAttention(nn.Module):
@@ -319,7 +336,7 @@ class ErgoModel(nn.Module):
         num_tokens = x.shape[0]
         sp = False
         if self.tp_size > 1:
-            sp = dense_sequence_parallel.use_sequence_parallel(num_tokens, self.tp_size)
+            sp = _use_ergo_sequence_parallel(num_tokens, self.tp_size)
             tp_rank_buf = cast(torch.Tensor, self._tp_rank_buf)
             x = (
                 dense_sequence_parallel.slice_token_shard(

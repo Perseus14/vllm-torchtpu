@@ -1991,3 +1991,176 @@ def test_sequence_parallel_trace_signatures_match(ergo, monkeypatch):
     assert signatures[0] == signatures[1] == signatures[2]
     assert all(fp is not None for fp in fingerprints)
     assert trace_rank(1, max_len=10, buckets=(4, 8, 10)) == (signatures, fingerprints)
+
+
+def test_decode_sp_flag_default_and_compile_hashed(ergo, monkeypatch):
+    """``VLLM_TPU_ERGO_DECODE_SP`` is default-off, compile-hashed, and Ergo-only."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import shape_variants, tpu_compiler
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_DECODE_SP", raising=False)
+    assert envs.VLLM_TPU_ERGO_DECODE_SP is False
+    assert "VLLM_TPU_ERGO_DECODE_SP" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_DECODE_SP"] is False
+
+    with shape_variants.warmup():
+        assert dense_sequence_parallel.MIN_TOKENS_PER_RANK == 128
+        assert ergo._use_ergo_sequence_parallel(128, 8) is False
+        assert ergo._use_ergo_sequence_parallel(1024, 8) is True
+
+        monkeypatch.setenv("VLLM_TPU_ERGO_DECODE_SP", "1")
+        assert envs.VLLM_TPU_ERGO_DECODE_SP is True
+        assert (
+            tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_DECODE_SP"] is True
+        )
+        assert ergo._use_ergo_sequence_parallel(128, 8) is True
+        assert ergo._use_ergo_sequence_parallel(64, 8) is False
+        assert ergo._use_ergo_sequence_parallel(130, 8) is False
+        # Dense sequence-parallel helper stays unchanged for other models.
+        assert dense_sequence_parallel.MIN_TOKENS_PER_RANK == 128
+        assert dense_sequence_parallel.use_sequence_parallel(128, 8) is False
+
+
+@torch.inference_mode()
+def test_decode_sp_t_shard16_parity_and_signatures(ergo, monkeypatch):
+    """With ``VLLM_TPU_ERGO_DECODE_SP=1``, ``t_shard=16`` uses SP and matches ref."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    tp = 2
+    tokens = 32  # t_shard == 16 (< dense MIN_TOKENS_PER_RANK=128)
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "0")
+    monkeypatch.setenv("VLLM_TPU_ERGO_DECODE_SP", "1")
+    assert dense_sequence_parallel.MIN_TOKENS_PER_RANK == 128
+
+    config = _tiny_config(
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=8,
+        shared_intermediate_size=24,
+    )
+    ckpt = _checkpoint(config, torch.bfloat16, seed=93)
+    input_ids = torch.arange(tokens) % config.vocab_size
+    positions = torch.arange(tokens)
+
+    ref_lm = _build(
+        ergo.ErgoForCausalLM,
+        torch.bfloat16,
+        vllm_config=_vllm_config(config, torch.bfloat16),
+    )
+    _load(ref_lm, ckpt)
+    ref_out = ref_lm(input_ids, positions)
+
+    lms = _build_tp_causal_lms(
+        ergo, moe_module, monkeypatch, config, ckpt, tp=tp, dtype=torch.bfloat16
+    )
+    mock = TPCollectiveMock(tp)
+    _patch_ergo_collectives(ergo, moe_module, monkeypatch, mock)
+
+    rank_results: list[object] = [None] * tp
+
+    def run_rank(rank: int) -> None:
+        rank_results[rank] = lms[rank](input_ids, positions)
+
+    with shape_variants.warmup():
+        _run_tp_threads(tp, mock, run_rank)
+
+    for res in rank_results:
+        torch.testing.assert_close(res, ref_out, rtol=0, atol=0.1)
+
+    num_layers = config.num_hidden_layers
+    moe_layers = num_layers - config.num_dense_blocks
+    assert mock.calls == {
+        "all_reduce": 1,
+        "reduce_scatter": 2 * config.num_dense_blocks + 3 * moe_layers,
+        "all_gather": 2 * num_layers + 1,
+    }
+
+    # Verify Dynamo signatures/fingerprints match across non-SP (16) and SP (32)
+    # including max_len == 32 (SP threshold = 16 * tp).
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    trace_config = _tiny_config(
+        num_hidden_layers=2,
+        num_dense_blocks=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=4,
+        shared_intermediate_size=24,
+    )
+    trace_ckpt = _checkpoint(trace_config, torch.bfloat16, seed=94)
+    sp_lms = _build_tp_causal_lms(
+        ergo, moe_module, monkeypatch, trace_config, trace_ckpt, tp=tp
+    )
+    for lm in sp_lms:
+        for layer in lm.model.layers:
+            if isinstance(layer.feed_forward, moe_module.ErgoMoE):
+                monkeypatch.setattr(
+                    layer.feed_forward,
+                    "_cpu_ep_all_to_all",
+                    lambda x_shard, _w, _i: x_shard.clone(),
+                )
+    tp_group = SimpleNamespace(
+        world_size=tp,
+        rank_in_group=0,
+        all_reduce=lambda x: x,
+        all_gather=lambda x, dim=0: x.repeat(tp, 1),
+        reduce_scatter=lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", tp_group.all_reduce)
+    monkeypatch.setattr(
+        ergo, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_all_reduce", tp_group.all_reduce
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(moe_module, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", tp_group.all_gather
+    )
+
+    sigs: list[tuple[object, ...]] = []
+    fps: list[str | None] = []
+    state = token_padding.TokenPaddingState.create(32, torch.device("cpu"))
+    state.update(10, 32)
+    token_padding.set_padding_state(state)
+
+    def capture(gm: torch.fx.GraphModule, _inputs: object):
+        sigs.append(shape_variants.graph_signature(gm))
+        fps.append(graph_fingerprint._graph_fingerprint(gm))
+        out_nodes = [n for n in gm.graph.nodes if n.op == "output"]
+        n_out = (
+            len(out_nodes[0].args[0]) if isinstance(out_nodes[0].args[0], tuple) else 1
+        )
+        return lambda *_args: (
+            torch.zeros(1, trace_config.hidden_size, dtype=torch.bfloat16)
+            if n_out == 1
+            else tuple(
+                torch.zeros(1, trace_config.hidden_size, dtype=torch.bfloat16)
+                for _ in range(n_out)
+            )
+        )
+
+    try:
+        with shape_variants.warmup():
+            for nt in (16, 32):
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    sp_lms[0].model, backend=capture, fullgraph=True
+                )
+                ids = torch.zeros(nt, dtype=torch.int32)
+                pos = torch.arange(nt, dtype=torch.int32)
+                torch._dynamo.mark_dynamic(ids, 0)
+                torch._dynamo.mark_dynamic(pos, 0)
+                compiled(ids, pos)
+    finally:
+        token_padding.set_padding_state(None)
+    assert len(sigs) == 2 and sigs[0] == sigs[1]
+    assert all(fp is not None for fp in fps)
