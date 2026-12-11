@@ -240,6 +240,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
+    VLLM_TPU_ERGO_RPA_DECODE_BLOCKS: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1544,6 +1545,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sizes (bq=8) when PRE/mixed buckets otherwise use large bq (>8).
     "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE": env_bool(
         "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", default=False
+    ),
+    # Opt-in: override RPAd (d_block_sizes) for Ergo TPU v7x GQA (head_dim=128,
+    # page_size=128) SWA-512 layers (sliding_window <= 512) to (1, 1024, 1, 1024)
+    # instead of default bkv=10240 (leaving global and larger SW untouched).
+    "VLLM_TPU_ERGO_RPA_DECODE_BLOCKS": env_bool(
+        "VLLM_TPU_ERGO_RPA_DECODE_BLOCKS", default=False
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank

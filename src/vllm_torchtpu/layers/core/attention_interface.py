@@ -452,6 +452,44 @@ def _ergo_rpa_small_q_base_blocks(
     return (8, 512, 8, 512) if is_swa_512 else (8, global_bkv_sz, 8, 512)
 
 
+def _ergo_rpa_tuned_d_block_sizes(
+    *,
+    max_num_tokens: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    pages_per_seq: int,
+    sliding_window: int | None,
+    kv_dtype: Any = None,
+    kv_layout: batched_rpa_configs.KVLayout | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Returns TPU v7x LLO-tuned RPAd ``(1, 1024, 1, 1024)`` for Ergo SWA-512."""
+    del max_num_tokens, kv_dtype
+    if not envs.VLLM_TPU_ERGO_RPA_DECODE_BLOCKS:
+        return None
+    if sliding_window is None or sliding_window > 512:
+        return None
+    if not _is_ergo_rpa_eligible(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sliding_window=sliding_window,
+        kv_layout=kv_layout,
+    ):
+        return None
+    return _ergo_rpa_clamp_block_sizes(
+        1,
+        1024,
+        1,
+        1024,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+    )
+
+
 def _ergo_rpa_tuned_m_block_sizes(
     *,
     max_num_tokens: int,
@@ -539,8 +577,11 @@ def _ergo_rpa_tuned_small_q_block_sizes(
 
 
 def _ergo_rpa_block_kwargs(**kwargs: Any) -> dict[str, Any]:
-    """Build Ergo RPAm and optional spec-decode split block-size kwargs."""
+    """Build Ergo RPAd, RPAm, and optional spec-decode split block-size kwargs."""
     block_kwargs: dict[str, Any] = {}
+    d_tuned = _ergo_rpa_tuned_d_block_sizes(**kwargs)
+    if d_tuned is not None:
+        block_kwargs["d_block_sizes"] = d_tuned
     tuned = _ergo_rpa_tuned_m_block_sizes(**kwargs)
     if tuned is not None:
         block_kwargs["m_block_sizes"] = tuned

@@ -151,6 +151,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
 | `VLLM_TPU_ERGO_RPA_TUNED_BLOCKS` | `False` | Opt-in. Overrides `RPAm` (`m_block_sizes`) for Ergo TPU v7x GQA (`head_dim=128`, `page_size=128`): `(8, 512, 8, 512)` SWA-512 / `(8, 4096, 8, 512)` FP8 global (`(8, 2048, 8, 512)` BF16 global/DSpark) for `<=256` token buckets and `(512, 512, 128, 512)` SWA-512 / `(256, 2048, 128, 512)` global for larger buckets. |
 | `VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE` | `False` | Opt-in. Splits contiguous small-query sequences (`q_len <= 8`, e.g., speculative-decode verify windows) at the start of `RpaCase.MIXED` onto `(8, 512, 8, 512)` SWA-512 / `(8, 4096, 8, 512)` FP8 global (`(8, 2048, 8, 512)` BF16) while keeping larger prefill chunks on large `m_block_sizes`. |
+| `VLLM_TPU_ERGO_RPA_DECODE_BLOCKS` | `False` | Opt-in. Overrides `RPAd` (`d_block_sizes`) for Ergo TPU v7x GQA (`head_dim=128`, `page_size=128`) SWA-512 layers (`sliding_window <= 512`) to `(1, 1024, 1, 1024)` instead of default `(1, 10240, 1, 10240)`; global and larger sliding-window layers remain untouched. |
 
 ### In-graph RoPE
 
