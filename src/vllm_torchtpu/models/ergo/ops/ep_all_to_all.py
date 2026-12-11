@@ -76,6 +76,9 @@ _GATHER_CHUNK_ROWS = 1024
 _RECV_CAPACITY_TIERS = (512, 1024, 4096, 8192)
 _DP_INTERLEAVE_MIN_T_SHARD = 32
 _EXPERT_SPLIT2_MIN_T_SHARD = 64
+_DYN_REPLICA_MIN_T_SHARD = 128
+_DYN_REPLICA_ITERS = 8
+_DYN_REPLICA_DAMP = 0.8
 _BF16_EXACT_MAX_EXPERTS = 256
 _COMBINE_T_CHUNK = 128
 _COMBINE_R_TILE = 1024
@@ -255,31 +258,138 @@ def build_expert_to_slot_map(
     )
 
 
-def compute_a2a_routing_tables(
+def _compute_global_expert_counts(
     topk_ids: jax.Array,
-    slot_map: jax.Array,
-    ep_size: int,
+    *,
     num_experts: int,
     axis_name: str,
+) -> jax.Array:
+    """All-reduce local valid expert counts across EP ranks before DP interleave."""
+    flat_ids = topk_ids.reshape(-1)
+    valid = (flat_ids >= 0) & (flat_ids < num_experts)
+    safe_ids = jnp.where(valid, flat_ids, num_experts)
+    local_ec = (
+        safe_ids[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+    ).sum(axis=0, dtype=jnp.int32)
+    return lax.psum(local_ec, axis_name=axis_name)
+
+
+def _select_dynamic_replica_slots(
+    clipped_ids: jax.Array,
+    slot_map: jax.Array,
+    global_ec: jax.Array,
     *,
-    num_slots: int | None = None,
-    topk: int | None = None,
-    me: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Sort local routes by destination slot and gather global send/recv tables."""
-    effective_slots = num_experts if num_slots is None else num_slots
+    ep_size: int,
+    e_local: int,
+    num_experts: int,
+    me: jax.Array,
+    balance_es2_phases: bool,
+    n_iters: int = _DYN_REPLICA_ITERS,
+) -> jax.Array:
+    """Route each entry in ``clipped_ids`` to a load-balanced replica slot."""
+    rank_grid = slot_map // e_local
+    if balance_es2_phases:
+        local_s = slot_map % e_local
+        phase_grid = (local_s ^ (local_s >> 1)) & 1
+        bucket_grid = rank_grid * 2 + phase_grid
+        num_buckets = ep_size * 2
+    else:
+        bucket_grid = rank_grid
+        num_buckets = ep_size
+
+    # Binary unique mask M[e, b] so repeated blind-fallback entries in slot_map
+    # do not double-count load in multiplicative-weight updates.
+    bucket_iota = jnp.arange(num_buckets, dtype=jnp.int32)[None, None, :]
+    mask = jnp.any(bucket_grid[:, :, None] == bucket_iota, axis=0).astype(jnp.float32)
+    dup_cnt = (
+        (slot_map[:, None, :] == slot_map[None, :, :]).sum(axis=0).astype(jnp.float32)
+    )
+
+    w = mask / jnp.maximum(mask.sum(axis=1, keepdims=True), 1.0)
+    ec = global_ec.astype(jnp.float32)
+    for _ in range(n_iters):
+        h = ec @ w
+        mean_h = h.mean()
+        scale = jnp.power(
+            jnp.maximum(mean_h, 1.0) / jnp.maximum(h, 1.0),
+            _DYN_REPLICA_DAMP,
+        )
+        w = w * jnp.where(mean_h > 0.0, scale, 1.0)[None, :]
+        w = w / jnp.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+
+    e_iota = jnp.arange(num_experts, dtype=jnp.int32)[None, :]
+    probs = w[e_iota, bucket_grid] / dup_cnt
+    probs = probs / jnp.maximum(probs.sum(axis=0, keepdims=True), 1e-12)
+    cdf_inner = jnp.cumsum(probs, axis=0)[:-1]
+
+    # Deterministic per-(rank, route) quasi-random U in (0, 1) over 4096 bins.
+    n_routes = clipped_ids.shape[0]
+    route_idx = jnp.arange(n_routes, dtype=jnp.uint32)
+    h_val = (route_idx * jnp.uint32(0x9E3779B1)) ^ (
+        me.astype(jnp.uint32) * jnp.uint32(0x85EBCA6B)
+    )
+    h_val = h_val ^ (h_val >> jnp.uint32(16))
+    h_val = h_val * jnp.uint32(0x7FEB352D)
+    h_val = h_val ^ (h_val >> jnp.uint32(15))
+    u = (((h_val & jnp.uint32(0xFFF)).astype(jnp.float32)) + 0.5) * (1.0 / 4096.0)
+
+    copy_idx = (cdf_inner[:, clipped_ids] <= u[None, :]).sum(axis=0, dtype=jnp.int32)
+    return slot_map[copy_idx, clipped_ids]
+
+
+def _resolve_route_slots(
+    topk_ids: jax.Array,
+    slot_map: jax.Array,
+    *,
+    ep_size: int,
+    num_experts: int,
+    effective_slots: int,
+    topk: int,
+    me: jax.Array,
+    axis_name: str,
+    dyn_replica: bool = False,
+    global_ec: jax.Array | None = None,
+    balance_es2_phases: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Map local ``topk_ids`` routes to logical slots and compute per-slot counts."""
+    t_shard = topk_ids.shape[0]
     flat_ids = topk_ids.reshape(-1)
     n_routes = flat_ids.shape[0]
     valid_flat = (flat_ids >= 0) & (flat_ids < num_experts)
     clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
-    if slot_map.ndim == 2 and slot_map.shape[0] > 1:
+    has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
+    if dyn_replica and has_replicas:
+        if t_shard >= _DYN_REPLICA_MIN_T_SHARD:
+            ec = (
+                _compute_global_expert_counts(
+                    topk_ids, num_experts=num_experts, axis_name=axis_name
+                )
+                if global_ec is None
+                else global_ec
+            )
+            chosen = _select_dynamic_replica_slots(
+                clipped_ids,
+                slot_map,
+                ec,
+                ep_size=ep_size,
+                e_local=effective_slots // ep_size,
+                num_experts=num_experts,
+                me=me,
+                balance_es2_phases=balance_es2_phases,
+            )
+            flat_slots = jnp.where(valid_flat, chosen, effective_slots)
+        else:
+            # Small buckets (e.g. decode) use copy0 only so extra slots stay empty.
+            flat_slots = jnp.where(
+                valid_flat, slot_map[0, clipped_ids], effective_slots
+            )
+    elif has_replicas:
         num_copies = slot_map.shape[0]
-        k_eff = topk_ids.shape[1] if topk is None else topk
         route_idx = jnp.arange(n_routes, dtype=jnp.int32)
         parity = (
-            ((route_idx // k_eff) + (route_idx % k_eff)) & 1
+            ((route_idx // topk) + (route_idx % topk)) & 1
             if num_copies == 2
-            else ((route_idx // k_eff) + (route_idx % k_eff)) % num_copies
+            else ((route_idx // topk) + (route_idx % topk)) % num_copies
         )
         flat_slots = jnp.where(
             valid_flat, slot_map[parity, clipped_ids], effective_slots
@@ -290,11 +400,44 @@ def compute_a2a_routing_tables(
     slot_counts = (
         flat_slots[:, None] == jnp.arange(effective_slots, dtype=jnp.int32)[None, :]
     ).sum(axis=0, dtype=jnp.int32)
+    return flat_slots, valid_flat, slot_counts
+
+
+def compute_a2a_routing_tables(
+    topk_ids: jax.Array,
+    slot_map: jax.Array,
+    ep_size: int,
+    num_experts: int,
+    axis_name: str,
+    *,
+    num_slots: int | None = None,
+    topk: int | None = None,
+    me: jax.Array | None = None,
+    dyn_replica: bool = False,
+    global_ec: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Sort local routes by destination slot and gather global send/recv tables."""
+    effective_slots = num_experts if num_slots is None else num_slots
+    n_routes = topk_ids.size
+    k_eff = topk_ids.shape[1] if topk is None else topk
+    rank_idx = lax.axis_index(axis_name) if me is None else me
+    flat_slots, valid_flat, slot_counts = _resolve_route_slots(
+        topk_ids,
+        slot_map,
+        ep_size=ep_size,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=k_eff,
+        me=rank_idx,
+        axis_name=axis_name,
+        dyn_replica=dyn_replica,
+        global_ec=global_ec,
+        balance_es2_phases=False,
+    )
 
     # Use 2D ragged_all_to_all instead of all_gather so ep_counts always lowers
     # to async SparseCore comms (unaffected by the SC all_gather offload floor),
     # letting XLA LHS overlap argsort/gather/send_buf with the collective wait.
-    rank_idx = lax.axis_index(axis_name) if me is None else me
     ones = jnp.ones((ep_size,), dtype=jnp.int32)
     all_counts = lax.ragged_all_to_all(
         slot_counts[None, :],
@@ -1664,6 +1807,7 @@ class _SharedA2AKw(TypedDict):
     fuse_retile_prefix: bool | None
     expert_split2: bool | None
     expert_split2_min_t_shard: int | None
+    dyn_replica: bool | None
 
 
 class _LocalA2AKw(_SharedA2AKw):
@@ -1718,9 +1862,12 @@ def _prepare_es2_routing(
     me: jax.Array,
     split_dispatch: bool,
     fuse_dispatch_gather: bool,
+    dyn_replica: bool = False,
+    global_ec: jax.Array | None = None,
 ) -> _Es2Prep:
     """Partition local slots 50/50 via Gray-code parity and build 2-phase tables."""
     t_shard = x_shard.shape[0]
+    n_routes = topk_ids.size
     e0_slots = tuple(s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 0)
     e1_slots = tuple(s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 1)
     e0_local, e1_local = len(e0_slots), len(e1_slots)
@@ -1736,28 +1883,19 @@ def _prepare_es2_routing(
     e0_idx_arr = jnp.asarray(e0_slots, dtype=jnp.int32)
     e1_idx_arr = jnp.asarray(e1_slots, dtype=jnp.int32)
 
-    flat_ids = topk_ids.reshape(-1)
-    n_routes = flat_ids.shape[0]
-    valid_flat = (flat_ids >= 0) & (flat_ids < num_experts)
-    clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
-    if slot_map.ndim == 2 and slot_map.shape[0] > 1:
-        num_copies = slot_map.shape[0]
-        route_idx = jnp.arange(n_routes, dtype=jnp.int32)
-        parity = (
-            ((route_idx // topk) + (route_idx % topk)) & 1
-            if num_copies == 2
-            else ((route_idx // topk) + (route_idx % topk)) % num_copies
-        )
-        flat_slots = jnp.where(
-            valid_flat, slot_map[parity, clipped_ids], effective_slots
-        )
-    else:
-        slot_1d = slot_map.reshape((num_experts,))
-        flat_slots = jnp.where(valid_flat, slot_1d[clipped_ids], effective_slots)
-
-    slot_counts = (
-        flat_slots[:, None] == jnp.arange(effective_slots, dtype=jnp.int32)[None, :]
-    ).sum(axis=0, dtype=jnp.int32)
+    flat_slots, valid_flat, slot_counts = _resolve_route_slots(
+        topk_ids,
+        slot_map,
+        ep_size=ep_size,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=me,
+        axis_name=axis_name,
+        dyn_replica=dyn_replica,
+        global_ec=global_ec,
+        balance_es2_phases=True,
+    )
     ones = jnp.ones((ep_size,), dtype=jnp.int32)
     all_counts = lax.ragged_all_to_all(
         slot_counts[None, :],
@@ -1997,6 +2135,7 @@ def ergo_ep_all_to_all_local(
     fuse_retile_prefix: bool | None = None,
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
+    dyn_replica: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -2046,6 +2185,27 @@ def ergo_ep_all_to_all_local(
         and t_shard > min_t_shard
         and t_shard % dp_size == 0
     )
+    slot_map = (
+        slot_map_override.reshape((-1, num_experts))
+        if slot_map_override is not None
+        else jnp.asarray(expert_to_slot, dtype=jnp.int32)
+    )
+    use_dyn_replica = (
+        bool(envs.VLLM_TPU_ERGO_EP_DYN_REPLICA)
+        if dyn_replica is None
+        else bool(dyn_replica)
+    )
+    has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
+    # Launch global_ec psum before DP interleave so XLA LHS can overlap the 1 KiB
+    # collective with both DP all-to-alls and sequence-parallel AG; global counts
+    # across EP ranks are invariant to DP interleave.
+    global_ec = (
+        _compute_global_expert_counts(
+            topk_ids, num_experts=num_experts, axis_name=axis_name
+        )
+        if use_dyn_replica and has_replicas and t_shard >= _DYN_REPLICA_MIN_T_SHARD
+        else None
+    )
     if use_dp_interleave:
         assert dp_groups is not None
         x_shard, topk_weights, topk_ids = _dp_interleave_inputs(
@@ -2061,11 +2221,6 @@ def ergo_ep_all_to_all_local(
     e_local = effective_slots // ep_size
     n_routes = t_shard * topk
     me = rank[0, 0]
-    slot_map = (
-        slot_map_override.reshape((-1, num_experts))
-        if slot_map_override is not None
-        else jnp.asarray(expert_to_slot, dtype=jnp.int32)
-    )
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale is not None and w2_scale.ndim == 3:
@@ -2158,6 +2313,8 @@ def ergo_ep_all_to_all_local(
             me=me,
             split_dispatch=split_dispatch,
             fuse_dispatch_gather=use_fused_dispatch,
+            dyn_replica=use_dyn_replica,
+            global_ec=global_ec,
         )
 
         def run_es2_tier(
@@ -2281,6 +2438,8 @@ def ergo_ep_all_to_all_local(
             num_slots=effective_slots,
             topk=topk,
             me=me,
+            dyn_replica=use_dyn_replica,
+            global_ec=global_ec,
         )
 
         input_offsets_1 = lax.dynamic_slice(
@@ -2442,6 +2601,7 @@ def ergo_ep_all_to_all(
     fuse_retile_prefix: bool | None = None,
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
+    dyn_replica: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
     shared_down_w: jax.Array | None = None,
@@ -2479,6 +2639,7 @@ def ergo_ep_all_to_all(
         "fuse_retile_prefix": fuse_retile_prefix,
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
+        "dyn_replica": dyn_replica,
     }
 
     base_args: tuple[jax.Array, ...] = (
@@ -2596,12 +2757,16 @@ def _build_ergo_ep_a2a_op(
     fuse_retile_prefix: bool = False,
     expert_split2: bool = False,
     expert_split2_min_t_shard: int = _EXPERT_SPLIT2_MIN_T_SHARD,
+    dyn_replica: bool = False,
     include_shared_expert: bool = False,
 ) -> Callable[..., Any]:
     effective_slots = num_experts if num_slots is None else num_slots
     copies_key = slot_map_copies if use_slot_map_input else 0
     idp_min_key = dp_interleave_min_t_shard if dp_groups is not None else 0
     es2_min_key = expert_split2_min_t_shard if expert_split2 else 0
+    dyn_replica_key = (
+        dyn_replica if (use_slot_map_input and slot_map_copies > 1) else False
+    )
     key = (
         ep_size,
         num_experts,
@@ -2626,6 +2791,7 @@ def _build_ergo_ep_a2a_op(
         fuse_retile_prefix,
         expert_split2,
         es2_min_key,
+        dyn_replica_key,
         include_shared_expert,
     )
     cached = _OPS.get(key)
@@ -2655,6 +2821,7 @@ def _build_ergo_ep_a2a_op(
         "fuse_retile_prefix": fuse_retile_prefix,
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
+        "dyn_replica": dyn_replica,
     }
 
     def run_bf16(
@@ -2983,6 +3150,7 @@ def prebuild_ergo_ep_all_to_all(
     fuse_retile_prefix: bool | None = None,
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
+    dyn_replica: bool | None = None,
     include_shared_expert: bool = False,
 ) -> tuple[Callable[..., Any], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
@@ -3056,6 +3224,11 @@ def prebuild_ergo_ep_all_to_all(
         if expert_split2_min_t_shard is None
         else int(expert_split2_min_t_shard)
     )
+    use_dyn_replica = (
+        bool(envs.VLLM_TPU_ERGO_EP_DYN_REPLICA)
+        if dyn_replica is None
+        else bool(dyn_replica)
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -3081,6 +3254,7 @@ def prebuild_ergo_ep_all_to_all(
         fuse_retile_prefix=use_fused_retile,
         expert_split2=use_es2,
         expert_split2_min_t_shard=es2_min_t,
+        dyn_replica=use_dyn_replica,
         include_shared_expert=include_shared_expert,
     )
     rank_buf = get_rank_buffer(mesh_index, device)
@@ -3089,7 +3263,7 @@ def prebuild_ergo_ep_all_to_all(
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
         " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | es2=%s (min_t=%d)"
-        " | overlap_shared=%s",
+        " | dyn_replica=%s | overlap_shared=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -3108,6 +3282,7 @@ def prebuild_ergo_ep_all_to_all(
         use_fused_retile,
         use_es2,
         es2_min_t,
+        use_dyn_replica,
         include_shared_expert,
     )
     return op, rank_buf

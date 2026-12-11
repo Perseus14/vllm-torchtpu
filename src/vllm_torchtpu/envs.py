@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
     VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
+    VLLM_TPU_ERGO_EP_DYN_REPLICA: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
@@ -1504,6 +1505,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dispatch/combine collectives with TensorCore MoE compute at 1x weight reads.
     "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2": env_bool(
         "VLLM_TPU_ERGO_EP_EXPERT_SPLIT2", default=False
+    ),
+    # Dynamically balance multi-copy EP expert replica selection on large
+    # buckets (t_shard >= 128) using per-batch global expert counts while
+    # routing smaller buckets strictly through copy0.
+    "VLLM_TPU_ERGO_EP_DYN_REPLICA": env_bool(
+        "VLLM_TPU_ERGO_EP_DYN_REPLICA", default=False
     ),
     # Optional JSON path or gs:// URI providing per-MoE-layer static expert_to_slot
     # permutations for Ergo EP load balancing (off when empty).

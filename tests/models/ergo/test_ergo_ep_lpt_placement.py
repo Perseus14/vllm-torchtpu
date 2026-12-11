@@ -809,6 +809,8 @@ def _run_jax_shard_map_slot_map_case(
     t_shard: int = 3,
     fuse_combine_reduce: bool = False,
     dec_gmm_all: bool = False,
+    dyn_replica: bool = False,
+    expert_split2: bool = False,
 ) -> None:
     ep, num_experts, topk = 4, 16, 4
     replicated = mode == "v2_replica"
@@ -842,6 +844,8 @@ def _run_jax_shard_map_slot_map_case(
                 str(t_shard),
                 str(int(fuse_combine_reduce)),
                 str(int(dec_gmm_all)),
+                str(int(dyn_replica)),
+                str(int(expert_split2)),
             ],
             env=env,
             capture_output=True,
@@ -1019,6 +1023,8 @@ def _run_jax_shard_map_slot_map_case(
             gmm_mid_tiling=dec_gmm_all,
             gmm_scale_buf3=dec_gmm_all,
             fuse_gmm_relu2=dec_gmm_all,
+            expert_split2=expert_split2,
+            dyn_replica=dyn_replica,
         )
         jitted_idp = jax.jit(
             lambda *a: a2a_ops.ergo_ep_all_to_all(
@@ -1132,6 +1138,25 @@ def test_jax_shard_map_dec_gmm_all_flags_on_parity():
         t_shard=36,
         fuse_combine_reduce=True,
         dec_gmm_all=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("t_shard", "expert_split2"),
+    [(16, False), (128, True)],
+    ids=["t16_copy0", "t128_es2_dyn"],
+)
+def test_jax_shard_map_dyn_replica_parity(t_shard: int, expert_split2: bool):
+    """CPU ``shard_map`` parity with ``dyn_replica=True`` on decode and ``t>=128``."""
+    _run_jax_shard_map_slot_map_case(
+        True,
+        mode="v2_replica",
+        dp_interleave=True,
+        t_shard=t_shard,
+        fuse_combine_reduce=True,
+        dec_gmm_all=True,
+        dyn_replica=True,
+        expert_split2=expert_split2,
     )
 
 
@@ -1745,7 +1770,12 @@ def test_ergo_8k_stack2_flags_ops_and_tpu_lowering(monkeypatch):
         fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
 
         def fake_jax_op(
-            name, fn, *, mesh, input_partition_specs, output_partition_specs
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
         ):
             del mesh, input_partition_specs, output_partition_specs
             built_ops.append((name, fn))
@@ -2037,7 +2067,12 @@ def test_ergo_dec_gmm_flags_ops_and_tpu_lowering(monkeypatch):
         fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
 
         def fake_jax_op(
-            name, fn, *, mesh, input_partition_specs, output_partition_specs
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
         ):
             del mesh, input_partition_specs, output_partition_specs
             built_ops.append((name, fn))
@@ -2235,6 +2270,296 @@ def test_ergo_packed_bf16_scale_flag_and_tpu_lowering(monkeypatch):
     assert "s32[" in hlo or "i32" in hlo
 
 
+def test_dyn_replica_env_default_off_and_prebuild_key(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_DYN_REPLICA`` is default-off, hashed, and keys replicas."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_DYN_REPLICA", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_DYN_REPLICA is False
+    assert "VLLM_TPU_ERGO_EP_DYN_REPLICA" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DYN_REPLICA"] is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_DYN_REPLICA", "1")
+    assert envs.VLLM_TPU_ERGO_EP_DYN_REPLICA is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DYN_REPLICA"] is True
+    )
+
+    built_ops: list[tuple[str, object]] = []
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            device=torch.device("cpu"),
+        )
+        # Single-copy slot maps share the cached op even when dyn_replica flips.
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", False)
+        op_s1_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, use_slot_map_input=True, num_slots=16, slot_map_copies=1
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", True)
+        op_s1_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, use_slot_map_input=True, num_slots=16, slot_map_copies=1
+        )
+        assert op_s1_off is not None and op_s1_on is not None
+        assert op_s1_off[0] is op_s1_on[0]
+
+        # Multi-copy placements key separately by dyn_replica.
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", False)
+        op_rep_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, use_slot_map_input=True, num_slots=20, slot_map_copies=2
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", True)
+        op_rep_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, use_slot_map_input=True, num_slots=20, slot_map_copies=2
+        )
+        assert op_rep_off is not None and op_rep_on is not None
+        assert op_rep_off[0] is not op_rep_on[0]
+        assert len(built_ops) == 3
+
+
+def test_dyn_replica_slot_selection_balances_load_and_copy0_small_buckets():
+    """Verify balanced ES2-phase replica selection, duplicate dedup, and copy0 guard."""
+    ep, num_experts, e_local = 4, 16, 6
+    effective_slots = ep * e_local
+    # copy0 places experts 0..15 in primary slots [0..3] of each rank (<=4/rank).
+    c0 = [
+        (g // (num_experts // ep)) * e_local + (g % (num_experts // ep))
+        for g in range(num_experts)
+    ]
+    # Replicate experts 1..3 across ranks 0..3 (extra slots [4,5]); keep expert 0
+    # un-replicated on rank 0 so co-resident experts 1..3 must offload rank 0.
+    c1 = list(c0)
+    c2 = list(c0)
+    c3 = list(c0)
+    for g in (1, 2, 3):
+        c1[g] = 1 * e_local + 4 + (g % 2)
+        c2[g] = 2 * e_local + 4 + (g % 2)
+        c3[g] = 3 * e_local + 4 + (g % 2)
+    # Give expert 4 only 2 copies repeated across 4 entries (2+2) to verify dedup.
+    c1[4] = c0[4]
+    c2[4] = 2 * e_local + 5
+    c3[4] = 2 * e_local + 5
+    slot_map = jnp.asarray([c0, c1, c2, c3], dtype=jnp.int32)
+    valid_sets = [{c0[g], c1[g], c2[g], c3[g]} for g in range(num_experts)]
+
+    # Skewed batch: all 128 tokens hit un-replicated expert 0 + replicated expert 1
+    # (both copy0 on rank 0) plus repeated-copy expert 4.
+    t_large, topk = 128, 3
+    topk_ids_large = jnp.broadcast_to(
+        jnp.array([[0, 1, 4]], dtype=jnp.int32), (t_large, topk)
+    )
+    global_ec = (
+        jnp.zeros((num_experts,), dtype=jnp.int32)
+        .at[0]
+        .set(ep * t_large)
+        .at[1]
+        .set(ep * t_large)
+        .at[4]
+        .set(ep * t_large)
+    )
+
+    flat_dyn, valid_dyn, counts_dyn = a2a_ops._resolve_route_slots(
+        topk_ids_large,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        global_ec=global_ec,
+        balance_es2_phases=True,
+    )
+    assert bool(jnp.all(valid_dyn))
+    chosen = np.asarray(flat_dyn).reshape(t_large, topk)
+    assert all(int(chosen[i, 0]) == c0[0] for i in range(t_large))
+    assert all(int(chosen[i, 1]) in valid_sets[1] for i in range(t_large))
+    assert all(int(chosen[i, 2]) in valid_sets[4] for i in range(t_large))
+    assert int(counts_dyn.sum()) == t_large * topk
+
+    # Compare ES2 phase-sum load and non-ES2 rank max load vs blind modulo parity.
+    _, _, counts_dyn_rank = a2a_ops._resolve_route_slots(
+        topk_ids_large,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        global_ec=global_ec,
+        balance_es2_phases=False,
+    )
+    _, _, counts_blind = a2a_ops._resolve_route_slots(
+        topk_ids_large,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=False,
+    )
+    e0_slots = [s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 0]
+    e1_slots = [s for s in range(e_local) if ((s ^ (s >> 1)) & 1) == 1]
+
+    def _es2_sum(cnt_arr: jax.Array) -> int:
+        mat = np.asarray(cnt_arr).reshape(ep, e_local)
+        return int(
+            mat[:, e0_slots].sum(axis=1).max() + mat[:, e1_slots].sum(axis=1).max()
+        )
+
+    assert _es2_sum(counts_dyn) < _es2_sum(counts_blind)
+    dyn_rank_max = int(
+        np.asarray(counts_dyn_rank).reshape(ep, e_local).sum(axis=1).max()
+    )
+    blind_rank_max = int(
+        np.asarray(counts_blind).reshape(ep, e_local).sum(axis=1).max()
+    )
+    assert dyn_rank_max < blind_rank_max
+
+    # All-padding global_ec == 0 must keep finite, valid slot assignments.
+    pad_ids = jnp.full((t_large, topk), -1, dtype=jnp.int32)
+    flat_pad, valid_pad, counts_pad = a2a_ops._resolve_route_slots(
+        pad_ids,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=jnp.int32(2),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        global_ec=jnp.zeros((num_experts,), dtype=jnp.int32),
+        balance_es2_phases=True,
+    )
+    assert not bool(jnp.any(valid_pad))
+    assert bool(jnp.all(flat_pad == effective_slots))
+    assert int(counts_pad.sum()) == 0
+
+    # Small bucket (t_shard=16 < 128) uses copy0 only -> zero hits on extra slots [4,5].
+    topk_ids_small = jnp.broadcast_to(
+        jnp.array([[0, 1, 4]], dtype=jnp.int32), (16, topk)
+    )
+    flat_small, _, counts_small = a2a_ops._resolve_route_slots(
+        topk_ids_small,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=effective_slots,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        global_ec=None,
+        balance_es2_phases=False,
+    )
+    assert np.array_equal(
+        np.asarray(flat_small),
+        np.tile(np.array([c0[0], c0[1], c0[4]], dtype=np.int32), 16),
+    )
+    assert int(np.asarray(counts_small).reshape(ep, e_local)[:, 4:].sum()) == 0
+
+
+def test_tpu_abstract_mesh_dyn_replica_skips_decode_all_reduce():
+    """TPU7x emits ``s32[256]`` ``all_reduce`` for ``t>=128`` and skips ``t<128``."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    ep, dp, num_experts, num_slots, topk = 4, 2, 16, 20, 2
+    hidden, inter = 256, 64
+    e_local = num_slots // ep
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+    dp_groups = a2a_ops.build_dp_peer_groups(ep, dp, (0, 2, 1, 3))
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    def _lower_hlo(t_shard: int, dyn_replica: bool) -> str:
+        args = (
+            _aval((ep * t_shard, hidden), jnp.bfloat16),
+            _aval((ep * e_local, hidden, inter), jnp.float4_e2m1fn),
+            _aval((ep * e_local, inter, hidden), jnp.float4_e2m1fn),
+            _aval((ep * e_local, hidden // 32, 1, inter), jnp.int32),
+            _aval((ep * e_local, inter // 32, 1, hidden), jnp.int32),
+            _aval((ep * t_shard, topk), jnp.bfloat16),
+            _aval((ep * t_shard, topk), jnp.int32),
+            _aval((ep * e_local, hidden), jnp.bfloat16),
+            _aval((ep, 1), jnp.int32),
+            _aval((ep, 2, num_experts), jnp.int32),
+        )
+        with jax.sharding.use_abstract_mesh(abstract_mesh):
+            return (
+                jax.jit(
+                    lambda *a: a2a_ops.ergo_ep_all_to_all(
+                        *a[:-1],
+                        mesh=abstract_mesh,
+                        ep_size=ep,
+                        num_experts=num_experts,
+                        topk=topk,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        slot_map_override=a[-1],
+                        num_slots=num_slots,
+                        dp_groups=dp_groups,
+                        dp_interleave=True,
+                        dyn_replica=dyn_replica,
+                    ),
+                    out_shardings=NamedSharding(abstract_mesh, spec),
+                )
+                .trace(*args)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+
+    hlo_t16_dr = _lower_hlo(16, True)
+    hlo_t128_off = _lower_hlo(128, False)
+    hlo_t128_on = _lower_hlo(128, True)
+    assert "all_reduce" not in hlo_t16_dr
+    assert "all_reduce" not in hlo_t128_off
+    assert "all_reduce" in hlo_t128_on
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] == "bf16_pack_roundtrip":
         _run_bf16_pack_roundtrip_check()
@@ -2246,4 +2571,6 @@ if __name__ == "__main__":
             t_shard=int(sys.argv[4]) if len(sys.argv) > 4 else 3,
             fuse_combine_reduce=bool(int(sys.argv[5])) if len(sys.argv) > 5 else False,
             dec_gmm_all=bool(int(sys.argv[6])) if len(sys.argv) > 6 else False,
+            dyn_replica=bool(int(sys.argv[7])) if len(sys.argv) > 7 else False,
+            expert_split2=bool(int(sys.argv[8])) if len(sys.argv) > 8 else False,
         )
