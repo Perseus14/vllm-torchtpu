@@ -236,6 +236,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
+    VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1517,6 +1518,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # differentiating SWA-512 vs global NoPE layers.
     "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS": env_bool(
         "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", default=False
+    ),
+    # Opt-in: split contiguous small-q sequences (q_len <= 8, e.g., speculative
+    # decode verify windows) at the start of RpaCase.MIXED onto small-bq block
+    # sizes (bq=8) when PRE/mixed buckets otherwise use large bq (>8).
+    "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE": env_bool(
+        "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", default=False
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank

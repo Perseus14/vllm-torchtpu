@@ -405,6 +405,53 @@ def _live_rows(
     )
 
 
+def _is_ergo_rpa_eligible(
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    pages_per_seq: int,
+    sliding_window: int | None,
+    kv_layout: batched_rpa_configs.KVLayout | None = None,
+) -> bool:
+    if kv_layout is not None or page_size != 128 or head_dim != 128:
+        return False
+    if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        return False
+    if num_q_heads // num_kv_heads > 8 or pages_per_seq < 1:
+        return False
+    return sliding_window is None or sliding_window > 0
+
+
+def _ergo_rpa_clamp_block_sizes(
+    bq_sz: int,
+    bkv_sz: int,
+    bq_csz: int,
+    bkv_csz: int,
+    *,
+    page_size: int,
+    pages_per_seq: int,
+) -> tuple[int, int, int, int]:
+    max_kv_len = pages_per_seq * page_size
+    bkv_sz = max(page_size, min(bkv_sz, max_kv_len))
+    bkv_csz = min(bkv_csz, bkv_sz)
+    if bkv_sz % bkv_csz != 0:
+        bkv_csz = max(page_size, (math.gcd(bkv_sz, bkv_csz) // page_size) * page_size)
+    return (bq_sz, bkv_sz, bq_csz, bkv_csz)
+
+
+def _ergo_rpa_small_q_base_blocks(
+    sliding_window: int | None, kv_dtype: Any
+) -> tuple[int, int, int, int]:
+    is_swa_512 = sliding_window is not None and sliding_window <= 512
+    # bf16 KV uses 2x the bytes/token of fp8 KV; cap bkv at 2048 so double-buffered
+    # KV stays ~4 MiB in VMEM (e.g. DSpark sw=32768 bf16).
+    is_bf16_kv = kv_dtype is not None and jnp.dtype(kv_dtype) == jnp.bfloat16
+    global_bkv_sz = 2048 if is_bf16_kv else 4096
+    return (8, 512, 8, 512) if is_swa_512 else (8, global_bkv_sz, 8, 512)
+
+
 def _ergo_rpa_tuned_m_block_sizes(
     *,
     max_num_tokens: int,
@@ -420,35 +467,87 @@ def _ergo_rpa_tuned_m_block_sizes(
     """Returns TPU v7x LLO-tuned RPAm `(bq, bkv, bq_c, bkv_c)` for Ergo, if eligible."""
     if not envs.VLLM_TPU_ERGO_RPA_TUNED_BLOCKS:
         return None
-    if kv_layout is not None or page_size != 128 or head_dim != 128:
-        return None
-    if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
-        return None
-    if num_q_heads // num_kv_heads > 8 or pages_per_seq < 1:
-        return None
-    if sliding_window is not None and sliding_window <= 0:
+    if not _is_ergo_rpa_eligible(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sliding_window=sliding_window,
+        kv_layout=kv_layout,
+    ):
         return None
 
-    is_swa_512 = sliding_window is not None and sliding_window <= 512
-    # bf16 KV uses 2x the bytes/token of fp8 KV; cap bkv at 2048 so double-buffered
-    # KV stays ~4 MiB in VMEM (e.g. DSpark sw=32768 bf16).
-    is_bf16_kv = kv_dtype is not None and jnp.dtype(kv_dtype) == jnp.bfloat16
-    global_bkv_sz = 2048 if is_bf16_kv else 4096
     if max_num_tokens <= 256:
-        bq_sz, bkv_sz, bq_csz, bkv_csz = (
-            (8, 512, 8, 512) if is_swa_512 else (8, global_bkv_sz, 8, 512)
+        bq_sz, bkv_sz, bq_csz, bkv_csz = _ergo_rpa_small_q_base_blocks(
+            sliding_window, kv_dtype
         )
     else:
+        is_swa_512 = sliding_window is not None and sliding_window <= 512
         bq_sz, bkv_sz, bq_csz, bkv_csz = (
             (512, 512, 128, 512) if is_swa_512 else (256, 2048, 128, 512)
         )
+    return _ergo_rpa_clamp_block_sizes(
+        bq_sz,
+        bkv_sz,
+        bq_csz,
+        bkv_csz,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+    )
 
-    max_kv_len = pages_per_seq * page_size
-    bkv_sz = max(page_size, min(bkv_sz, max_kv_len))
-    bkv_csz = min(bkv_csz, bkv_sz)
-    if bkv_sz % bkv_csz != 0:
-        bkv_csz = max(page_size, (math.gcd(bkv_sz, bkv_csz) // page_size) * page_size)
-    return (bq_sz, bkv_sz, bq_csz, bkv_csz)
+
+def _ergo_rpa_tuned_small_q_block_sizes(
+    *,
+    max_num_tokens: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    pages_per_seq: int,
+    sliding_window: int | None,
+    kv_dtype: Any = None,
+    kv_layout: batched_rpa_configs.KVLayout | None = None,
+    m_block_sizes: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Returns small-q RPAm block sizes for spec-decode splitting when beneficial."""
+    if not envs.VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE or max_num_tokens <= 8:
+        return None
+    if m_block_sizes is not None and m_block_sizes[0] <= 8:
+        return None
+    if not _is_ergo_rpa_eligible(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+        sliding_window=sliding_window,
+        kv_layout=kv_layout,
+    ):
+        return None
+    bq_sz, bkv_sz, bq_csz, bkv_csz = _ergo_rpa_small_q_base_blocks(
+        sliding_window, kv_dtype
+    )
+    return _ergo_rpa_clamp_block_sizes(
+        bq_sz,
+        bkv_sz,
+        bq_csz,
+        bkv_csz,
+        page_size=page_size,
+        pages_per_seq=pages_per_seq,
+    )
+
+
+def _ergo_rpa_block_kwargs(**kwargs: Any) -> dict[str, Any]:
+    """Build Ergo RPAm and optional spec-decode split block-size kwargs."""
+    block_kwargs: dict[str, Any] = {}
+    tuned = _ergo_rpa_tuned_m_block_sizes(**kwargs)
+    if tuned is not None:
+        block_kwargs["m_block_sizes"] = tuned
+    small_q = _ergo_rpa_tuned_small_q_block_sizes(m_block_sizes=tuned, **kwargs)
+    if small_q is not None:
+        block_kwargs["small_q_block_sizes"] = small_q
+    return block_kwargs
 
 
 def sharded_ragged_paged_attention(
@@ -562,19 +661,19 @@ def sharded_ragged_paged_attention(
     ):
         page_size = kv_cache.shape[page_size_axis]
         max_num_seqs = kv_lens.shape[0]
-        tuned = _ergo_rpa_tuned_m_block_sizes(
-            max_num_tokens=q.shape[0],
-            num_q_heads=q.shape[1],
-            num_kv_heads=k.shape[1],
-            head_dim=q.shape[2],
-            page_size=page_size,
-            pages_per_seq=page_indices.shape[0] // max_num_seqs,
-            sliding_window=attention_chunk_size,
-            kv_dtype=kv_cache.dtype,
-            kv_layout=kv_layout,
+        block_kwargs.update(
+            _ergo_rpa_block_kwargs(
+                max_num_tokens=q.shape[0],
+                num_q_heads=q.shape[1],
+                num_kv_heads=k.shape[1],
+                head_dim=q.shape[2],
+                page_size=page_size,
+                pages_per_seq=page_indices.shape[0] // max_num_seqs,
+                sliding_window=attention_chunk_size,
+                kv_dtype=kv_cache.dtype,
+                kv_layout=kv_layout,
+            )
         )
-        if tuned is not None:
-            block_kwargs["m_block_sizes"] = tuned
 
     def _ragged_paged_attention(*args):
         return func(
@@ -661,18 +760,18 @@ def attention_bundled(
     block_kwargs: dict[str, Any] = {}
     if md.seq_lens is not None and md.block_tables is not None:
         max_num_seqs = md.seq_lens.shape[0]
-        tuned = _ergo_rpa_tuned_m_block_sizes(
-            max_num_tokens=q.shape[0],
-            num_q_heads=q.shape[1],
-            num_kv_heads=k.shape[1],
-            head_dim=q.shape[2],
-            page_size=kv_cache_bundle.shape[2],
-            pages_per_seq=md.block_tables.shape[0] // max_num_seqs,
-            sliding_window=attention_chunk_size,
-            kv_dtype=kv_cache_bundle.dtype,
+        block_kwargs.update(
+            _ergo_rpa_block_kwargs(
+                max_num_tokens=q.shape[0],
+                num_q_heads=q.shape[1],
+                num_kv_heads=k.shape[1],
+                head_dim=q.shape[2],
+                page_size=kv_cache_bundle.shape[2],
+                pages_per_seq=md.block_tables.shape[0] // max_num_seqs,
+                sliding_window=attention_chunk_size,
+                kv_dtype=kv_cache_bundle.dtype,
+            )
         )
-        if tuned is not None:
-            block_kwargs["m_block_sizes"] = tuned
 
     def _run(
         q,

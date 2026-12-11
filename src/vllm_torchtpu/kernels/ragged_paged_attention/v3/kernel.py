@@ -1338,6 +1338,8 @@ def dynamic_validate_inputs(
     d_block_sizes: tuple[int, int, int, int] | None = None,
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_max_len: int | None = None,
     vmem_limit_bytes: int | None = None,
 ):
     q, k, v = queries, keys, values
@@ -1364,6 +1366,8 @@ def dynamic_validate_inputs(
         d_block_sizes=d_block_sizes,
         p_block_sizes=p_block_sizes,
         m_block_sizes=m_block_sizes,
+        small_q_block_sizes=small_q_block_sizes,
+        small_q_max_len=small_q_max_len,
         vmem_limit_bytes=vmem_limit_bytes,
     )
     max_num_tokens = q.shape[0]
@@ -1431,6 +1435,8 @@ def static_validate_inputs(
     d_block_sizes: tuple[int, int, int, int] | None = None,
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_max_len: int | None = None,
     vmem_limit_bytes: int | None = None,
 ):
     """Validate inputs to the RPA kernel statically."""
@@ -1566,6 +1572,9 @@ def static_validate_inputs(
     _validate_block_sizes(d_block_sizes, "decode")
     _validate_block_sizes(p_block_sizes, "prefill")
     _validate_block_sizes(m_block_sizes, "mixed")
+    _validate_block_sizes(small_q_block_sizes, "small_q")
+    if small_q_max_len is not None and small_q_max_len <= 0:
+        raise ValueError(f"{small_q_max_len=} must be positive.")
 
     if vmem_limit_bytes is not None and vmem_limit_bytes <= 0:
         raise ValueError(f"{vmem_limit_bytes=} must be positive.")
@@ -1664,6 +1673,8 @@ def get_default_block_sizes(
         "d_block_sizes",
         "p_block_sizes",
         "m_block_sizes",
+        "small_q_block_sizes",
+        "small_q_max_len",
         "vmem_limit_bytes",
         "debug_mode",
         "disable_bounds_checks",
@@ -1704,6 +1715,8 @@ def ragged_paged_attention(
     d_block_sizes: tuple[int, int, int, int] | None = None,
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_block_sizes: tuple[int, int, int, int] | None = None,
+    small_q_max_len: int | None = None,
     vmem_limit_bytes: int | None = None,
     # Debug params.
     debug_mode: bool = False,
@@ -1741,6 +1754,11 @@ def ragged_paged_attention(
       d_block_sizes: the block sizes for the decode case.
       p_block_sizes: the block sizes for the prefill case.
       m_block_sizes: the block sizes for the mixed case.
+      small_q_block_sizes: optional block sizes for a contiguous prefix of
+        small-query sequences at the start of the mixed segment (`q_len <=
+        small_q_max_len`, e.g., speculative-decode verify windows).
+      small_q_max_len: max query length routed to `small_q_block_sizes`
+        (defaults to `small_q_block_sizes[0]` when set).
       vmem_limit_bytes: the vmem limit for the pallas kernel.
       debug_mode: if true, RPA does not issue any DMAs or run flash attention but
         print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
@@ -1788,6 +1806,8 @@ def ragged_paged_attention(
         d_block_sizes=d_block_sizes,
         p_block_sizes=p_block_sizes,
         m_block_sizes=m_block_sizes,
+        small_q_block_sizes=small_q_block_sizes,
+        small_q_max_len=small_q_max_len,
         vmem_limit_bytes=vmem_limit_bytes,
     )
 
@@ -1830,6 +1850,7 @@ def ragged_paged_attention(
         bkv_csz,
         static_q_len=None,
         case: RpaCase = RpaCase.MIXED,
+        dist: jax.Array | None = None,
     ):
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -1886,7 +1907,7 @@ def ragged_paged_attention(
             # TODO(jevinjiang): can we use ragged page_indices to save some smem?
             page_indices,
             cu_q_lens,
-            distribution,
+            distribution if dist is None else dist,
             init_sem_ids,
             init_bo_ids,
             init_bkv_update_ids,
@@ -1967,9 +1988,9 @@ def ragged_paged_attention(
 
         return run(scalar_prefetches, q, kv, kv_cache)
 
-    def _prepare_block_sizes(block_sizes, case):
+    def _prepare_block_sizes(block_sizes, case) -> tuple[int, int, int, int]:
         if block_sizes is None:
-            return get_default_block_sizes(
+            bs = get_default_block_sizes(
                 q.dtype,
                 kv_cache.dtype,
                 actual_num_q_heads,
@@ -1981,38 +2002,79 @@ def ragged_paged_attention(
                 pages_per_seq,
                 case=case,
             )
-        return {
-            "bq_sz": block_sizes[0],
-            "bkv_sz": block_sizes[1],
-            "bq_csz": block_sizes[2],
-            "bkv_csz": block_sizes[3],
-        }
+            return (bs["bq_sz"], bs["bkv_sz"], bs["bq_csz"], bs["bkv_csz"])
+        return block_sizes
+
+    def _run_case(
+        q_in,
+        kv_cache_in,
+        block_sizes,
+        *,
+        static_q_len: int | None,
+        case: RpaCase,
+        dist: jax.Array | None = None,
+    ):
+        bq_sz, bkv_sz, bq_csz, bkv_csz = _prepare_block_sizes(block_sizes, case)
+        return run_rpa_kernel(
+            q_in,
+            kv_cache_in,
+            bq_sz=bq_sz,
+            bkv_sz=bkv_sz,
+            bq_csz=bq_csz,
+            bkv_csz=bkv_csz,
+            static_q_len=static_q_len,
+            case=case,
+            dist=dist,
+        )
 
     # Decode-only
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-        static_q_len=1,
-        case=RpaCase.DECODE,
+    q, kv_cache = _run_case(
+        q, kv_cache, d_block_sizes, static_q_len=1, case=RpaCase.DECODE
     )
     if chunk_prefill_size is not None:
         # Prefill-only
-        q, kv_cache = run_rpa_kernel(
+        q, kv_cache = _run_case(
             q,
             kv_cache,
-            **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
+            p_block_sizes,
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
-    )
+    # Mixed (optionally split contiguous small-q prefix onto small_q_block_sizes)
+    if small_q_block_sizes is not None:
+        small_limit = (
+            small_q_block_sizes[0] if small_q_max_len is None else small_q_max_len
+        )
+        d0, d1, d2 = distribution[0], distribution[1], distribution[2]
+        q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+        seq_indices = jnp.arange(max_num_seqs, dtype=jnp.int32)
+        non_small = (seq_indices >= d1) & (seq_indices < d2) & (q_lens > small_limit)
+        first_non_small = jnp.where(
+            jnp.any(non_small),
+            jnp.argmax(non_small).astype(jnp.int32),
+            d2,
+        )
+        split_end = jnp.maximum(d1, jnp.minimum(first_non_small, d2))
+        q, kv_cache = _run_case(
+            q,
+            kv_cache,
+            small_q_block_sizes,
+            static_q_len=None,
+            case=RpaCase.MIXED,
+            dist=jnp.stack([d0, d1, split_end]),
+        )
+        q, kv_cache = _run_case(
+            q,
+            kv_cache,
+            m_block_sizes,
+            static_q_len=None,
+            case=RpaCase.MIXED,
+            dist=jnp.stack([d0, split_end, d2]),
+        )
+    else:
+        q, kv_cache = _run_case(
+            q, kv_cache, m_block_sizes, static_q_len=None, case=RpaCase.MIXED
+        )
 
     return (
         prepare_outputs(
@@ -2042,6 +2104,8 @@ def ragged_paged_attention(
         "d_block_sizes",
         "p_block_sizes",
         "m_block_sizes",
+        "small_q_block_sizes",
+        "small_q_max_len",
         "vmem_limit_bytes",
         "debug_mode",
         "disable_bounds_checks",

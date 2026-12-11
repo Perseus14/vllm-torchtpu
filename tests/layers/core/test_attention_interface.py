@@ -696,3 +696,219 @@ def test_ergo_rpa_tuned_blocks_bundled_and_local_draft_guard(monkeypatch):
         )
 
     assert recorded_local["m_block_sizes"] == (64, 1024, 64, 512)
+
+
+def test_ergo_rpa_split_spec_decode_flag_default_and_compile_hashed(monkeypatch):
+    """``VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE`` is default-off and compile-hashed."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", raising=False)
+    assert envs.VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE is False
+    assert (
+        "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE"]
+        is False
+    )
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", "1")
+    assert envs.VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE"]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "split_flag, tuned_flag, num_tokens, sw, pages_per_seq, kv_dtype, exp_small, exp_m",
+    [
+        (False, True, 1024, 512, 80, jnp.float8_e4m3fn, None, (512, 512, 128, 512)),
+        (True, True, 128, 512, 80, jnp.float8_e4m3fn, None, (8, 512, 8, 512)),
+        (True, True, 256, None, 80, jnp.float8_e4m3fn, None, (8, 4096, 8, 512)),
+        (
+            True,
+            True,
+            1024,
+            512,
+            80,
+            jnp.float8_e4m3fn,
+            (8, 512, 8, 512),
+            (512, 512, 128, 512),
+        ),
+        (
+            True,
+            True,
+            1024,
+            None,
+            80,
+            jnp.float8_e4m3fn,
+            (8, 4096, 8, 512),
+            (256, 2048, 128, 512),
+        ),
+        (
+            True,
+            True,
+            1024,
+            32768,
+            80,
+            jnp.bfloat16,
+            (8, 2048, 8, 512),
+            (256, 2048, 128, 512),
+        ),
+        (
+            True,
+            True,
+            1024,
+            None,
+            12,
+            jnp.float8_e4m3fn,
+            (8, 1536, 8, 512),
+            (256, 1536, 128, 512),
+        ),
+        (True, False, 1024, None, 80, jnp.float8_e4m3fn, (8, 4096, 8, 512), None),
+    ],
+)
+def test_ergo_rpa_split_spec_decode_dispatch(
+    monkeypatch,
+    split_flag,
+    tuned_flag,
+    num_tokens,
+    sw,
+    pages_per_seq,
+    kv_dtype,
+    exp_small,
+    exp_m,
+):
+    """Both sharded and bundled paths forward ``small_q_block_sizes`` cleanly."""
+    import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_v3_kernel
+
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", split_flag
+    )
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", tuned_flag
+    )
+
+    recorded_sharded: dict[str, object] = {}
+
+    def fake_rpa(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args
+        recorded_sharded["small_q_block_sizes"] = kwargs.get("small_q_block_sizes")
+        recorded_sharded["m_block_sizes"] = kwargs.get("m_block_sizes")
+        return q, kv_cache
+
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+    max_seqs = 16
+    q = jnp.zeros((num_tokens, 8, 128), jnp.bfloat16)
+    k = jnp.zeros((num_tokens, 1, 128), kv_dtype)
+    v = jnp.zeros((num_tokens, 1, 128), kv_dtype)
+    packing = 4 if kv_dtype == jnp.float8_e4m3fn else 2
+    kv_cache = jnp.zeros((4, 128, 1, packing, 128), kv_dtype)
+    kv_lens = jnp.zeros((max_seqs,), jnp.int32)
+    page_indices = jnp.zeros((max_seqs * pages_per_seq,), jnp.int32)
+    cu_q_lens = jnp.zeros((max_seqs + 1,), jnp.int32)
+    distribution = jnp.zeros((3,), jnp.int32)
+
+    with (
+        mock.patch.object(
+            attention_interface.rpa_default, "ragged_paged_attention", fake_rpa
+        ),
+        mock.patch.object(attention_interface, "ragged_paged_attention", fake_rpa),
+    ):
+        attention_interface.sharded_ragged_paged_attention(
+            mesh,
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            attention_sink=None,
+            sm_scale=128**-0.5,
+            attention_chunk_size=sw,
+            rpa_func=fake_rpa,
+        )
+
+    assert recorded_sharded["small_q_block_sizes"] == exp_small
+    assert recorded_sharded["m_block_sizes"] == exp_m
+
+    recorded_bundled: dict[str, object] = {}
+
+    def fake_bundled(q_, k_, v_, flat_bundle, layer_idx, *args, **kwargs):
+        del k_, v_, layer_idx, args
+        recorded_bundled["small_q_block_sizes"] = kwargs.get("small_q_block_sizes")
+        recorded_bundled["m_block_sizes"] = kwargs.get("m_block_sizes")
+        return q_, flat_bundle
+
+    md = AttentionMetadata(
+        input_positions=None,
+        block_tables=page_indices,
+        seq_lens=kv_lens,
+        query_start_loc=cu_q_lens,
+        request_distribution=distribution,
+    )
+    with mock.patch.object(
+        rpa_v3_kernel, "ragged_paged_attention_bundled", fake_bundled
+    ):
+        attention_interface.attention_bundled(
+            jnp.zeros((4, 2, 128, 1, packing, 128), kv_dtype),
+            jnp.int32(0),
+            q,
+            k,
+            v,
+            md,
+            mesh,
+            attention_chunk_size=sw,
+        )
+
+    assert recorded_bundled["small_q_block_sizes"] == exp_small
+    assert recorded_bundled["m_block_sizes"] == exp_m
+
+
+def test_ergo_rpa_split_spec_decode_local_draft_guard(monkeypatch):
+    """Local draft path (``shard=False, kv_block_cap=1024``) never splits."""
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE", True
+    )
+    monkeypatch.setattr(
+        attention_interface.envs, "VLLM_TPU_ERGO_RPA_TUNED_BLOCKS", True
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+    max_seqs, pages_per_seq = 16, 80
+    recorded_local: dict[str, object] = {}
+
+    def fake_local(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args
+        recorded_local["small_q_block_sizes"] = kwargs.get("small_q_block_sizes")
+        return q, kv_cache
+
+    with (
+        mock.patch.object(
+            attention_interface.rpa_default, "get_tpu_version", return_value=7
+        ),
+        mock.patch.object(attention_interface, "ragged_paged_attention", fake_local),
+    ):
+        attention_interface.sharded_ragged_paged_attention(
+            mesh,
+            jnp.zeros((1024, 8, 128), jnp.bfloat16),
+            jnp.zeros((1024, 1, 128), jnp.float8_e4m3fn),
+            jnp.zeros((1024, 1, 128), jnp.float8_e4m3fn),
+            jnp.zeros((4, 128, 1, 4, 128), jnp.float8_e4m3fn),
+            jnp.zeros((max_seqs,), jnp.int32),
+            jnp.zeros((max_seqs * pages_per_seq,), jnp.int32),
+            jnp.zeros((max_seqs + 1,), jnp.int32),
+            jnp.zeros((3,), jnp.int32),
+            attention_sink=None,
+            sm_scale=128**-0.5,
+            attention_chunk_size=None,
+            rpa_func=fake_local,
+            shard=False,
+            kv_block_cap=1024,
+        )
+
+    assert recorded_local["small_q_block_sizes"] is None
