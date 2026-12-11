@@ -1690,6 +1690,152 @@ def test_combine_t_chunk_256_env_default_off_prebuild_key_and_parity(monkeypatch
         np.testing.assert_array_equal(np.asarray(out_128), np.asarray(out_256))
 
 
+def test_combine_fast_env_default_off_prebuild_key_and_parity(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_COMBINE_FAST`` defaults off, hashes, and preserves parity."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_COMBINE_FAST", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_COMBINE_FAST is False
+    assert "VLLM_TPU_ERGO_EP_COMBINE_FAST" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_COMBINE_FAST"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_COMBINE_FAST", "1")
+    assert envs.VLLM_TPU_ERGO_EP_COMBINE_FAST is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_COMBINE_FAST"] is True
+    )
+
+    built_ops: list[tuple[str, object]] = []
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            device=torch.device("cpu"),
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_FAST", False)
+        op_unfused_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=False
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_FAST", True)
+        op_unfused_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=False
+        )
+        assert op_unfused_off is not None and op_unfused_on is not None
+        assert op_unfused_off[0] is op_unfused_on[0]
+
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_FAST", False)
+        op_fused_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=True
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_FAST", True)
+        op_fused_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=True
+        )
+        assert op_fused_off is not None and op_fused_on is not None
+        assert op_fused_off[0] is not op_fused_on[0]
+        assert len(built_ops) == 3
+
+    fake_v7x_info = SimpleNamespace(vmem_capacity_bytes=64 * 1024 * 1024)
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=256,
+        r_pad=2048,
+        minor_cols=3072,
+        n_sel=3,
+        out_dtype=jnp.bfloat16,
+        tpu_info=fake_v7x_info,
+    ) == (2048, 1536)
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=256,
+        r_pad=2048,
+        minor_cols=8192,
+        n_sel=3,
+        out_dtype=jnp.bfloat16,
+        tpu_info=fake_v7x_info,
+    ) == (2048, 2048)
+
+    rng = np.random.default_rng(17)
+    for t_shard, topk, hidden, is_3d, w_f32, out_dt in [
+        (250, 4, 256, False, True, jnp.bfloat16),
+        (256, 8, 256, False, True, jnp.float32),
+        (256, 12, 256, False, False, jnp.float32),
+        (16, 4, 512, True, True, jnp.bfloat16),
+    ]:
+        n_routes = t_shard * topk
+        inv_perm = rng.permutation(n_routes).reshape((t_shard, topk)).astype(np.int32)
+        valid_np = rng.random((t_shard, topk)) > 0.2
+        c_shape = (n_routes, 2, hidden // 2) if is_3d else (n_routes, hidden)
+        c_np = rng.standard_normal(c_shape).astype(np.float32)
+        # Inject NaNs into invalid routed slots to verify VMEM masking holds.
+        invalid_slots = inv_perm[~valid_np]
+        if is_3d:
+            c_np[invalid_slots, :, :] = np.nan
+        else:
+            c_np[invalid_slots, :] = np.nan
+        combine_out = jnp.asarray(c_np, dtype=jnp.bfloat16)
+        valid_2d = jnp.asarray(valid_np)
+        topk_weights = jnp.asarray(rng.random((t_shard, topk)).astype(np.float32))
+
+        out_base = a2a_ops._reduce_combine_outputs(
+            combine_out,
+            jnp.asarray(inv_perm.reshape((-1,))),
+            valid_2d,
+            topk_weights,
+            t_shard=t_shard,
+            topk=topk,
+            hidden_size=hidden,
+            topk_weights_float32=w_f32,
+            out_dtype=out_dt,
+            fuse_combine_reduce=True,
+            combine_t_chunk_256=True,
+            combine_fast=False,
+        )
+        out_fast = a2a_ops._reduce_combine_outputs(
+            combine_out,
+            jnp.asarray(inv_perm.reshape((-1,))),
+            valid_2d,
+            topk_weights,
+            t_shard=t_shard,
+            topk=topk,
+            hidden_size=hidden,
+            topk_weights_float32=w_f32,
+            out_dtype=out_dt,
+            fuse_combine_reduce=True,
+            combine_t_chunk_256=True,
+            combine_fast=True,
+        )
+        base_np = np.asarray(out_base, dtype=np.float32)
+        fast_np = np.asarray(out_fast, dtype=np.float32)
+        assert np.all(np.isfinite(fast_np))
+        atol = 1e-2 if out_dt == jnp.bfloat16 else 1e-5
+        np.testing.assert_allclose(fast_np, base_np, atol=atol, rtol=atol)
+
+
 @pytest.mark.parametrize("chunk_rows", [5, 8])
 def test_jax_shard_map_tiered_and_chunked_gather_parity(monkeypatch, chunk_rows: int):
     """Tiered ``lax.switch`` + non-divisible chunked gather/reduce matches ref."""

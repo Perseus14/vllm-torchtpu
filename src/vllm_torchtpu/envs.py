@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD: int = 32
     VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE: bool = False
     VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256: bool = False
+    VLLM_TPU_ERGO_EP_COMBINE_FAST: bool = False
     VLLM_TPU_ERGO_EP_GMM_FUSE_RELU2: bool = False
     VLLM_TPU_ERGO_EP_GMM_MID_TILING: bool = False
     VLLM_TPU_ERGO_EP_GMM_PACKED_BF16_SCALE: bool = False
@@ -1467,6 +1468,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runs in one Pallas kernel call (halving combine HBM reads under 12 MiB VMEM).
     "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256": env_bool(
         "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", default=False
+    ),
+    # Use wider VMEM tiles, stacked selectors, and pipelined 2D output BlockSpec
+    # in the fused combine-reduction Pallas kernel when VMEM budget permits.
+    "VLLM_TPU_ERGO_EP_COMBINE_FAST": env_bool(
+        "VLLM_TPU_ERGO_EP_COMBINE_FAST", default=False
     ),
     # Fuse unary relu2 activation into the first gmm_v2 kernel in Ergo EP A2A,
     # eliminating _apply_relu2_prefix and the [M, I_moe] HBM round-trip.

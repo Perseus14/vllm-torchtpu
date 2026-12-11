@@ -84,8 +84,10 @@ _BF16_EXACT_MAX_EXPERTS = 256
 _COMBINE_T_CHUNK = 128
 _COMBINE_T_CHUNK_LARGE = 256
 _COMBINE_R_TILE = 1024
+_COMBINE_R_TILE_FAST = 2048
 _COMBINE_C_TILE_LARGE = 512
 _COMBINE_C_TILE_SMALL = 128
+_COMBINE_C_TILE_FAST_CANDIDATES = (2048, 1536, 1024, 512, 256, 128)
 _COMBINE_VMEM_FRACTION = 0.8
 _OUTPUT_NORM_TILE_M = 128
 _OUTPUT_NORM_MAX_EXPERTS = 32
@@ -265,15 +267,32 @@ def _compute_global_expert_counts(
     *,
     num_experts: int,
     axis_name: str,
+    ep_size: int | None = None,
+    me: jax.Array | None = None,
 ) -> jax.Array:
-    """All-reduce local valid expert counts across EP ranks before DP interleave."""
+    """Gather local valid expert counts via async SC ``ragged_all_to_all`` and sum."""
     flat_ids = topk_ids.reshape(-1)
     valid = (flat_ids >= 0) & (flat_ids < num_experts)
     safe_ids = jnp.where(valid, flat_ids, num_experts)
     local_ec = (
         safe_ids[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]
     ).sum(axis=0, dtype=jnp.int32)
-    return lax.psum(local_ec, axis_name=axis_name)
+    if ep_size is None:
+        return lax.psum(local_ec, axis_name=axis_name)
+    # Use 2D ragged_all_to_all (mirroring all_counts) so global_ec runs on async
+    # SparseCore and overlaps AG/DP all_to_all instead of stalling on sync psum.
+    rank_idx = lax.axis_index(axis_name) if me is None else me
+    ones = jnp.ones((ep_size,), dtype=jnp.int32)
+    all_ec = lax.ragged_all_to_all(
+        local_ec[None, :],
+        jnp.empty((ep_size, num_experts), dtype=jnp.int32),
+        jnp.zeros((ep_size,), dtype=jnp.int32),
+        ones,
+        jnp.full((ep_size,), rank_idx, dtype=jnp.int32),
+        ones,
+        axis_name=axis_name,
+    )
+    return all_ec.sum(axis=0, dtype=jnp.int32)
 
 
 def _select_dynamic_replica_slots(
@@ -377,7 +396,11 @@ def _resolve_route_slots(
         if t_shard >= _DYN_REPLICA_MIN_T_SHARD:
             ec = (
                 _compute_global_expert_counts(
-                    topk_ids, num_experts=num_experts, axis_name=axis_name
+                    topk_ids,
+                    num_experts=num_experts,
+                    axis_name=axis_name,
+                    ep_size=ep_size,
+                    me=me,
                 )
                 if global_ec is None
                 else global_ec
@@ -1551,6 +1574,109 @@ def _combine_reduce_kernel(
             dma.wait()
 
 
+def _select_combine_fast_tiles(
+    *,
+    t_pad: int,
+    r_pad: int,
+    minor_cols: int,
+    n_sel: int,
+    out_dtype: jnp.dtype,
+    tpu_info: Any | None,
+) -> tuple[int, int]:
+    """Select largest VMEM-fitting ``(r_tile, c_tile)`` for fast 2-D combine."""
+    # Interpret mode has no physical VMEM limit; still exercise wider fast tiles.
+    vmem_budget = (
+        int(tpu_info.vmem_capacity_bytes * _COMBINE_VMEM_FRACTION)
+        if tpu_info is not None
+        else (1 << 30)
+    )
+    out_bytes = 2 if out_dtype == jnp.bfloat16 else 4
+    r_candidates: list[int] = []
+    if r_pad >= _COMBINE_R_TILE_FAST and r_pad % _COMBINE_R_TILE_FAST == 0:
+        r_candidates.append(_COMBINE_R_TILE_FAST)
+    r_fallback = min(_COMBINE_R_TILE, r_pad)
+    if r_fallback not in r_candidates:
+        r_candidates.append(r_fallback)
+    for r_cand in r_candidates:
+        n_r = r_pad // r_cand
+        for c_cand in _COMBINE_C_TILE_FAST_CANDIDATES:
+            if minor_cols % c_cand != 0:
+                continue
+            in_bytes = 2 * (
+                n_sel * t_pad * r_cand * 2 + r_cand * 128 + r_cand * c_cand * 2
+            )
+            work_bytes = (
+                2 * t_pad * c_cand * out_bytes
+                if n_r == 1
+                else t_pad * c_cand * (4 + out_bytes)
+            )
+            temp_bytes = n_sel * t_pad * r_cand * 2 + n_sel * t_pad * c_cand * 4
+            if in_bytes + work_bytes + temp_bytes <= vmem_budget:
+                return r_cand, c_cand
+    c_default = (
+        _COMBINE_C_TILE_LARGE
+        if minor_cols % _COMBINE_C_TILE_LARGE == 0
+        else _COMBINE_C_TILE_SMALL
+    )
+    return r_fallback, c_default
+
+
+def _combine_reduce_fast_kernel(
+    *refs: Any,
+    t_pad: int,
+    r_tile: int,
+    c_tile: int,
+    n_r: int,
+    n_sel: int,
+    out_dtype: jnp.dtype,
+) -> None:
+    """Fast 2-D combine-reduction kernel with stacked selectors and pipelined store."""
+    s_refs = refs[:n_sel]
+    rv_ref, c_ref = refs[n_sel], refs[n_sel + 1]
+    # Clear unused/invalid source rows in VMEM before MXU matmul so 0 * NaN
+    # cannot leak from uninitialized combine_out slots.
+    c_clean = jnp.where(
+        jnp.broadcast_to(rv_ref[:, 0:1], (r_tile, c_tile)), c_ref[...], 0
+    )
+    if n_sel == 1:
+        acc_tile = jnp.matmul(
+            s_refs[0][...], c_clean, preferred_element_type=jnp.float32
+        )
+    else:
+        # Concatenating BF16 selector passes lets MXU stream c_clean once instead
+        # of spilling c_clean across separate matmuls.
+        s_cat = jnp.concatenate([s_ref[...] for s_ref in s_refs], axis=0)
+        prod = jnp.matmul(s_cat, c_clean, preferred_element_type=jnp.float32)
+        acc_tile = prod[0:t_pad]
+        for s_idx in range(1, n_sel):
+            acc_tile = acc_tile + prod[s_idx * t_pad : (s_idx + 1) * t_pad]
+
+    if n_r == 1:
+        out_ref = refs[n_sel + 2]
+        out_ref[...] = acc_tile.astype(out_dtype)
+        return
+
+    out_hbm_ref, acc_ref, out_ref, sem = refs[n_sel + 2 : n_sel + 6]
+    ci, ri = pl.program_id(0), pl.program_id(1)
+
+    @pl.when(ri == 0)
+    def _zero() -> None:
+        acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    acc_ref[...] = acc_ref[...] + acc_tile
+
+    @pl.when(ri == n_r - 1)
+    def _store() -> None:
+        out_ref[...] = acc_ref[...].astype(out_dtype)
+        dma = pltpu.make_async_copy(
+            out_ref,
+            out_hbm_ref.at[:, pl.ds(ci * c_tile, c_tile)],
+            sem.at[0],
+        )
+        dma.start()
+        dma.wait()
+
+
 def _run_pallas_combine_chunk(
     combine_padded: jax.Array,
     selectors: tuple[jax.Array, ...],
@@ -1561,19 +1687,83 @@ def _run_pallas_combine_chunk(
     hidden_size: int,
     out_dtype: jnp.dtype,
     tpu_info: Any | None,
+    combine_fast: bool = False,
 ) -> jax.Array:
     """Run one Pallas combine-reduction chunk on native 3-D or 2-D layout."""
     is_split_3d = combine_padded.ndim == 3
     n_halves = 2 if is_split_3d else 1
     minor_cols = hidden_size // n_halves
+    n_sel = len(selectors)
+    interpret = tpu_info is None
+
+    if combine_fast and not is_split_3d:
+        r_tile, c_tile = _select_combine_fast_tiles(
+            t_pad=t_pad,
+            r_pad=r_pad,
+            minor_cols=minor_cols,
+            n_sel=n_sel,
+            out_dtype=out_dtype,
+            tpu_info=tpu_info,
+        )
+        n_r = r_pad // r_tile
+        if n_r == 1:
+            sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci: (0, 0))
+            rv_spec = pl.BlockSpec((r_tile, 128), lambda ci: (0, 0))
+            c_spec = pl.BlockSpec((r_tile, c_tile), lambda ci: (0, ci))
+            out_spec = pl.BlockSpec((t_pad, c_tile), lambda ci: (0, ci))
+            grid: tuple[int, ...] = (minor_cols // c_tile,)
+            scratch_shapes: list[Any] = []
+            dim_sem: tuple[str, ...] = ("parallel",)
+        else:
+            sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci, ri: (0, ri))
+            rv_spec = pl.BlockSpec((r_tile, 128), lambda ci, ri: (ri, 0))
+            c_spec = pl.BlockSpec((r_tile, c_tile), lambda ci, ri: (ri, ci))
+            out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+            grid = (minor_cols // c_tile, n_r)
+            scratch_shapes = [
+                pltpu.VMEM((t_pad, c_tile), jnp.float32),
+                pltpu.VMEM((t_pad, c_tile), out_dtype),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
+            dim_sem = ("parallel", "arbitrary")
+        fast_compiler_params = (
+            None
+            if interpret
+            else pltpu.CompilerParams(
+                dimension_semantics=dim_sem,
+                vmem_limit_bytes=int(
+                    tpu_info.vmem_capacity_bytes * _COMBINE_VMEM_FRACTION
+                ),
+            )
+        )
+        return pl.pallas_call(
+            functools.partial(
+                _combine_reduce_fast_kernel,
+                t_pad=t_pad,
+                r_tile=r_tile,
+                c_tile=c_tile,
+                n_r=n_r,
+                n_sel=n_sel,
+                out_dtype=out_dtype,
+            ),
+            out_shape=jax.ShapeDtypeStruct((t_pad, hidden_size), out_dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                grid=grid,
+                in_specs=[*(sel_spec,) * n_sel, rv_spec, c_spec],
+                out_specs=out_spec,
+                scratch_shapes=scratch_shapes,
+            ),
+            compiler_params=fast_compiler_params,
+            interpret=interpret,
+        )(*selectors, rv_2d, combine_padded)
+
     c_tile = (
         _COMBINE_C_TILE_LARGE
         if minor_cols % _COMBINE_C_TILE_LARGE == 0
         else _COMBINE_C_TILE_SMALL
     )
     r_tile = min(_COMBINE_R_TILE, r_pad)
-    n_sel = len(selectors)
-    interpret = tpu_info is None
 
     sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci, ri: (0, ri))
     rv_spec = pl.BlockSpec((r_tile, 128), lambda ci, ri: (ri, 0))
@@ -1582,7 +1772,7 @@ def _run_pallas_combine_chunk(
         c_shape,
         (lambda ci, ri: (ri, 0, ci)) if is_split_3d else (lambda ci, ri: (ri, ci)),
     )
-    scratch_shapes: list[Any] = [
+    scratch_shapes = [
         *(pltpu.VMEM((t_pad, c_tile), jnp.float32),) * n_halves,
         *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * n_halves,
         pltpu.SemaphoreType.DMA((n_halves,)),
@@ -1667,6 +1857,7 @@ def _reduce_combine_outputs_fused(
     topk_weights_float32: bool,
     out_dtype: jnp.dtype,
     combine_t_chunk_256: bool = False,
+    combine_fast: bool = False,
 ) -> jax.Array:
     """Fused column-tiled unpermute + weighted reduction directly off combine_out."""
     is_split_3d = combine_out.ndim == 3
@@ -1700,6 +1891,8 @@ def _reduce_combine_outputs_fused(
         combine_padded = jnp.pad(combine_out, pad_axes)
     else:
         combine_padded = combine_out
+    if combine_fast and is_split_3d:
+        combine_padded = combine_padded.reshape((r_pad, hidden_size))
 
     inv_2d = inv_perm.reshape((t_shard, topk))
     tpu_info = _try_get_tpu_info()
@@ -1733,6 +1926,7 @@ def _reduce_combine_outputs_fused(
             hidden_size=hidden_size,
             out_dtype=out_dtype,
             tpu_info=tpu_info,
+            combine_fast=combine_fast,
         )
         chunks.append(out_chunk[:rows])
     return chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=0)
@@ -1751,6 +1945,7 @@ def _reduce_combine_outputs(
     out_dtype: jnp.dtype,
     fuse_combine_reduce: bool = False,
     combine_t_chunk_256: bool = False,
+    combine_fast: bool = False,
 ) -> jax.Array:
     """Unpermute combined rows in their native shape, weight, and sum in chunks."""
     if fuse_combine_reduce:
@@ -1765,6 +1960,7 @@ def _reduce_combine_outputs(
             topk_weights_float32=topk_weights_float32,
             out_dtype=out_dtype,
             combine_t_chunk_256=combine_t_chunk_256,
+            combine_fast=combine_fast,
         )
     out_tail = combine_out.shape[1:]
     bcast_tail = (1,) * len(out_tail)
@@ -1828,6 +2024,7 @@ class _SharedA2AKw(TypedDict):
     dp_interleave_min_t_shard: int | None
     fuse_combine_reduce: bool | None
     combine_t_chunk_256: bool | None
+    combine_fast: NotRequired[bool | None]
     gmm_mid_tiling: bool | None
     gmm_scale_buf3: bool | None
     fuse_gmm_relu2: bool | None
@@ -2158,6 +2355,7 @@ def ergo_ep_all_to_all_local(
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
     combine_t_chunk_256: bool | None = None,
+    combine_fast: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -2232,13 +2430,18 @@ def ergo_ep_all_to_all_local(
         if recv_tier_2048 is None
         else bool(recv_tier_2048)
     )
+    me = rank[0, 0]
     has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
-    # Launch global_ec psum before DP interleave so XLA LHS can overlap the 1 KiB
-    # collective with both DP all-to-alls and sequence-parallel AG; global counts
+    # Launch global_ec via async SC ragged_all_to_all before DP interleave so XLA LHS
+    # can overlap it with both DP all-to-alls and sequence-parallel AG; global counts
     # across EP ranks are invariant to DP interleave.
     global_ec = (
         _compute_global_expert_counts(
-            topk_ids, num_experts=num_experts, axis_name=axis_name
+            topk_ids,
+            num_experts=num_experts,
+            axis_name=axis_name,
+            ep_size=ep_size,
+            me=me,
         )
         if use_dyn_replica and has_replicas and t_shard >= _DYN_REPLICA_MIN_T_SHARD
         else None
@@ -2257,7 +2460,6 @@ def ergo_ep_all_to_all_local(
     effective_slots = num_experts if num_slots is None else num_slots
     e_local = effective_slots // ep_size
     n_routes = t_shard * topk
-    me = rank[0, 0]
     if w1_scale is not None and w1_scale.ndim == 3:
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale is not None and w2_scale.ndim == 3:
@@ -2288,6 +2490,11 @@ def ergo_ep_all_to_all_local(
         bool(envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256)
         if combine_t_chunk_256 is None
         else bool(combine_t_chunk_256)
+    )
+    use_combine_fast = (
+        bool(envs.VLLM_TPU_ERGO_EP_COMBINE_FAST)
+        if combine_fast is None
+        else bool(combine_fast)
     )
     es2_enabled = (
         bool(envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2)
@@ -2418,6 +2625,7 @@ def ergo_ep_all_to_all_local(
                 out_dtype=jnp.float32,
                 fuse_combine_reduce=use_fused_combine,
                 combine_t_chunk_256=use_combine_t_chunk_256,
+                combine_fast=use_combine_fast,
             )
             shared_res = None
             if has_shared:
@@ -2439,6 +2647,7 @@ def ergo_ep_all_to_all_local(
                 out_dtype=jnp.float32,
                 fuse_combine_reduce=use_fused_combine,
                 combine_t_chunk_256=use_combine_t_chunk_256,
+                combine_fast=use_combine_fast,
             )
             out_joined = (out_0 + out_1).astype(x_shard.dtype)
             if shared_res is not None:
@@ -2606,6 +2815,7 @@ def ergo_ep_all_to_all_local(
             out_dtype=x_shard.dtype,
             fuse_combine_reduce=use_fused_combine,
             combine_t_chunk_256=use_combine_t_chunk_256,
+            combine_fast=use_combine_fast,
         )
     if use_dp_interleave:
         assert dp_groups is not None
@@ -2643,6 +2853,7 @@ def ergo_ep_all_to_all(
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
     combine_t_chunk_256: bool | None = None,
+    combine_fast: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -2683,6 +2894,7 @@ def ergo_ep_all_to_all(
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
         "fuse_combine_reduce": fuse_combine_reduce,
         "combine_t_chunk_256": combine_t_chunk_256,
+        "combine_fast": combine_fast,
         "gmm_mid_tiling": gmm_mid_tiling,
         "gmm_scale_buf3": gmm_scale_buf3,
         "fuse_gmm_relu2": fuse_gmm_relu2,
@@ -2803,6 +3015,7 @@ def _build_ergo_ep_a2a_op(
     dp_interleave_min_t_shard: int = _DP_INTERLEAVE_MIN_T_SHARD,
     fuse_combine_reduce: bool = False,
     combine_t_chunk_256: bool = False,
+    combine_fast: bool = False,
     gmm_mid_tiling: bool = False,
     gmm_scale_buf3: bool = False,
     fuse_gmm_relu2: bool = False,
@@ -2823,6 +3036,7 @@ def _build_ergo_ep_a2a_op(
         dyn_replica if (use_slot_map_input and slot_map_copies > 1) else False
     )
     combine_t256_key = combine_t_chunk_256 if fuse_combine_reduce else False
+    combine_fast_key = combine_fast if fuse_combine_reduce else False
     key = (
         ep_size,
         num_experts,
@@ -2840,6 +3054,7 @@ def _build_ergo_ep_a2a_op(
         idp_min_key,
         fuse_combine_reduce,
         combine_t256_key,
+        combine_fast_key,
         gmm_mid_tiling,
         gmm_scale_buf3,
         fuse_gmm_relu2,
@@ -2872,6 +3087,7 @@ def _build_ergo_ep_a2a_op(
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
         "fuse_combine_reduce": fuse_combine_reduce,
         "combine_t_chunk_256": combine_t_chunk_256,
+        "combine_fast": combine_fast,
         "gmm_mid_tiling": gmm_mid_tiling,
         "gmm_scale_buf3": gmm_scale_buf3,
         "fuse_gmm_relu2": fuse_gmm_relu2,
@@ -3203,6 +3419,7 @@ def prebuild_ergo_ep_all_to_all(
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
     combine_t_chunk_256: bool | None = None,
+    combine_fast: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -3250,6 +3467,11 @@ def prebuild_ergo_ep_all_to_all(
         bool(envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256)
         if combine_t_chunk_256 is None
         else bool(combine_t_chunk_256)
+    )
+    use_combine_fast = (
+        bool(envs.VLLM_TPU_ERGO_EP_COMBINE_FAST)
+        if combine_fast is None
+        else bool(combine_fast)
     )
     use_gmm_mid_tiling = (
         bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
@@ -3319,6 +3541,7 @@ def prebuild_ergo_ep_all_to_all(
         dp_interleave_min_t_shard=idp_min_t,
         fuse_combine_reduce=use_fused_combine,
         combine_t_chunk_256=use_combine_t_chunk_256,
+        combine_fast=use_combine_fast,
         gmm_mid_tiling=use_gmm_mid_tiling,
         gmm_scale_buf3=use_gmm_scale_buf3,
         fuse_gmm_relu2=use_fuse_gmm_relu2,
@@ -3335,9 +3558,10 @@ def prebuild_ergo_ep_all_to_all(
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
-        " | fuse_combine=%s (t256=%s) | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
-        " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | es2=%s (min_t=%d)"
-        " | dyn_replica=%s | recv_tier_2048=%s | overlap_shared=%s",
+        " | fuse_combine=%s (t256=%s, fast=%s) | gmm_mid=%s | scale_buf3=%s"
+        " | fuse_relu2=%s | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s"
+        " | es2=%s (min_t=%d) | dyn_replica=%s | recv_tier_2048=%s"
+        " | overlap_shared=%s",
         ep_size,
         num_experts,
         effective_slots,
@@ -3349,6 +3573,7 @@ def prebuild_ergo_ep_all_to_all(
         idp_min_t,
         use_fused_combine,
         use_combine_t_chunk_256,
+        use_combine_fast,
         use_gmm_mid_tiling,
         use_gmm_scale_buf3,
         use_fuse_gmm_relu2,

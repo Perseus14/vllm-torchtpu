@@ -2491,7 +2491,7 @@ def test_dyn_replica_slot_selection_balances_load_and_copy0_small_buckets():
 
 
 def test_tpu_abstract_mesh_dyn_replica_skips_decode_all_reduce():
-    """TPU7x emits ``s32[256]`` ``all_reduce`` for ``t>=128`` and skips ``t<128``."""
+    """TPU7x emits async ``s32[4,16]`` ``ragged_all_to_all`` for ``t>=128`` only."""
     from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
@@ -2557,7 +2557,13 @@ def test_tpu_abstract_mesh_dyn_replica_skips_decode_all_reduce():
     hlo_t128_on = _lower_hlo(128, True)
     assert "all_reduce" not in hlo_t16_dr
     assert "all_reduce" not in hlo_t128_off
-    assert "all_reduce" in hlo_t128_on
+    assert "all_reduce" not in hlo_t128_on
+    assert "tensor<4x16xi32>" not in hlo_t16_dr
+    assert "tensor<4x16xi32>" not in hlo_t128_off
+    assert "tensor<4x16xi32>" in hlo_t128_on
+    assert hlo_t128_on.count("ragged_all_to_all") == (
+        hlo_t128_off.count("ragged_all_to_all") + 1
+    )
     assert "gather_offload" not in hlo_t128_on
     assert "precision = [HIGHEST, HIGHEST]" in hlo_t128_on
 
