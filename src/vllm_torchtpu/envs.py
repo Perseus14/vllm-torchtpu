@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_FUSE_OUTPUT_NORM: bool = False
     VLLM_TPU_ERGO_EP_FUSE_RETILE_PREFIX: bool = False
     VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT: bool = False
+    VLLM_TPU_ERGO_EP_INCOND_SHARED_RS: bool = False
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_DYN_REPLICA: bool = False
     VLLM_TPU_ERGO_EP_RECV_TIER_2048: bool = False
@@ -1514,6 +1515,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiered all-to-all branches while keeping TP reduce-scatter after switch.
     "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT": env_bool(
         "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", default=False
+    ),
+    # Move sequence-parallel shared-expert TP reduce-scatter inside tiered EP
+    # all-to-all conditional branches when VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT
+    # is active so SparseCore reduces overlap combine and cond outputs shrink.
+    "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS": env_bool(
+        "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", default=False
     ),
     # Split Ergo EP local slots into two balanced expert subsets inside a single
     # tiered branch for large buckets (t_shard >= 64) so XLA LHS overlaps

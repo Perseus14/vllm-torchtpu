@@ -1778,6 +1778,15 @@ def test_combine_fast_env_default_off_prebuild_key_and_parity(monkeypatch):
         out_dtype=jnp.bfloat16,
         tpu_info=fake_v7x_info,
     ) == (2048, 2048)
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=256,
+        r_pad=2048,
+        minor_cols=4096,
+        n_sel=3,
+        out_dtype=jnp.float32,
+        tpu_info=fake_v7x_info,
+        is_split_3d=True,
+    ) == (2048, 1024)
 
     rng = np.random.default_rng(17)
     for t_shard, topk, hidden, is_3d, w_f32, out_dt in [
@@ -1785,6 +1794,8 @@ def test_combine_fast_env_default_off_prebuild_key_and_parity(monkeypatch):
         (256, 8, 256, False, True, jnp.float32),
         (256, 12, 256, False, False, jnp.float32),
         (16, 4, 512, True, True, jnp.bfloat16),
+        (16, 4, 512, True, True, jnp.float32),
+        (256, 12, 256, True, True, jnp.float32),
     ]:
         n_routes = t_shard * topk
         inv_perm = rng.permutation(n_routes).reshape((t_shard, topk)).astype(np.int32)
@@ -2997,6 +3008,336 @@ def test_ergo_ep_all_to_all_local_overlap_shared_cpu_parity(monkeypatch):
         )
 
 
+def test_incond_shared_rs_env_default_off_prebuild_key_and_fake(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_INCOND_SHARED_RS`` is default-off, hashed, and keyed."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS is False
+    assert (
+        "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_INCOND_SHARED_RS"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", "1")
+    assert envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_INCOND_SHARED_RS"]
+        is True
+    )
+
+    assert a2a_ops.build_tp_peer_groups(4, 2, (2, 0, 3, 1)) == ((1, 3), (0, 2))
+    assert a2a_ops.build_tp_peer_groups(4, 1, (2, 0, 3, 1)) == ((1, 3, 0, 2),)
+    with pytest.raises(ValueError, match="tp_size"):
+        a2a_ops.build_tp_peer_groups(4, 4, None)
+
+    fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+    built_ops: list[tuple[str, object]] = []
+
+    def fake_jax_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
+        del mesh, input_partition_specs, output_partition_specs
+
+        class _FakeOp:
+            def __init__(self) -> None:
+                self.fake_fn = None
+                self.fn = fn
+
+            def register_fake(self, fake_fn):
+                self.fake_fn = fake_fn
+
+        op = _FakeOp()
+        built_ops.append((name, op))
+        return op
+
+    with monkeypatch.context() as mp:
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (2, 0, 3, 1))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            dp_size=2,
+            device=torch.device("cpu"),
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", False)
+        no_sh_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, include_shared_expert=False
+        )
+        sh_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, include_shared_expert=True
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", True)
+        no_sh_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, include_shared_expert=False
+        )
+        sh_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, include_shared_expert=True
+        )
+        assert no_sh_off is not None and no_sh_on is not None
+        assert sh_off is not None and sh_on is not None
+        assert no_sh_off[0] is no_sh_on[0]
+        assert sh_off[0] is not sh_on[0]
+        assert len(built_ops) == 3
+
+        x_shard = torch.empty((4, 32), dtype=torch.bfloat16)
+        x_full = torch.empty((8, 32), dtype=torch.bfloat16)
+        fake_args = (
+            x_shard,
+            *(torch.empty((1,)) for _ in range(6)),
+            x_full,
+            torch.empty((32, 16)),
+            torch.empty((16, 32)),
+        )
+        assert sh_off[0].fake_fn(*fake_args)[1].shape == x_full.shape
+        assert sh_on[0].fake_fn(*fake_args)[1].shape == x_shard.shape
+
+
+def test_moe_incond_shared_rs_skips_external_rs_on_tpu(monkeypatch):
+    """On TPU, ``VLLM_TPU_ERGO_EP_INCOND_SHARED_RS`` skips external TP RS."""
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT", True)
+    config = _tiny_config(
+        shared_intermediate_size=24, num_experts=8, num_experts_per_tok=2
+    )
+    tensors = _moe_checkpoint(config, torch.bfloat16, seed=917, quantization=None)
+    moe, tp_group, _ = _make_rank_moe(
+        monkeypatch,
+        config,
+        tensors,
+        tp=2,
+        dp=1,
+        tp_rank=0,
+        dp_rank=0,
+        quantization=None,
+    )
+    tp_group.all_gather = lambda val, dim=0: val.repeat(2, 1)
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_all_reduce", lambda v: v)
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "all_gather_tokens",
+        lambda val, _tokens: x_cpu.repeat(2, 1),
+    )
+
+    x_cpu = torch.randn(4, config.hidden_size).bfloat16()
+    tpu_like = SimpleNamespace(
+        shape=x_cpu.shape,
+        dtype=x_cpu.dtype,
+        device=SimpleNamespace(type="tpu"),
+        to=lambda dt: x_cpu.to(dt),
+    )
+    captured_rs = []
+
+    def _spy_rs(val, dim=0):
+        captured_rs.append((val.shape, dim))
+        return val.narrow(dim, 0, x_cpu.shape[0])
+
+    monkeypatch.setattr(moe_module, "tensor_model_parallel_reduce_scatter", _spy_rs)
+    monkeypatch.setattr(
+        moe,
+        "route",
+        lambda _x: (torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32)),
+    )
+
+    def _fake_call_op(xs, w, i, *, shared_inputs=None):
+        del w, i
+        assert shared_inputs is not None
+        x_full, _, _ = shared_inputs
+        return (
+            torch.zeros(xs.shape, dtype=xs.dtype),
+            torch.ones(
+                xs.shape if envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS else x_full.shape,
+                dtype=xs.dtype,
+            ),
+        )
+
+    monkeypatch.setattr(moe, "_call_ep_a2a_op", _fake_call_op)
+    state = token_padding.TokenPaddingState.create(8, torch.device("cpu"))
+    state.update(8, 8)
+    token_padding.set_padding_state(state)
+    try:
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", False)
+        moe._ep_all_to_all_forward(tpu_like, sequence_parallel=True, num_tokens=8)
+        assert len(captured_rs) == 1
+        assert captured_rs[0][0] == (8, config.hidden_size)
+
+        captured_rs.clear()
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_EP_INCOND_SHARED_RS", True)
+        out = moe._ep_all_to_all_forward(tpu_like, sequence_parallel=True, num_tokens=8)
+        assert captured_rs == []
+        assert out.shape == x_cpu.shape
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def _run_incond_shared_rs_shard_map_parity(use_es2: bool) -> None:
+    """Verify 4-device CPU ``shard_map`` parity for in-cond RS with permuted mesh."""
+    ep, dp, tp = 4, 2, 2
+    order = (2, 0, 3, 1)
+    devices = jax.devices("cpu")
+    if len(devices) < ep:
+        flags = [
+            f
+            for f in os.environ.get("XLA_FLAGS", "").split()
+            if not f.startswith(_DEVICE_COUNT_FLAG)
+        ]
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+        py_paths = [repo_root, os.path.join(repo_root, "src")]
+        if existing_pp := os.environ.get("PYTHONPATH"):
+            py_paths.append(existing_pp)
+        env = dict(
+            os.environ,
+            JAX_PLATFORMS="cpu",
+            PYTHONPATH=os.pathsep.join(py_paths),
+            XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={ep}"]),
+        )
+        proc = subprocess.run(
+            [sys.executable, __file__, "incond_rs_parity", str(int(use_es2))],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
+        return
+
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    num_experts, t_shard, topk, hidden, inter, sh_inter = 16, 4, 2, 256, 128, 64
+    e_local = num_experts // ep
+    rng = torch.Generator().manual_seed(985 + int(use_es2))
+    # Build per-DP full activations so both TP ranks in each DP replica match.
+    x_full_dp = (torch.randn(dp, tp * t_shard, hidden, generator=rng) / 2).bfloat16()
+    scores = torch.rand(ep, t_shard, num_experts, generator=rng)
+    topk_vals, topk_ids_ep = torch.topk(scores, topk, dim=-1)
+    topk_w_ep = torch.softmax(topk_vals, dim=-1).bfloat16().float()
+    sh_up_ep = (torch.randn(ep, hidden, sh_inter, generator=rng) / 4).bfloat16()
+    sh_dn_ep = (torch.randn(ep, sh_inter, hidden, generator=rng) / 4).bfloat16()
+    w1_ep = (torch.randn(ep, e_local, hidden, inter, generator=rng) / 8).bfloat16()
+    w2_ep = (torch.randn(ep, e_local, inter, hidden, generator=rng) / 8).bfloat16()
+    eos_ep = (1.0 + 0.1 * torch.randn(ep, e_local, hidden, generator=rng)).float()
+
+    x_shard_m = torch.stack(
+        [
+            x_full_dp[ep_r // tp, (ep_r % tp) * t_shard : ((ep_r % tp) + 1) * t_shard]
+            for ep_r in order
+        ]
+    )
+    x_full_m = torch.stack([x_full_dp[ep_r // tp] for ep_r in order])
+    order_idx = torch.tensor(order, dtype=torch.long)
+    mesh = Mesh(np.array(devices[:ep]), (a2a_ops.EP_AXIS_NAME,))
+    sharding = NamedSharding(mesh, P(a2a_ops.EP_AXIS_NAME))
+
+    def to_sh(t: torch.Tensor, dt):
+        arr = jnp.asarray(
+            t.float().numpy() if t.dtype == torch.bfloat16 else t.numpy(), dtype=dt
+        )
+        return jax.device_put(arr, sharding)
+
+    expert_to_slot = a2a_ops.build_expert_to_slot_map(ep, num_experts, order)
+    dp_groups = a2a_ops.build_dp_peer_groups(ep, dp, order)
+    tp_groups = a2a_ops.build_tp_peer_groups(ep, dp, order)
+    args = (
+        to_sh(x_shard_m.reshape(ep * t_shard, hidden), jnp.bfloat16),
+        to_sh(w1_ep[order_idx].reshape(ep * e_local, hidden, inter), jnp.bfloat16),
+        to_sh(w2_ep[order_idx].reshape(ep * e_local, inter, hidden), jnp.bfloat16),
+        None,
+        None,
+        to_sh(topk_w_ep[order_idx].reshape(ep * t_shard, topk), jnp.float32),
+        to_sh(topk_ids_ep[order_idx].reshape(ep * t_shard, topk), jnp.int32),
+        to_sh(eos_ep[order_idx].reshape(ep * e_local, hidden), jnp.float32),
+        jax.device_put(jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1), sharding),
+    )
+    xf_j = to_sh(x_full_m.reshape(ep * tp * t_shard, hidden), jnp.bfloat16)
+    shu_j = to_sh(sh_up_ep[order_idx].reshape(ep * hidden, sh_inter), jnp.bfloat16)
+    shd_j = to_sh(sh_dn_ep[order_idx].reshape(ep * sh_inter, hidden), jnp.bfloat16)
+
+    orig_tiers = a2a_ops._RECV_CAPACITY_TIERS
+    a2a_ops._RECV_CAPACITY_TIERS = (16, 32)
+    try:
+        with (
+            patch.object(jax.lax, "ragged_all_to_all", _semantic_ragged_all_to_all),
+            patch.object(fused_moe_gmm, "gmm_wrapper", _semantic_gmm_wrapper),
+        ):
+            call = jax.jit(
+                lambda incond, *a: a2a_ops.ergo_ep_all_to_all(
+                    *a[:9],
+                    mesh=mesh,
+                    ep_size=ep,
+                    num_experts=num_experts,
+                    topk=topk,
+                    activation="relu2_no_mul",
+                    expert_to_slot=expert_to_slot,
+                    rhs_quant_dtype=None,
+                    topk_weights_float32=True,
+                    expert_output_norm_eps=1e-6,
+                    dp_groups=dp_groups,
+                    dp_interleave_min_t_shard=2,
+                    tp_groups=tp_groups if incond else None,
+                    incond_shared_rs=incond,
+                    fuse_combine_reduce=True,
+                    combine_fast=True,
+                    fuse_output_norm=True,
+                    fuse_dispatch_gather=True,
+                    fuse_retile_prefix=True,
+                    expert_split2=use_es2,
+                    expert_split2_min_t_shard=4,
+                    x_full=a[9],
+                    shared_up_w=a[10],
+                    shared_down_w=a[11],
+                ),
+                static_argnums=(0,),
+            )
+            routed_in, shared_in = call(True, *args, xf_j, shu_j, shd_j)
+            routed_off, shared_partial = call(False, *args, xf_j, shu_j, shd_j)
+            ext_spec = P(a2a_ops.EP_AXIS_NAME)
+            shared_ext = jax.jit(
+                jax.shard_map(
+                    lambda s: jax.lax.psum_scatter(
+                        s,
+                        axis_name=a2a_ops.EP_AXIS_NAME,
+                        scatter_dimension=0,
+                        tiled=True,
+                        axis_index_groups=tp_groups,
+                    ),
+                    mesh=mesh,
+                    in_specs=ext_spec,
+                    out_specs=ext_spec,
+                    check_vma=False,
+                )
+            )(shared_partial)
+    finally:
+        a2a_ops._RECV_CAPACITY_TIERS = orig_tiers
+
+    assert shared_in.shape == (ep * t_shard, hidden)
+    assert shared_partial.shape == (ep * tp * t_shard, hidden)
+    np.testing.assert_array_equal(
+        np.asarray(jax.device_get(routed_in), dtype=np.float32),
+        np.asarray(jax.device_get(routed_off), dtype=np.float32),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.device_get(shared_in), dtype=np.float32),
+        np.asarray(jax.device_get(shared_ext), dtype=np.float32),
+    )
+
+
+@pytest.mark.parametrize("use_es2", [False, True], ids=["non_es2", "es2"])
+def test_jax_shard_map_incond_shared_rs_parity(use_es2: bool):
+    """In-conditional TP reduce-scatter matches external ``psum_scatter``."""
+    _run_incond_shared_rs_shard_map_parity(use_es2)
+
+
 def test_a2a_overlap_shared_expert_matches_default_sp(monkeypatch):
     """``VLLM_TPU_ERGO_EP_OVERLAP_SHARED_EXPERT`` preserves exact SP outputs."""
     from tests.tp_collective_test_utils import TPCollectiveMock
@@ -3624,6 +3965,8 @@ def test_jax_shard_map_expert_split2_parity(mode: str):
 if __name__ == "__main__":
     if sys.argv[1] == "es2_parity":
         _run_es2_shard_map_parity(sys.argv[2])
+    elif sys.argv[1] == "incond_rs_parity":
+        _run_incond_shared_rs_shard_map_parity(bool(int(sys.argv[2])))
     else:
         ep_arg = int(sys.argv[1])
         n_exp_arg = int(sys.argv[2])

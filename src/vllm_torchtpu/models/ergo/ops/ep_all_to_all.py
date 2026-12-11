@@ -15,7 +15,7 @@
 
 import functools
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple, NotRequired, TypedDict, cast
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, cast
 
 import jax
 import jax.numpy as jnp
@@ -101,6 +101,20 @@ _OPS: dict[tuple[Any, ...], Callable[..., torch.Tensor]] = {}
 _RANK_BUFFERS: dict[tuple[int, str], torch.Tensor] = {}
 
 
+def _ep_to_mesh_indices(
+    ep_size: int,
+    mesh_rank_order: tuple[int, ...] | None,
+) -> list[int]:
+    """Return inverse map ``ep_rank -> mesh_idx`` for ``mesh_rank_order``."""
+    order = tuple(range(ep_size)) if mesh_rank_order is None else tuple(mesh_rank_order)
+    if tuple(sorted(order)) != tuple(range(ep_size)):
+        raise ValueError(f"EP rank order must permute range({ep_size}); got {order}")
+    ep_to_mesh = [0] * ep_size
+    for mesh_idx, ep_r in enumerate(order):
+        ep_to_mesh[ep_r] = mesh_idx
+    return ep_to_mesh
+
+
 def build_dp_peer_groups(
     ep_size: int,
     dp_size: int,
@@ -112,16 +126,54 @@ def build_dp_peer_groups(
             f"dp_size ({dp_size}) must be > 1 and divide ep_size ({ep_size})"
         )
     tp_size = ep_size // dp_size
-    order = tuple(range(ep_size)) if mesh_rank_order is None else tuple(mesh_rank_order)
-    if tuple(sorted(order)) != tuple(range(ep_size)):
-        raise ValueError(f"EP rank order must permute range({ep_size}); got {order}")
-    ep_to_mesh = [0] * ep_size
-    for mesh_idx, ep_r in enumerate(order):
-        ep_to_mesh[ep_r] = mesh_idx
+    ep_to_mesh = _ep_to_mesh_indices(ep_size, mesh_rank_order)
     return tuple(
         tuple(ep_to_mesh[dp * tp_size + tp] for dp in range(dp_size))
         for tp in range(tp_size)
     )
+
+
+def build_tp_peer_groups(
+    ep_size: int,
+    dp_size: int,
+    mesh_rank_order: tuple[int, ...] | None,
+) -> tuple[tuple[int, ...], ...]:
+    """Return mesh-index peer groups ordered by ``tp_rank`` per DP replica."""
+    if dp_size <= 0 or ep_size <= 0 or ep_size % dp_size != 0:
+        raise ValueError(
+            f"dp_size ({dp_size}) must be > 0 and divide ep_size ({ep_size})"
+        )
+    tp_size = ep_size // dp_size
+    if tp_size <= 1:
+        raise ValueError(
+            f"tp_size ({tp_size}) must be > 1 (ep={ep_size}, dp={dp_size})"
+        )
+    ep_to_mesh = _ep_to_mesh_indices(ep_size, mesh_rank_order)
+    return tuple(
+        tuple(ep_to_mesh[dp * tp_size + tp] for tp in range(tp_size))
+        for dp in range(dp_size)
+    )
+
+
+def _resolve_tp_peer_groups(
+    *,
+    ep_size: int,
+    dp_groups: tuple[tuple[int, ...], ...] | None,
+    tp_groups: tuple[tuple[int, ...], ...] | None,
+) -> tuple[tuple[int, ...], ...] | None:
+    """Resolve explicit TP ``psum_scatter`` peer groups when ``tp_size > 1``."""
+    if tp_groups is not None:
+        return tp_groups if (tp_groups and len(tp_groups[0]) > 1) else None
+    if dp_groups is not None:
+        if len(dp_groups) <= 1:
+            return None
+        return tuple(
+            tuple(dp_groups[tp][dp] for tp in range(len(dp_groups)))
+            for dp in range(len(dp_groups[0]))
+        )
+    if ep_size > 1:
+        return (tuple(range(ep_size)),)
+    return None
 
 
 def _dp_all_to_all(
@@ -1523,6 +1575,30 @@ def _matmul_selector_accum(
     return acc
 
 
+def _dma_store_combine_halves(
+    out_hbm_ref: Any,
+    out_refs: tuple[Any, ...],
+    sem: Any,
+    *,
+    ci: Any,
+    c_tile: int,
+    half_cols: int,
+) -> None:
+    """Async-DMA VMEM output half-tiles into ``out_hbm_ref``."""
+    dmas = [
+        pltpu.make_async_copy(
+            out_ref,
+            out_hbm_ref.at[:, pl.ds(h * half_cols + ci * c_tile, c_tile)],
+            sem.at[h],
+        )
+        for h, out_ref in enumerate(out_refs)
+    ]
+    for dma in dmas:
+        dma.start()
+    for dma in dmas:
+        dma.wait()
+
+
 def _combine_reduce_kernel(
     *refs: Any,
     is_split_3d: bool,
@@ -1558,20 +1634,16 @@ def _combine_reduce_kernel(
 
     @pl.when(ri == n_r - 1)
     def _store() -> None:
-        dmas = []
         for h in range(n_halves):
             out_refs[h][...] = acc_refs[h][...].astype(out_dtype)
-            dmas.append(
-                pltpu.make_async_copy(
-                    out_refs[h],
-                    out_hbm_ref.at[:, pl.ds(h * half_cols + ci * c_tile, c_tile)],
-                    sem.at[h],
-                )
-            )
-        for dma in dmas:
-            dma.start()
-        for dma in dmas:
-            dma.wait()
+        _dma_store_combine_halves(
+            out_hbm_ref,
+            out_refs,
+            sem,
+            ci=ci,
+            c_tile=c_tile,
+            half_cols=half_cols,
+        )
 
 
 def _select_combine_fast_tiles(
@@ -1582,8 +1654,9 @@ def _select_combine_fast_tiles(
     n_sel: int,
     out_dtype: jnp.dtype,
     tpu_info: Any | None,
+    is_split_3d: bool = False,
 ) -> tuple[int, int]:
-    """Select largest VMEM-fitting ``(r_tile, c_tile)`` for fast 2-D combine."""
+    """Select largest VMEM-fitting ``(r_tile, c_tile)`` for fast 2-D/3-D combine."""
     # Interpret mode has no physical VMEM limit; still exercise wider fast tiles.
     vmem_budget = (
         int(tpu_info.vmem_capacity_bytes * _COMBINE_VMEM_FRACTION)
@@ -1591,6 +1664,7 @@ def _select_combine_fast_tiles(
         else (1 << 30)
     )
     out_bytes = 2 if out_dtype == jnp.bfloat16 else 4
+    n_halves = 2 if is_split_3d else 1
     r_candidates: list[int] = []
     if r_pad >= _COMBINE_R_TILE_FAST and r_pad % _COMBINE_R_TILE_FAST == 0:
         r_candidates.append(_COMBINE_R_TILE_FAST)
@@ -1602,15 +1676,17 @@ def _select_combine_fast_tiles(
         for c_cand in _COMBINE_C_TILE_FAST_CANDIDATES:
             if minor_cols % c_cand != 0:
                 continue
+            eff_c = c_cand * n_halves
             in_bytes = 2 * (
-                n_sel * t_pad * r_cand * 2 + r_cand * 128 + r_cand * c_cand * 2
+                n_sel * t_pad * r_cand * 2 + r_cand * 128 + r_cand * eff_c * 2
             )
-            work_bytes = (
-                2 * t_pad * c_cand * out_bytes
-                if n_r == 1
-                else t_pad * c_cand * (4 + out_bytes)
-            )
-            temp_bytes = n_sel * t_pad * r_cand * 2 + n_sel * t_pad * c_cand * 4
+            if n_r == 1 and not is_split_3d:
+                work_bytes = 2 * t_pad * eff_c * out_bytes
+            elif n_r == 1:
+                work_bytes = t_pad * eff_c * out_bytes
+            else:
+                work_bytes = t_pad * eff_c * (4 + out_bytes)
+            temp_bytes = n_sel * t_pad * r_cand * 2 + n_sel * t_pad * eff_c * 4
             if in_bytes + work_bytes + temp_bytes <= vmem_budget:
                 return r_cand, c_cand
     c_default = (
@@ -1623,21 +1699,26 @@ def _select_combine_fast_tiles(
 
 def _combine_reduce_fast_kernel(
     *refs: Any,
+    is_split_3d: bool,
     t_pad: int,
     r_tile: int,
     c_tile: int,
     n_r: int,
     n_sel: int,
+    half_cols: int,
     out_dtype: jnp.dtype,
 ) -> None:
-    """Fast 2-D combine-reduction kernel with stacked selectors and pipelined store."""
+    """Fast 2-D/native-3-D combine kernel with stacked selectors and pipelined store."""
+    n_halves = 2 if is_split_3d else 1
+    eff_c = c_tile * n_halves
     s_refs = refs[:n_sel]
     rv_ref, c_ref = refs[n_sel], refs[n_sel + 1]
+    # Reshaping (r_tile, 2, c_tile) -> (r_tile, 2 * c_tile) keeps minor pairs
+    # contiguous in VMEM and avoids Mosaic's 3D slice VALU explosion.
+    c_2d = c_ref[...].reshape((r_tile, eff_c)) if is_split_3d else c_ref[...]
     # Clear unused/invalid source rows in VMEM before MXU matmul so 0 * NaN
     # cannot leak from uninitialized combine_out slots.
-    c_clean = jnp.where(
-        jnp.broadcast_to(rv_ref[:, 0:1], (r_tile, c_tile)), c_ref[...], 0
-    )
+    c_clean = jnp.where(jnp.broadcast_to(rv_ref[:, 0:1], (r_tile, eff_c)), c_2d, 0)
     if n_sel == 1:
         acc_tile = jnp.matmul(
             s_refs[0][...], c_clean, preferred_element_type=jnp.float32
@@ -1651,30 +1732,58 @@ def _combine_reduce_fast_kernel(
         for s_idx in range(1, n_sel):
             acc_tile = acc_tile + prod[s_idx * t_pad : (s_idx + 1) * t_pad]
 
-    if n_r == 1:
+    if n_r == 1 and not is_split_3d:
         out_ref = refs[n_sel + 2]
         out_ref[...] = acc_tile.astype(out_dtype)
         return
 
-    out_hbm_ref, acc_ref, out_ref, sem = refs[n_sel + 2 : n_sel + 6]
-    ci, ri = pl.program_id(0), pl.program_id(1)
+    ci = pl.program_id(0)
+    if n_r == 1:
+        # is_split_3d=True, single row tile: scatter the two halves to HBM.
+        out_hbm_ref = refs[n_sel + 2]
+        out_refs = refs[n_sel + 3 : n_sel + 5]
+        sem = refs[n_sel + 5]
+        out_refs[0][...] = acc_tile[:, :c_tile].astype(out_dtype)
+        out_refs[1][...] = acc_tile[:, c_tile:].astype(out_dtype)
+        _dma_store_combine_halves(
+            out_hbm_ref,
+            out_refs,
+            sem,
+            ci=ci,
+            c_tile=c_tile,
+            half_cols=half_cols,
+        )
+        return
+
+    out_hbm_ref = refs[n_sel + 2]
+    acc_refs = refs[n_sel + 3 : n_sel + 3 + n_halves]
+    out_refs = refs[n_sel + 3 + n_halves : n_sel + 3 + 2 * n_halves]
+    sem = refs[n_sel + 3 + 2 * n_halves]
+    ri = pl.program_id(1)
 
     @pl.when(ri == 0)
     def _zero() -> None:
-        acc_ref[...] = jnp.zeros_like(acc_ref)
+        for acc_ref in acc_refs:
+            acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    acc_ref[...] = acc_ref[...] + acc_tile
+    if is_split_3d:
+        acc_refs[0][...] = acc_refs[0][...] + acc_tile[:, :c_tile]
+        acc_refs[1][...] = acc_refs[1][...] + acc_tile[:, c_tile:]
+    else:
+        acc_refs[0][...] = acc_refs[0][...] + acc_tile
 
     @pl.when(ri == n_r - 1)
     def _store() -> None:
-        out_ref[...] = acc_ref[...].astype(out_dtype)
-        dma = pltpu.make_async_copy(
-            out_ref,
-            out_hbm_ref.at[:, pl.ds(ci * c_tile, c_tile)],
-            sem.at[0],
+        for h in range(n_halves):
+            out_refs[h][...] = acc_refs[h][...].astype(out_dtype)
+        _dma_store_combine_halves(
+            out_hbm_ref,
+            out_refs,
+            sem,
+            ci=ci,
+            c_tile=c_tile,
+            half_cols=half_cols,
         )
-        dma.start()
-        dma.wait()
 
 
 def _run_pallas_combine_chunk(
@@ -1696,7 +1805,7 @@ def _run_pallas_combine_chunk(
     n_sel = len(selectors)
     interpret = tpu_info is None
 
-    if combine_fast and not is_split_3d:
+    if combine_fast:
         r_tile, c_tile = _select_combine_fast_tiles(
             t_pad=t_pad,
             r_pad=r_pad,
@@ -1704,26 +1813,43 @@ def _run_pallas_combine_chunk(
             n_sel=n_sel,
             out_dtype=out_dtype,
             tpu_info=tpu_info,
+            is_split_3d=is_split_3d,
         )
         n_r = r_pad // r_tile
+        c_shape = (r_tile, 2, c_tile) if is_split_3d else (r_tile, c_tile)
         if n_r == 1:
             sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci: (0, 0))
             rv_spec = pl.BlockSpec((r_tile, 128), lambda ci: (0, 0))
-            c_spec = pl.BlockSpec((r_tile, c_tile), lambda ci: (0, ci))
-            out_spec = pl.BlockSpec((t_pad, c_tile), lambda ci: (0, ci))
+            c_spec = pl.BlockSpec(
+                c_shape,
+                (lambda ci: (0, 0, ci)) if is_split_3d else (lambda ci: (0, ci)),
+            )
+            if is_split_3d:
+                out_spec: Any = pl.BlockSpec(memory_space=pltpu.HBM)
+                scratch_shapes: list[Any] = [
+                    *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * 2,
+                    pltpu.SemaphoreType.DMA((2,)),
+                ]
+            else:
+                out_spec = pl.BlockSpec((t_pad, c_tile), lambda ci: (0, ci))
+                scratch_shapes = []
             grid: tuple[int, ...] = (minor_cols // c_tile,)
-            scratch_shapes: list[Any] = []
-            dim_sem: tuple[str, ...] = ("parallel",)
+            dim_sem: tuple[Literal["parallel", "arbitrary"], ...] = ("parallel",)
         else:
             sel_spec = pl.BlockSpec((t_pad, r_tile), lambda ci, ri: (0, ri))
             rv_spec = pl.BlockSpec((r_tile, 128), lambda ci, ri: (ri, 0))
-            c_spec = pl.BlockSpec((r_tile, c_tile), lambda ci, ri: (ri, ci))
+            c_spec = pl.BlockSpec(
+                c_shape,
+                (lambda ci, ri: (ri, 0, ci))
+                if is_split_3d
+                else (lambda ci, ri: (ri, ci)),
+            )
             out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
             grid = (minor_cols // c_tile, n_r)
             scratch_shapes = [
-                pltpu.VMEM((t_pad, c_tile), jnp.float32),
-                pltpu.VMEM((t_pad, c_tile), out_dtype),
-                pltpu.SemaphoreType.DMA((1,)),
+                *(pltpu.VMEM((t_pad, c_tile), jnp.float32),) * n_halves,
+                *(pltpu.VMEM((t_pad, c_tile), out_dtype),) * n_halves,
+                pltpu.SemaphoreType.DMA((n_halves,)),
             ]
             dim_sem = ("parallel", "arbitrary")
         fast_compiler_params = (
@@ -1739,11 +1865,13 @@ def _run_pallas_combine_chunk(
         return pl.pallas_call(
             functools.partial(
                 _combine_reduce_fast_kernel,
+                is_split_3d=is_split_3d,
                 t_pad=t_pad,
                 r_tile=r_tile,
                 c_tile=c_tile,
                 n_r=n_r,
                 n_sel=n_sel,
+                half_cols=minor_cols,
                 out_dtype=out_dtype,
             ),
             out_shape=jax.ShapeDtypeStruct((t_pad, hidden_size), out_dtype),
@@ -1891,8 +2019,6 @@ def _reduce_combine_outputs_fused(
         combine_padded = jnp.pad(combine_out, pad_axes)
     else:
         combine_padded = combine_out
-    if combine_fast and is_split_3d:
-        combine_padded = combine_padded.reshape((r_pad, hidden_size))
 
     inv_2d = inv_perm.reshape((t_shard, topk))
     tpu_info = _try_get_tpu_info()
@@ -2022,6 +2148,8 @@ class _SharedA2AKw(TypedDict):
     dp_groups: tuple[tuple[int, ...], ...] | None
     dp_interleave: NotRequired[bool | None]
     dp_interleave_min_t_shard: int | None
+    tp_groups: NotRequired[tuple[tuple[int, ...], ...] | None]
+    incond_shared_rs: NotRequired[bool | None]
     fuse_combine_reduce: bool | None
     combine_t_chunk_256: bool | None
     combine_fast: NotRequired[bool | None]
@@ -2353,6 +2481,8 @@ def ergo_ep_all_to_all_local(
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
+    tp_groups: tuple[tuple[int, ...], ...] | None = None,
+    incond_shared_rs: bool | None = None,
     fuse_combine_reduce: bool | None = None,
     combine_t_chunk_256: bool | None = None,
     combine_fast: bool | None = None,
@@ -2383,6 +2513,34 @@ def ergo_ep_all_to_all_local(
         raise ValueError(
             "x_full, shared_up_w, and shared_down_w must all be provided together"
         )
+    use_incond_shared_rs = (
+        bool(envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS)
+        if incond_shared_rs is None
+        else bool(incond_shared_rs)
+    )
+    resolved_tp_groups = (
+        _resolve_tp_peer_groups(
+            ep_size=ep_size, dp_groups=dp_groups, tp_groups=tp_groups
+        )
+        if (has_shared and use_incond_shared_rs)
+        else None
+    )
+
+    def _compute_shared_res() -> jax.Array:
+        assert (
+            x_full is not None and shared_up_w is not None and shared_down_w is not None
+        )
+        res = _shared_expert_partial(x_full, shared_up_w, shared_down_w)
+        if resolved_tp_groups is not None:
+            res = lax.psum_scatter(
+                res,
+                axis_name=axis_name,
+                scatter_dimension=0,
+                tiled=True,
+                axis_index_groups=resolved_tp_groups,
+            )
+        return res
+
     use_gmm_mid_tiling = (
         bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
         if gmm_mid_tiling is None
@@ -2627,14 +2785,7 @@ def ergo_ep_all_to_all_local(
                 combine_t_chunk_256=use_combine_t_chunk_256,
                 combine_fast=use_combine_fast,
             )
-            shared_res = None
-            if has_shared:
-                assert (
-                    x_full is not None
-                    and shared_up_w is not None
-                    and shared_down_w is not None
-                )
-                shared_res = _shared_expert_partial(x_full, shared_up_w, shared_down_w)
+            shared_res = _compute_shared_res() if has_shared else None
             out_1 = _reduce_combine_outputs(
                 comb_1,
                 es2.inv_perm_1,
@@ -2767,14 +2918,7 @@ def ergo_ep_all_to_all_local(
                 axis_name=axis_name,
             )
             if has_shared:
-                assert (
-                    x_full is not None
-                    and shared_up_w is not None
-                    and shared_down_w is not None
-                )
-                return combine_res, _shared_expert_partial(
-                    x_full, shared_up_w, shared_down_w
-                )
+                return combine_res, _compute_shared_res()
             return combine_res
 
         tiers = _select_recv_capacity_tiers(
@@ -2851,6 +2995,8 @@ def ergo_ep_all_to_all(
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
+    tp_groups: tuple[tuple[int, ...], ...] | None = None,
+    incond_shared_rs: bool | None = None,
     fuse_combine_reduce: bool | None = None,
     combine_t_chunk_256: bool | None = None,
     combine_fast: bool | None = None,
@@ -2892,6 +3038,8 @@ def ergo_ep_all_to_all(
         "dp_groups": dp_groups,
         "dp_interleave": dp_interleave,
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
+        "tp_groups": tp_groups,
+        "incond_shared_rs": incond_shared_rs,
         "fuse_combine_reduce": fuse_combine_reduce,
         "combine_t_chunk_256": combine_t_chunk_256,
         "combine_fast": combine_fast,
@@ -3013,6 +3161,8 @@ def _build_ergo_ep_a2a_op(
     slot_map_copies: int = 1,
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave_min_t_shard: int = _DP_INTERLEAVE_MIN_T_SHARD,
+    tp_groups: tuple[tuple[int, ...], ...] | None = None,
+    incond_shared_rs: bool = False,
     fuse_combine_reduce: bool = False,
     combine_t_chunk_256: bool = False,
     combine_fast: bool = False,
@@ -3037,6 +3187,14 @@ def _build_ergo_ep_a2a_op(
     )
     combine_t256_key = combine_t_chunk_256 if fuse_combine_reduce else False
     combine_fast_key = combine_fast if fuse_combine_reduce else False
+    resolved_tp_groups = (
+        _resolve_tp_peer_groups(
+            ep_size=ep_size, dp_groups=dp_groups, tp_groups=tp_groups
+        )
+        if (include_shared_expert and incond_shared_rs)
+        else None
+    )
+    incond_rs_key = resolved_tp_groups is not None
     key = (
         ep_size,
         num_experts,
@@ -3066,6 +3224,8 @@ def _build_ergo_ep_a2a_op(
         dyn_replica_key,
         recv_tier_2048,
         include_shared_expert,
+        incond_rs_key,
+        resolved_tp_groups,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -3085,6 +3245,8 @@ def _build_ergo_ep_a2a_op(
         "num_slots": effective_slots,
         "dp_groups": dp_groups,
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
+        "tp_groups": resolved_tp_groups,
+        "incond_shared_rs": incond_rs_key,
         "fuse_combine_reduce": fuse_combine_reduce,
         "combine_t_chunk_256": combine_t_chunk_256,
         "combine_fast": combine_fast,
@@ -3343,12 +3505,18 @@ def _build_ergo_ep_a2a_op(
         ),
     )
     if include_shared_expert:
-        # `shared_inputs = (x_full, shared_up_w, shared_down_w)` sits at the
-        # tail of `_args` after `x_shard`.
-        x_full_idx = num_inputs - 4
+        if incond_rs_key:
 
-        def _fake_shared(x_shard: torch.Tensor, *_args: Any, **_kwargs: Any):
-            return torch.empty_like(x_shard), torch.empty_like(_args[x_full_idx])
+            def _fake_shared(x_shard: torch.Tensor, *_args: Any, **_kwargs: Any):
+                return torch.empty_like(x_shard), torch.empty_like(x_shard)
+
+        else:
+            # `shared_inputs = (x_full, shared_up_w, shared_down_w)` sits at the
+            # tail of `_args` after `x_shard`.
+            x_full_idx = num_inputs - 4
+
+            def _fake_shared(x_shard: torch.Tensor, *_args: Any, **_kwargs: Any):
+                return torch.empty_like(x_shard), torch.empty_like(_args[x_full_idx])
 
         op.register_fake(_fake_shared)
     else:
@@ -3431,6 +3599,7 @@ def prebuild_ergo_ep_all_to_all(
     dyn_replica: bool | None = None,
     recv_tier_2048: bool | None = None,
     include_shared_expert: bool = False,
+    incond_shared_rs: bool | None = None,
 ) -> tuple[Callable[..., Any], torch.Tensor] | None:
     """Resolve ``ep_mesh`` outside compile tracing and build the Ergo A2A op."""
     mesh = build_ep_mesh()
@@ -3523,6 +3692,17 @@ def prebuild_ergo_ep_all_to_all(
         if recv_tier_2048 is None
         else bool(recv_tier_2048)
     )
+    use_incond_shared_rs = (
+        bool(envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS)
+        if incond_shared_rs is None
+        else bool(incond_shared_rs)
+    )
+    tp_size = ep_size // resolved_dp_size if resolved_dp_size > 0 else ep_size
+    tp_groups = (
+        build_tp_peer_groups(ep_size, resolved_dp_size, order)
+        if (include_shared_expert and use_incond_shared_rs and tp_size > 1)
+        else None
+    )
     op = _build_ergo_ep_a2a_op(
         mesh,
         ep_size=ep_size,
@@ -3539,6 +3719,8 @@ def prebuild_ergo_ep_all_to_all(
         slot_map_copies=slot_map_copies,
         dp_groups=dp_groups,
         dp_interleave_min_t_shard=idp_min_t,
+        tp_groups=tp_groups,
+        incond_shared_rs=use_incond_shared_rs,
         fuse_combine_reduce=use_fused_combine,
         combine_t_chunk_256=use_combine_t_chunk_256,
         combine_fast=use_combine_fast,
@@ -3561,7 +3743,7 @@ def prebuild_ergo_ep_all_to_all(
         " | fuse_combine=%s (t256=%s, fast=%s) | gmm_mid=%s | scale_buf3=%s"
         " | fuse_relu2=%s | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s"
         " | es2=%s (min_t=%d) | dyn_replica=%s | recv_tier_2048=%s"
-        " | overlap_shared=%s",
+        " | overlap_shared=%s (incond_rs=%s)",
         ep_size,
         num_experts,
         effective_slots,
@@ -3585,5 +3767,6 @@ def prebuild_ergo_ep_all_to_all(
         use_dyn_replica,
         use_recv_tier_2048,
         include_shared_expert,
+        tp_groups is not None,
     )
     return op, rank_buf

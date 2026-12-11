@@ -1073,9 +1073,15 @@ class ErgoMoE(nn.Module):
                 else:
                     routed_shard = self._cpu_ep_all_to_all(x_shard, weights, ids)
                     shared_partial = self._shared_expert_partial(x_full)
-                shared_sum = tensor_model_parallel_reduce_scatter(
-                    shared_partial.contiguous(), 0
-                )
+                if (
+                    envs.VLLM_TPU_ERGO_EP_INCOND_SHARED_RS
+                    and x_shard.device.type == "tpu"
+                ):
+                    shared_sum = shared_partial
+                else:
+                    shared_sum = tensor_model_parallel_reduce_scatter(
+                        shared_partial.contiguous(), 0
+                    )
                 shared_out = self.shared_expert_output_norm(shared_sum)
                 return routed_shard.to(x_shard.dtype) + shared_out
 
