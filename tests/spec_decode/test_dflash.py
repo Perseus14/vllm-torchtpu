@@ -1539,3 +1539,113 @@ def test_dummy_kv_update_follows_target_aux_hidden_state_dtype():
         num_tokens=16, num_reqs=4, num_blocks=2
     )
     assert all(t.dtype == torch.bfloat16 for t in hidden_bf16)
+
+
+@pytest.mark.parametrize(
+    ("tuned", "use_batched", "causal", "decode_query_size", "expected_decode_end"),
+    [
+        (False, True, True, 8, 0),
+        (True, False, True, 8, 0),
+        (True, True, False, 8, 0),
+        (True, True, True, 4, 0),
+        (True, True, True, 8, 64),
+    ],
+)
+def test_batched_rpa_draft_request_distribution_guards(
+    monkeypatch,
+    tuned,
+    use_batched,
+    causal,
+    decode_query_size,
+    expected_decode_end,
+):
+    """Causal batched_rpa drafts route to RPAd only when tuned and width-eligible."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasAttentionBackendImpl,
+        PallasBatchedRPAAttentionBackendImpl,
+    )
+
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.speculative_config.method = "dflash"
+    proposer.speculative_config.num_speculative_tokens = 7
+    proposer.vllm_config.cache_config = SimpleNamespace(cache_dtype="bfloat16")
+    proposer.speculative_config.kv_cache_dtype = "bfloat16"
+
+    impl_cls = (
+        PallasBatchedRPAAttentionBackendImpl
+        if use_batched
+        else PallasAttentionBackendImpl
+    )
+    attn_impl = object.__new__(impl_cls)
+    attn_impl.kv_cache_quantized_dtype = None
+    attn_impl.decode_query_size = decode_query_size
+    attn_impl.initialize_kernel = lambda _obj: None
+    draft_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(attn=SimpleNamespace(impl=attn_impl))
+    )
+    draft_embed = torch.nn.Embedding(3, 4)
+    draft_embed.org_vocab_size = 3
+    target_embed = torch.nn.Embedding(3, 4)
+    target_embed.org_vocab_size = 3
+    draft = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=draft_embed, layers=[draft_layer]),
+        lm_head=torch.nn.Linear(4, 3, bias=False),
+        get_draft_attn_causal=lambda: [causal],
+    )
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=target_embed),
+        lm_head=torch.nn.Linear(4, 3, bias=False),
+        set_aux_hidden_state_layers=lambda _: None,
+    )
+    proposer._load_draft_model = lambda: setattr(proposer, "draft_model", draft)
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        mesh=None,
+        num_reqs_max_model_len=8,
+        max_num_blocks_per_req=4,
+        _dp_num_tokens_across_dp=lambda _n: None,
+    )
+
+    with (
+        mock.patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", tuned),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config",
+            return_value={},
+        ),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.dflash.set_vllm_model_wrapper_context",
+            return_value=contextlib.nullcontext(),
+        ),
+    ):
+        proposer.load_model(target)
+
+    _, rd = proposer._get_static_attn_tensors(64)
+    assert rd.tolist() == [expected_decode_end, expected_decode_end, 64]
+
+    # Dummy forward paths mirror draft routing; KV update stays [0, 0, 1].
+    captured_rds: list[list[int]] = []
+    proposer._build_attn_metadata_for_draft = lambda **kw: (
+        captured_rds.append(kw["request_distribution"].tolist()) or {}
+    )
+    proposer._dflash_forward_and_sample = lambda *_a: (
+        torch.zeros(1),
+        torch.zeros(1),
+    )
+    proposer._tpu_fused_ctx_and_draft = lambda *_a: (
+        torch.zeros(1),
+        torch.zeros(1),
+    )
+    proposer._prepare_sw1_layer_mask = lambda: ()
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+
+    proposer._dummy_draft_forward(num_tokens=16, use_max_model_len=True, sync=False)
+    proposer._dummy_fused_ctx_and_draft(
+        ctx_tokens=8, draft_tokens=16, use_max_model_len=True, sync=False
+    )
+    dummy_end = 2 if expected_decode_end else 0
+    assert captured_rds == [[dummy_end, dummy_end, 2], [dummy_end, dummy_end, 2]]
+
+    _, kv_md = proposer._dummy_kv_update_inputs(num_tokens=8, num_reqs=4, num_blocks=2)
+    assert kv_md.request_distribution.tolist() == [0, 0, 1]

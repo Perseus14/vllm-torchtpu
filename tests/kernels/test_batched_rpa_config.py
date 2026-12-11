@@ -364,7 +364,7 @@ def test_ergo_batched_rpa_tuned_block_sizes():
     assert ver256_pre.bq_sz == 256 and ver256_pre.batch_size == 1
     assert short_dec.bkv_sz == 256
     assert short_pre.bkv_sz == 256 and short_pre.batch_size == 1
-    assert dsp_dec == configs.BlockSizes(8, 2, 3072, 8)
+    assert dsp_dec == configs.BlockSizes(8, 8, 1024, 8)
     assert dsp_pre == configs.BlockSizes(512, 128, 512, 1)
     assert (ne_dec, ne_pre) == (ne_off_dec, ne_off_pre)
 

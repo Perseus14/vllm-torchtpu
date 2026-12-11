@@ -34,7 +34,10 @@ from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackendImpl,
+    PallasBatchedRPAAttentionBackendImpl,
+)
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -160,11 +163,23 @@ class DFlashProposer:
         self._fused_kv_weight_t: torch.Tensor | None = None
         self._sw1_prepared_impls: set[int] = set()
         self._fused_pairs_set: set[tuple[int, int]] | None = None
+        self._use_batched_rpa_decode_for_draft = False
 
     @property
     def block_size(self) -> int:
         """Tokens per request in a draft forward (see _query_block_size)."""
         return self._query_block_size(self.speculative_config.num_speculative_tokens)
+
+    def _draft_request_distribution(
+        self, padded_num_reqs: int, *, device: torch.device
+    ) -> torch.Tensor:
+        """Build draft request_distribution, routing causal batched_rpa to RPAd."""
+        decode_end = padded_num_reqs if self._use_batched_rpa_decode_for_draft else 0
+        return torch.tensor(
+            [decode_end, decode_end, padded_num_reqs],
+            dtype=torch.int32,
+            device=device,
+        )
 
     def _get_static_attn_tensors(
         self, padded_num_reqs: int
@@ -179,8 +194,8 @@ class DFlashProposer:
                 )
                 * self.block_size
             )
-            rd = torch.tensor(
-                [0, 0, padded_num_reqs], dtype=torch.int32, device=self.runner.device
+            rd = self._draft_request_distribution(
+                padded_num_reqs, device=self.runner.device
             )
             self._static_attn_tensors_cache[padded_num_reqs] = (qsl, rd)
         return self._static_attn_tensors_cache[padded_num_reqs]
@@ -274,6 +289,7 @@ class DFlashProposer:
         else:
             raise RuntimeError("Draft model does not support get_draft_attn_causal")
 
+        batched_rpa_decode_ok = bool(self.draft_model.model.layers)
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
@@ -283,6 +299,7 @@ class DFlashProposer:
                     getattr(sub_attn, "attn", None) if sub_attn is not None else None
                 )
                 if attn_obj is None:
+                    batched_rpa_decode_ok = False
                     continue
                 attn_impl = attn_obj.impl
                 if isinstance(attn_impl, PallasAttentionBackendImpl):
@@ -305,7 +322,18 @@ class DFlashProposer:
                             attn_impl.kv_cache_quantized_dtype,
                         )
                     attn_impl.initialize_kernel(attn_obj)
+                    if not (
+                        isinstance(attn_impl, PallasBatchedRPAAttentionBackendImpl)
+                        and attn_impl.use_causal_mask
+                        and attn_impl.decode_query_size >= self.block_size
+                    ):
+                        batched_rpa_decode_ok = False
+                else:
+                    batched_rpa_decode_ok = False
 
+        self._use_batched_rpa_decode_for_draft = (
+            envs.VLLM_TPU_ERGO_BATCHED_RPA_TUNED and batched_rpa_decode_ok
+        )
         self._static_attn_tensors_cache.clear()
         self._sw1_prepared_impls.clear()
         self._fused_pairs_set = None
@@ -1329,9 +1357,9 @@ class DFlashProposer:
             * num_tokens_per_req
         )
 
-        request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32
-        ).to(runner.device)
+        request_distribution = self._draft_request_distribution(
+            actual_num_reqs, device=runner.device
+        )
 
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,
@@ -1407,9 +1435,9 @@ class DFlashProposer:
             torch.ones((actual_num_reqs,), dtype=torch.int32).to(runner.device)
             * num_tokens_per_req
         )
-        request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32
-        ).to(runner.device)
+        request_distribution = self._draft_request_distribution(
+            actual_num_reqs, device=runner.device
+        )
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,
             start_index=0,

@@ -520,16 +520,17 @@ def calculate_block_sizes(
         is_small_swa = (
             model_cfgs.sliding_window is not None and model_cfgs.sliding_window <= 1024
         )
+        is_bf16_kv = jnp.dtype(serve_cfgs.dtype_kv) == jnp.bfloat16
         if is_small_swa:
             decode_max_bkv_sz = 512
+        elif is_bf16_kv:
+            # Cap BF16 draft decode KV blocks (e.g. DSpark sw=32768, dq=8) at 1024
+            # to avoid VREG spills seen at bkv=3072 (crit 18,673 -> 1,791).
+            decode_max_bkv_sz = 1024
         # Single-sequence prefill/mixed buckets (e.g., PRE_2048) waste half of
         # batch_size=2 and spill heavily at bq=768, bkv=768.
         prefill_batch_size = 1
-        prefill_max_bkv_sz = (
-            512
-            if is_small_swa or jnp.dtype(serve_cfgs.dtype_kv) == jnp.bfloat16
-            else 1024
-        )
+        prefill_max_bkv_sz = 512 if is_small_swa or is_bf16_kv else 1024
         target_bq_sz = min(
             512,
             utils.align_to(max(1, serve_cfgs.total_q_tokens), mxu_column_size),
