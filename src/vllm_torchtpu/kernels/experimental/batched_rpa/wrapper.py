@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -221,6 +222,26 @@ def _is_sfs(tpu_info) -> bool:
         "v8i",
         "8i",
     )
+
+
+def _is_ergo_batched_rpa_eligible(
+    tpu_info,
+    model_cfgs: configs.ModelConfigs,
+    serve_cfgs: configs.ServingConfigs,
+) -> bool:
+    """Returns True when Ergo TPU v7x GQA batched_rpa block-size tuning applies."""
+    if tpu_info.generation != 7:
+        return False
+    if model_cfgs.head_dim != 128 or serve_cfgs.page_size != 128:
+        return False
+    if (
+        model_cfgs.num_kv_heads <= 0
+        or model_cfgs.num_q_heads % model_cfgs.num_kv_heads != 0
+    ):
+        return False
+    if model_cfgs.num_q_heads_per_kv_head > 8 or serve_cfgs.pages_per_seq < 1:
+        return False
+    return model_cfgs.sliding_window is None or model_cfgs.sliding_window > 0
 
 
 def calculate_block_sizes(
@@ -484,6 +505,8 @@ def calculate_block_sizes(
     # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
     # case: TPU v7x with W=1024 (Gemma 4).
     decode_max_bkv_sz: int | None = None
+    prefill_fixed_bq_sz: int | None = None
+    prefill_max_bkv_sz: int | None = None
     if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
         decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
@@ -491,10 +514,38 @@ def calculate_block_sizes(
             decode_bkv_stride,
         )
 
+    if envs.VLLM_TPU_ERGO_BATCHED_RPA_TUNED and _is_ergo_batched_rpa_eligible(
+        tpu_info, model_cfgs, serve_cfgs
+    ):
+        is_small_swa = (
+            model_cfgs.sliding_window is not None and model_cfgs.sliding_window <= 1024
+        )
+        if is_small_swa:
+            decode_max_bkv_sz = 512
+        # Single-sequence prefill/mixed buckets (e.g., PRE_2048) waste half of
+        # batch_size=2 and spill heavily at bq=768, bkv=768.
+        prefill_batch_size = 1
+        prefill_max_bkv_sz = (
+            512
+            if is_small_swa or jnp.dtype(serve_cfgs.dtype_kv) == jnp.bfloat16
+            else 1024
+        )
+        target_bq_sz = min(
+            512,
+            utils.align_to(max(1, serve_cfgs.total_q_tokens), mxu_column_size),
+        )
+        bkv_default = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+        if calculate_vmem_usage(prefill_batch_size, target_bq_sz, bkv_default) <= (
+            vmem_limit_bytes * 0.8
+        ):
+            prefill_fixed_bq_sz = target_bq_sz
+
     decode_block_sizes = find_best_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
-    prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    prefill_block_sizes = find_best_block_sizes(
+        prefill_batch_size, prefill_fixed_bq_sz, max_bkv_sz=prefill_max_bkv_sz
+    )
 
     return decode_block_sizes, prefill_block_sizes
 

@@ -19,6 +19,8 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import pytest
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 
@@ -246,3 +248,133 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+def test_ergo_batched_rpa_tuned_flag_default_off_and_compile_hashed(monkeypatch):
+    """VLLM_TPU_ERGO_BATCHED_RPA_TUNED defaults off and enters compile factors."""
+    assert envs.VLLM_TPU_ERGO_BATCHED_RPA_TUNED is False
+    monkeypatch.setenv("VLLM_TPU_ERGO_BATCHED_RPA_TUNED", "0")
+    factors_off = tpu_compiler._tpu_compile_env_factors()
+    monkeypatch.setenv("VLLM_TPU_ERGO_BATCHED_RPA_TUNED", "1")
+    factors_on = tpu_compiler._tpu_compile_env_factors()
+    assert (
+        "VLLM_TPU_ERGO_BATCHED_RPA_TUNED" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert factors_off["VLLM_TPU_ERGO_BATCHED_RPA_TUNED"] is False
+    assert factors_on["VLLM_TPU_ERGO_BATCHED_RPA_TUNED"] is True
+    assert factors_off != factors_on
+
+
+def test_ergo_batched_rpa_tuned_block_sizes():
+    """Verify VLLM_TPU_ERGO_BATCHED_RPA_TUNED across SWA-512, Global, and DSpark."""
+    vmem_limit = 64 * 1024 * 1024
+    v7x = _create_mock_tpu_info(
+        7, chip_version="v7x", mxu_column_size=256, vmem_capacity_bytes=vmem_limit
+    )
+
+    def _serve(
+        *,
+        dtype_kv=jnp.float8_e4m3fn,
+        pages_per_seq: int = 80,
+        total_q_tokens: int = 2048,
+        kv_layout: configs.KVLayout = configs.KVLayout.SEQ_ALONG_LANE,
+    ):
+        return configs.ServingConfigs(
+            num_seqs=256,
+            page_size=128,
+            total_q_tokens=total_q_tokens,
+            num_page_indices=256 * pages_per_seq,
+            dtype_q=jnp.dtype(jnp.bfloat16),
+            dtype_kv=jnp.dtype(dtype_kv),
+            dtype_out=jnp.dtype(jnp.bfloat16),
+            kv_layout=kv_layout,
+        )
+
+    swa_cfg = configs.ModelConfigs(
+        num_q_heads=8, num_kv_heads=1, head_dim=128, mask_value=-1e9, sliding_window=512
+    )
+    gl_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+        sliding_window=None,
+    )
+    dspark_cfg = dataclasses.replace(gl_cfg, sliding_window=32768)
+
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x):
+        # Flag OFF preserves baseline defaults on Ergo SWA-512 and Global.
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", False):
+            off_swa_dec, off_swa_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(), vmem_limit
+            )
+            off_gl_dec, off_gl_pre = wrapper.calculate_block_sizes(
+                gl_cfg, _serve(), vmem_limit
+            )
+        assert off_swa_dec == configs.BlockSizes(1, 1, 4096, 8)
+        assert off_swa_pre == configs.BlockSizes(768, 32, 768, 2)
+        assert off_gl_dec == configs.BlockSizes(1, 1, 4096, 8)
+        assert off_gl_pre == configs.BlockSizes(768, 32, 768, 2)
+
+        # Flag ON caps SWA-512 decode at bkv=512 and tightens prefill to batch_size=1.
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", True):
+            swa_dec_k0, swa_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(), vmem_limit, decode_query_size=1
+            )
+            swa_dec_k7, _ = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(), vmem_limit, decode_query_size=8
+            )
+            gl_dec_k0, gl_pre = wrapper.calculate_block_sizes(
+                gl_cfg, _serve(), vmem_limit, decode_query_size=1
+            )
+            gl_dec_k7, _ = wrapper.calculate_block_sizes(
+                gl_cfg, _serve(), vmem_limit, decode_query_size=8
+            )
+            ver256_dec, ver256_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(total_q_tokens=256), vmem_limit, decode_query_size=8
+            )
+            short_dec, short_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(pages_per_seq=2), vmem_limit
+            )
+            dsp_dec, dsp_pre = wrapper.calculate_block_sizes(
+                dspark_cfg,
+                _serve(dtype_kv=jnp.bfloat16),
+                vmem_limit,
+                decode_query_size=8,
+            )
+            # Ineligible head_dim=256 remains untouched even when flag is ON.
+            non_ergo_cfg = dataclasses.replace(
+                swa_cfg, head_dim=256, sliding_window=1024
+            )
+            ne_dec, ne_pre = wrapper.calculate_block_sizes(
+                non_ergo_cfg, _serve(), vmem_limit
+            )
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", False):
+            ne_off_dec, ne_off_pre = wrapper.calculate_block_sizes(
+                non_ergo_cfg, _serve(), vmem_limit
+            )
+
+    assert swa_dec_k0 == configs.BlockSizes(1, 1, 512, 8)
+    assert swa_dec_k7 == configs.BlockSizes(8, 8, 512, 8)
+    assert swa_pre == configs.BlockSizes(512, 128, 512, 1)
+    assert gl_dec_k0 == configs.BlockSizes(1, 1, 4096, 8)
+    assert gl_dec_k7 == configs.BlockSizes(8, 2, 4096, 8)
+    assert gl_pre == configs.BlockSizes(512, 64, 1024, 1)
+    assert ver256_dec == configs.BlockSizes(8, 8, 512, 8)
+    assert ver256_pre.bq_sz == 256 and ver256_pre.batch_size == 1
+    assert short_dec.bkv_sz == 256
+    assert short_pre.bkv_sz == 256 and short_pre.batch_size == 1
+    assert dsp_dec == configs.BlockSizes(8, 2, 3072, 8)
+    assert dsp_pre == configs.BlockSizes(512, 128, 512, 1)
+    assert (ne_dec, ne_pre) == (ne_off_dec, ne_off_pre)
+
+    # Non-v7x generation remains untouched.
+    v6e = _create_mock_tpu_info(
+        6, chip_version="v6e", mxu_column_size=256, vmem_capacity_bytes=vmem_limit
+    )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v6e):
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", True):
+            v6e_on = wrapper.calculate_block_sizes(swa_cfg, _serve(), vmem_limit)
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", False):
+            v6e_off = wrapper.calculate_block_sizes(swa_cfg, _serve(), vmem_limit)
+    assert v6e_on == v6e_off

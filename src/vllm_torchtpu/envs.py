@@ -242,6 +242,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
     VLLM_TPU_ERGO_RPA_DECODE_BLOCKS: bool = False
+    VLLM_TPU_ERGO_BATCHED_RPA_TUNED: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1557,6 +1558,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of default bkv=10240 (leaving global and larger SW untouched).
     "VLLM_TPU_ERGO_RPA_DECODE_BLOCKS": env_bool(
         "VLLM_TPU_ERGO_RPA_DECODE_BLOCKS", default=False
+    ),
+    # Opt-in: tune batched_rpa decode_block_sizes (SWA <= 512 bkv_sz=512 cap) and
+    # prefill_block_sizes (batch_size=1 tight RPAm tiles) for Ergo TPU v7x GQA.
+    "VLLM_TPU_ERGO_BATCHED_RPA_TUNED": env_bool(
+        "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", default=False
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank
