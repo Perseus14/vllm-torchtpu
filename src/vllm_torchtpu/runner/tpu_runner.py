@@ -10420,7 +10420,7 @@ class TPUModelRunner(GPUModelRunner):
         # A request below min_tokens or with repetition_penalty needs the full
         # logits before picking a token.
         return (
-            self._greedy_head_owner is not None
+            getattr(self, "_greedy_head_owner", None) is not None
             and greedy_top_tokens.step_eligible(self.input_batch, self.requests)
             and not _step_has_min_tokens_or_rep_pen(self)
         )
