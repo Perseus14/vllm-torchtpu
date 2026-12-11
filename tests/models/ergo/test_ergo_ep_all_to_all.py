@@ -1555,6 +1555,141 @@ def test_recv_tier_2048_env_default_off_prebuild_key_and_mlir_case(monkeypatch):
         assert f"tensor<{cap}x2x4096xbf16>" in mlir
 
 
+def test_combine_t_chunk_256_env_default_off_prebuild_key_and_parity(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256`` defaults off, hashes, uses 1 chunk."""
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256 is False
+    assert (
+        "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", "1")
+    assert envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256 is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256"]
+        is True
+    )
+
+    built_ops: list[tuple[str, object]] = []
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name,
+            fn,
+            *,
+            mesh,
+            input_partition_specs,
+            output_partition_specs,
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            device=torch.device("cpu"),
+        )
+        # Shared when fuse_combine_reduce=False, distinct when True.
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", False)
+        op_unfused_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=False
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", True)
+        op_unfused_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=False
+        )
+        assert op_unfused_off is not None and op_unfused_on is not None
+        assert op_unfused_off[0] is op_unfused_on[0]
+
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", False)
+        op_fused_off = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=True
+        )
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256", True)
+        op_fused_on = a2a_ops.prebuild_ergo_ep_all_to_all(
+            **base_kw, fuse_combine_reduce=True
+        )
+        assert op_fused_off is not None and op_fused_on is not None
+        assert op_fused_off[0] is not op_fused_on[0]
+        assert len(built_ops) == 3
+
+    rng = np.random.default_rng(7)
+    seen_t_pads: list[int] = []
+    orig_run = a2a_ops._run_pallas_combine_chunk
+
+    def _recording_run(*args, t_pad: int, **kwargs):
+        seen_t_pads.append(t_pad)
+        return orig_run(*args, t_pad=t_pad, **kwargs)
+
+    for t_shard, expected_off, expected_on in [
+        (256, [128, 128], [256]),
+        (250, [128, 128], [256]),
+    ]:
+        topk, hidden = 4, 256
+        n_routes = t_shard * topk
+        combine_out = jnp.asarray(
+            rng.standard_normal((n_routes, hidden)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        inv_perm = jnp.asarray(
+            rng.permutation(n_routes).reshape((t_shard, topk)).astype(np.int32)
+        )
+        valid_2d = jnp.asarray(rng.random((t_shard, topk)) > 0.15)
+        topk_weights = jnp.asarray(rng.random((t_shard, topk)).astype(np.float32))
+        seen_t_pads.clear()
+
+        with patch.object(a2a_ops, "_run_pallas_combine_chunk", _recording_run):
+            out_128 = a2a_ops._reduce_combine_outputs(
+                combine_out,
+                inv_perm.reshape((-1,)),
+                valid_2d,
+                topk_weights,
+                t_shard=t_shard,
+                topk=topk,
+                hidden_size=hidden,
+                topk_weights_float32=True,
+                out_dtype=jnp.float32,
+                fuse_combine_reduce=True,
+                combine_t_chunk_256=False,
+            )
+            assert seen_t_pads == expected_off
+            seen_t_pads.clear()
+            out_256 = a2a_ops._reduce_combine_outputs(
+                combine_out,
+                inv_perm.reshape((-1,)),
+                valid_2d,
+                topk_weights,
+                t_shard=t_shard,
+                topk=topk,
+                hidden_size=hidden,
+                topk_weights_float32=True,
+                out_dtype=jnp.float32,
+                fuse_combine_reduce=True,
+                combine_t_chunk_256=True,
+            )
+            assert seen_t_pads == expected_on
+
+        np.testing.assert_array_equal(np.asarray(out_128), np.asarray(out_256))
+
+
 @pytest.mark.parametrize("chunk_rows", [5, 8])
 def test_jax_shard_map_tiered_and_chunked_gather_parity(monkeypatch, chunk_rows: int):
     """Tiered ``lax.switch`` + non-divisible chunked gather/reduce matches ref."""

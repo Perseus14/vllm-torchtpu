@@ -82,6 +82,7 @@ _DYN_REPLICA_ITERS = 8
 _DYN_REPLICA_DAMP = 0.8
 _BF16_EXACT_MAX_EXPERTS = 256
 _COMBINE_T_CHUNK = 128
+_COMBINE_T_CHUNK_LARGE = 256
 _COMBINE_R_TILE = 1024
 _COMBINE_C_TILE_LARGE = 512
 _COMBINE_C_TILE_SMALL = 128
@@ -1665,6 +1666,7 @@ def _reduce_combine_outputs_fused(
     hidden_size: int,
     topk_weights_float32: bool,
     out_dtype: jnp.dtype,
+    combine_t_chunk_256: bool = False,
 ) -> jax.Array:
     """Fused column-tiled unpermute + weighted reduction directly off combine_out."""
     is_split_3d = combine_out.ndim == 3
@@ -1701,9 +1703,14 @@ def _reduce_combine_outputs_fused(
 
     inv_2d = inv_perm.reshape((t_shard, topk))
     tpu_info = _try_get_tpu_info()
+    t_chunk = (
+        _COMBINE_T_CHUNK_LARGE
+        if combine_t_chunk_256 and _COMBINE_T_CHUNK == 128
+        else _COMBINE_T_CHUNK
+    )
     chunks: list[jax.Array] = []
-    for t_start in range(0, t_shard, _COMBINE_T_CHUNK):
-        t_end = min(t_start + _COMBINE_T_CHUNK, t_shard)
+    for t_start in range(0, t_shard, t_chunk):
+        t_end = min(t_start + t_chunk, t_shard)
         rows = t_end - t_start
         t_pad = ((rows + 7) // 8) * 8
         selectors, row_valid = _build_combine_selector_chunk(
@@ -1743,6 +1750,7 @@ def _reduce_combine_outputs(
     topk_weights_float32: bool,
     out_dtype: jnp.dtype,
     fuse_combine_reduce: bool = False,
+    combine_t_chunk_256: bool = False,
 ) -> jax.Array:
     """Unpermute combined rows in their native shape, weight, and sum in chunks."""
     if fuse_combine_reduce:
@@ -1756,6 +1764,7 @@ def _reduce_combine_outputs(
             hidden_size=hidden_size,
             topk_weights_float32=topk_weights_float32,
             out_dtype=out_dtype,
+            combine_t_chunk_256=combine_t_chunk_256,
         )
     out_tail = combine_out.shape[1:]
     bcast_tail = (1,) * len(out_tail)
@@ -1818,6 +1827,7 @@ class _SharedA2AKw(TypedDict):
     dp_interleave: NotRequired[bool | None]
     dp_interleave_min_t_shard: int | None
     fuse_combine_reduce: bool | None
+    combine_t_chunk_256: bool | None
     gmm_mid_tiling: bool | None
     gmm_scale_buf3: bool | None
     fuse_gmm_relu2: bool | None
@@ -2147,6 +2157,7 @@ def ergo_ep_all_to_all_local(
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    combine_t_chunk_256: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -2272,6 +2283,11 @@ def ergo_ep_all_to_all_local(
         bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
         if fuse_combine_reduce is None
         else fuse_combine_reduce
+    )
+    use_combine_t_chunk_256 = (
+        bool(envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256)
+        if combine_t_chunk_256 is None
+        else bool(combine_t_chunk_256)
     )
     es2_enabled = (
         bool(envs.VLLM_TPU_ERGO_EP_EXPERT_SPLIT2)
@@ -2401,6 +2417,7 @@ def ergo_ep_all_to_all_local(
                 topk_weights_float32=topk_weights_float32,
                 out_dtype=jnp.float32,
                 fuse_combine_reduce=use_fused_combine,
+                combine_t_chunk_256=use_combine_t_chunk_256,
             )
             shared_res = None
             if has_shared:
@@ -2421,6 +2438,7 @@ def ergo_ep_all_to_all_local(
                 topk_weights_float32=topk_weights_float32,
                 out_dtype=jnp.float32,
                 fuse_combine_reduce=use_fused_combine,
+                combine_t_chunk_256=use_combine_t_chunk_256,
             )
             out_joined = (out_0 + out_1).astype(x_shard.dtype)
             if shared_res is not None:
@@ -2587,6 +2605,7 @@ def ergo_ep_all_to_all_local(
             topk_weights_float32=topk_weights_float32,
             out_dtype=x_shard.dtype,
             fuse_combine_reduce=use_fused_combine,
+            combine_t_chunk_256=use_combine_t_chunk_256,
         )
     if use_dp_interleave:
         assert dp_groups is not None
@@ -2623,6 +2642,7 @@ def ergo_ep_all_to_all(
     dp_interleave: bool | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    combine_t_chunk_256: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -2662,6 +2682,7 @@ def ergo_ep_all_to_all(
         "dp_interleave": dp_interleave,
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
         "fuse_combine_reduce": fuse_combine_reduce,
+        "combine_t_chunk_256": combine_t_chunk_256,
         "gmm_mid_tiling": gmm_mid_tiling,
         "gmm_scale_buf3": gmm_scale_buf3,
         "fuse_gmm_relu2": fuse_gmm_relu2,
@@ -2781,6 +2802,7 @@ def _build_ergo_ep_a2a_op(
     dp_groups: tuple[tuple[int, ...], ...] | None = None,
     dp_interleave_min_t_shard: int = _DP_INTERLEAVE_MIN_T_SHARD,
     fuse_combine_reduce: bool = False,
+    combine_t_chunk_256: bool = False,
     gmm_mid_tiling: bool = False,
     gmm_scale_buf3: bool = False,
     fuse_gmm_relu2: bool = False,
@@ -2800,6 +2822,7 @@ def _build_ergo_ep_a2a_op(
     dyn_replica_key = (
         dyn_replica if (use_slot_map_input and slot_map_copies > 1) else False
     )
+    combine_t256_key = combine_t_chunk_256 if fuse_combine_reduce else False
     key = (
         ep_size,
         num_experts,
@@ -2816,6 +2839,7 @@ def _build_ergo_ep_a2a_op(
         dp_groups,
         idp_min_key,
         fuse_combine_reduce,
+        combine_t256_key,
         gmm_mid_tiling,
         gmm_scale_buf3,
         fuse_gmm_relu2,
@@ -2847,6 +2871,7 @@ def _build_ergo_ep_a2a_op(
         "dp_groups": dp_groups,
         "dp_interleave_min_t_shard": dp_interleave_min_t_shard,
         "fuse_combine_reduce": fuse_combine_reduce,
+        "combine_t_chunk_256": combine_t_chunk_256,
         "gmm_mid_tiling": gmm_mid_tiling,
         "gmm_scale_buf3": gmm_scale_buf3,
         "fuse_gmm_relu2": fuse_gmm_relu2,
@@ -3177,6 +3202,7 @@ def prebuild_ergo_ep_all_to_all(
     dp_size: int | None = None,
     dp_interleave_min_t_shard: int | None = None,
     fuse_combine_reduce: bool | None = None,
+    combine_t_chunk_256: bool | None = None,
     gmm_mid_tiling: bool | None = None,
     gmm_scale_buf3: bool | None = None,
     fuse_gmm_relu2: bool | None = None,
@@ -3219,6 +3245,11 @@ def prebuild_ergo_ep_all_to_all(
         bool(envs.VLLM_TPU_ERGO_EP_FUSE_COMBINE_REDUCE)
         if fuse_combine_reduce is None
         else fuse_combine_reduce
+    )
+    use_combine_t_chunk_256 = (
+        bool(envs.VLLM_TPU_ERGO_EP_COMBINE_T_CHUNK_256)
+        if combine_t_chunk_256 is None
+        else bool(combine_t_chunk_256)
     )
     use_gmm_mid_tiling = (
         bool(envs.VLLM_TPU_ERGO_EP_GMM_MID_TILING)
@@ -3287,6 +3318,7 @@ def prebuild_ergo_ep_all_to_all(
         dp_groups=dp_groups,
         dp_interleave_min_t_shard=idp_min_t,
         fuse_combine_reduce=use_fused_combine,
+        combine_t_chunk_256=use_combine_t_chunk_256,
         gmm_mid_tiling=use_gmm_mid_tiling,
         gmm_scale_buf3=use_gmm_scale_buf3,
         fuse_gmm_relu2=use_fuse_gmm_relu2,
@@ -3303,7 +3335,7 @@ def prebuild_ergo_ep_all_to_all(
     logger.info_once(
         "Ergo EP all-to-all armed | ep=%d | experts=%d | slots=%d | topk=%d"
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
-        " | fuse_combine=%s | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
+        " | fuse_combine=%s (t256=%s) | gmm_mid=%s | scale_buf3=%s | fuse_relu2=%s"
         " | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s | es2=%s (min_t=%d)"
         " | dyn_replica=%s | recv_tier_2048=%s | overlap_shared=%s",
         ep_size,
@@ -3316,6 +3348,7 @@ def prebuild_ergo_ep_all_to_all(
         resolved_dp_size,
         idp_min_t,
         use_fused_combine,
+        use_combine_t_chunk_256,
         use_gmm_mid_tiling,
         use_gmm_scale_buf3,
         use_fuse_gmm_relu2,
