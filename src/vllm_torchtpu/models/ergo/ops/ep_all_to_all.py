@@ -78,6 +78,7 @@ _RECV_CAPACITY_TIERS_WITH_2048 = (512, 1024, 2048, 4096, 8192)
 _DP_INTERLEAVE_MIN_T_SHARD = 32
 _EXPERT_SPLIT2_MIN_T_SHARD = 64
 _DYN_REPLICA_MIN_T_SHARD = 128
+_DYN_REPLICA_MIN_T_SHARD_64 = 64
 _DYN_REPLICA_ITERS = 8
 _DYN_REPLICA_DAMP = 0.8
 _BF16_EXACT_MAX_EXPERTS = 256
@@ -434,6 +435,7 @@ def _resolve_route_slots(
     me: jax.Array,
     axis_name: str,
     dyn_replica: bool = False,
+    dyn_replica_min_t_shard: int | None = None,
     global_ec: jax.Array | None = None,
     balance_es2_phases: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -444,8 +446,13 @@ def _resolve_route_slots(
     valid_flat = (flat_ids >= 0) & (flat_ids < num_experts)
     clipped_ids = jnp.clip(flat_ids, 0, num_experts - 1)
     has_replicas = slot_map.ndim == 2 and slot_map.shape[0] > 1
+    dr_min_t = (
+        _DYN_REPLICA_MIN_T_SHARD
+        if dyn_replica_min_t_shard is None
+        else int(dyn_replica_min_t_shard)
+    )
     if dyn_replica and has_replicas:
-        if t_shard >= _DYN_REPLICA_MIN_T_SHARD:
+        if t_shard >= dr_min_t:
             ec = (
                 _compute_global_expert_counts(
                     topk_ids,
@@ -504,6 +511,7 @@ def compute_a2a_routing_tables(
     topk: int | None = None,
     me: jax.Array | None = None,
     dyn_replica: bool = False,
+    dyn_replica_min_t_shard: int | None = None,
     global_ec: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sort local routes by destination slot and gather global send/recv tables."""
@@ -521,6 +529,7 @@ def compute_a2a_routing_tables(
         me=rank_idx,
         axis_name=axis_name,
         dyn_replica=dyn_replica,
+        dyn_replica_min_t_shard=dyn_replica_min_t_shard,
         global_ec=global_ec,
         balance_es2_phases=False,
     )
@@ -2162,6 +2171,7 @@ class _SharedA2AKw(TypedDict):
     expert_split2: bool | None
     expert_split2_min_t_shard: int | None
     dyn_replica: bool | None
+    dyn_replica_min_t_shard: NotRequired[int | None]
     recv_tier_2048: bool | None
 
 
@@ -2218,6 +2228,7 @@ def _prepare_es2_routing(
     split_dispatch: bool,
     fuse_dispatch_gather: bool,
     dyn_replica: bool = False,
+    dyn_replica_min_t_shard: int | None = None,
     global_ec: jax.Array | None = None,
 ) -> _Es2Prep:
     """Partition local slots 50/50 via Gray-code parity and build 2-phase tables."""
@@ -2248,6 +2259,7 @@ def _prepare_es2_routing(
         me=me,
         axis_name=axis_name,
         dyn_replica=dyn_replica,
+        dyn_replica_min_t_shard=dyn_replica_min_t_shard,
         global_ec=global_ec,
         balance_es2_phases=True,
     )
@@ -2495,6 +2507,7 @@ def ergo_ep_all_to_all_local(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
@@ -2583,6 +2596,15 @@ def ergo_ep_all_to_all_local(
         if dyn_replica is None
         else bool(dyn_replica)
     )
+    dr_min_t = (
+        (
+            _DYN_REPLICA_MIN_T_SHARD_64
+            if envs.VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64
+            else _DYN_REPLICA_MIN_T_SHARD
+        )
+        if dyn_replica_min_t_shard is None
+        else int(dyn_replica_min_t_shard)
+    )
     use_recv_tier_2048 = (
         bool(envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048)
         if recv_tier_2048 is None
@@ -2601,7 +2623,7 @@ def ergo_ep_all_to_all_local(
             ep_size=ep_size,
             me=me,
         )
-        if use_dyn_replica and has_replicas and t_shard >= _DYN_REPLICA_MIN_T_SHARD
+        if use_dyn_replica and has_replicas and t_shard >= dr_min_t
         else None
     )
     if use_dp_interleave:
@@ -2721,6 +2743,7 @@ def ergo_ep_all_to_all_local(
             split_dispatch=split_dispatch,
             fuse_dispatch_gather=use_fused_dispatch,
             dyn_replica=use_dyn_replica,
+            dyn_replica_min_t_shard=dr_min_t,
             global_ec=global_ec,
         )
 
@@ -2845,6 +2868,7 @@ def ergo_ep_all_to_all_local(
             topk=topk,
             me=me,
             dyn_replica=use_dyn_replica,
+            dyn_replica_min_t_shard=dr_min_t,
             global_ec=global_ec,
         )
 
@@ -3009,6 +3033,7 @@ def ergo_ep_all_to_all(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
     x_full: jax.Array | None = None,
     shared_up_w: jax.Array | None = None,
@@ -3052,6 +3077,7 @@ def ergo_ep_all_to_all(
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
         "dyn_replica": dyn_replica,
+        "dyn_replica_min_t_shard": dyn_replica_min_t_shard,
         "recv_tier_2048": recv_tier_2048,
     }
 
@@ -3175,6 +3201,7 @@ def _build_ergo_ep_a2a_op(
     expert_split2: bool = False,
     expert_split2_min_t_shard: int = _EXPERT_SPLIT2_MIN_T_SHARD,
     dyn_replica: bool = False,
+    dyn_replica_min_t_shard: int = _DYN_REPLICA_MIN_T_SHARD,
     recv_tier_2048: bool = False,
     include_shared_expert: bool = False,
 ) -> Callable[..., Any]:
@@ -3185,6 +3212,7 @@ def _build_ergo_ep_a2a_op(
     dyn_replica_key = (
         dyn_replica if (use_slot_map_input and slot_map_copies > 1) else False
     )
+    dr_min_key = dyn_replica_min_t_shard if dyn_replica_key else 0
     combine_t256_key = combine_t_chunk_256 if fuse_combine_reduce else False
     combine_fast_key = combine_fast if fuse_combine_reduce else False
     resolved_tp_groups = (
@@ -3222,6 +3250,7 @@ def _build_ergo_ep_a2a_op(
         expert_split2,
         es2_min_key,
         dyn_replica_key,
+        dr_min_key,
         recv_tier_2048,
         include_shared_expert,
         incond_rs_key,
@@ -3259,6 +3288,7 @@ def _build_ergo_ep_a2a_op(
         "expert_split2": expert_split2,
         "expert_split2_min_t_shard": expert_split2_min_t_shard,
         "dyn_replica": dyn_replica,
+        "dyn_replica_min_t_shard": dyn_replica_min_t_shard,
         "recv_tier_2048": recv_tier_2048,
     }
 
@@ -3597,6 +3627,7 @@ def prebuild_ergo_ep_all_to_all(
     expert_split2: bool | None = None,
     expert_split2_min_t_shard: int | None = None,
     dyn_replica: bool | None = None,
+    dyn_replica_min_t_shard: int | None = None,
     recv_tier_2048: bool | None = None,
     include_shared_expert: bool = False,
     incond_shared_rs: bool | None = None,
@@ -3687,6 +3718,15 @@ def prebuild_ergo_ep_all_to_all(
         if dyn_replica is None
         else bool(dyn_replica)
     )
+    dr_min_t = (
+        (
+            _DYN_REPLICA_MIN_T_SHARD_64
+            if envs.VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64
+            else _DYN_REPLICA_MIN_T_SHARD
+        )
+        if dyn_replica_min_t_shard is None
+        else int(dyn_replica_min_t_shard)
+    )
     use_recv_tier_2048 = (
         bool(envs.VLLM_TPU_ERGO_EP_RECV_TIER_2048)
         if recv_tier_2048 is None
@@ -3733,6 +3773,7 @@ def prebuild_ergo_ep_all_to_all(
         expert_split2=use_es2,
         expert_split2_min_t_shard=es2_min_t,
         dyn_replica=use_dyn_replica,
+        dyn_replica_min_t_shard=dr_min_t,
         recv_tier_2048=use_recv_tier_2048,
         include_shared_expert=include_shared_expert,
     )
@@ -3742,7 +3783,7 @@ def prebuild_ergo_ep_all_to_all(
         " | mxfp4=%s | slot_map=%s | dp_interleave=%s (dp=%d, min_t=%d)"
         " | fuse_combine=%s (t256=%s, fast=%s) | gmm_mid=%s | scale_buf3=%s"
         " | fuse_relu2=%s | fuse_norm=%s | fuse_dispatch=%s | fuse_retile=%s"
-        " | es2=%s (min_t=%d) | dyn_replica=%s | recv_tier_2048=%s"
+        " | es2=%s (min_t=%d) | dyn_replica=%s (min_t=%d) | recv_tier_2048=%s"
         " | overlap_shared=%s (incond_rs=%s)",
         ep_size,
         num_experts,
@@ -3765,6 +3806,7 @@ def prebuild_ergo_ep_all_to_all(
         use_es2,
         es2_min_t,
         use_dyn_replica,
+        dr_min_t,
         use_recv_tier_2048,
         include_shared_expert,
         tp_groups is not None,

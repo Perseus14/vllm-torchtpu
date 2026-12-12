@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_EP_INCOND_SHARED_RS: bool = False
     VLLM_TPU_ERGO_EP_EXPERT_SPLIT2: bool = False
     VLLM_TPU_ERGO_EP_DYN_REPLICA: bool = False
+    VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64: bool = False
     VLLM_TPU_ERGO_EP_RECV_TIER_2048: bool = False
     VLLM_TPU_ERGO_EP_PLACEMENT_PATH: str = ""
     VLLM_TPU_ERGO_RPA_TUNED_BLOCKS: bool = False
@@ -1533,6 +1534,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routing smaller buckets strictly through copy0.
     "VLLM_TPU_ERGO_EP_DYN_REPLICA": env_bool(
         "VLLM_TPU_ERGO_EP_DYN_REPLICA", default=False
+    ),
+    # Lower the dynamic replica selection threshold from t_shard=128 to
+    # t_shard=64 when VLLM_TPU_ERGO_EP_DYN_REPLICA is enabled (e.g. 1K/1K VER_512).
+    "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64": env_bool(
+        "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", default=False
     ),
     # Add 2048 to Ergo EP All-to-All receive capacity tiers for large buckets
     # (full_cap > 4096), halving dispatch/compute/norm buffer capacities when

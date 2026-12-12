@@ -2568,6 +2568,198 @@ def test_tpu_abstract_mesh_dyn_replica_skips_decode_all_reduce():
     assert "precision = [HIGHEST, HIGHEST]" in hlo_t128_on
 
 
+def test_dyn_replica_min_t64_env_prebuild_key_and_tpu_hlo(monkeypatch):
+    """``VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64`` lowers dynamic-replica floor to 64."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", raising=False)
+    assert envs.VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64 is False
+    assert (
+        "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64"
+        not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", "1")
+    assert envs.VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64 is True
+    assert (
+        tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64"]
+        is True
+    )
+
+    # Confirm VER_512 ES2 tier selection includes 2048 when RECV_TIER_2048 is active.
+    assert a2a_ops._select_recv_capacity_tiers(
+        8192, min_cap=128, include_2048=True
+    ) == (512, 1024, 2048, 4096, 8192)
+
+    built_ops: list[tuple[str, object]] = []
+    with monkeypatch.context() as mp:
+        fake_mesh = SimpleNamespace(shape={a2a_ops.EP_AXIS_NAME: 4})
+
+        def fake_jax_op(
+            name, fn, *, mesh, input_partition_specs, output_partition_specs
+        ):
+            del mesh, input_partition_specs, output_partition_specs
+            built_ops.append((name, fn))
+            return SimpleNamespace(fn=fn, register_fake=lambda _f: None)
+
+        mp.setattr(a2a_ops, "build_ep_mesh", lambda: fake_mesh)
+        mp.setattr(a2a_ops, "ep_mesh_index", lambda: 0)
+        mp.setattr(a2a_ops, "ep_rank_order", lambda: (0, 1, 2, 3))
+        mp.setattr(a2a_ops, "jax_op", fake_jax_op)
+        mp.setattr(a2a_ops, "_OPS", {})
+        mp.setattr(a2a_ops, "_RANK_BUFFERS", {})
+
+        base_kw = dict(
+            num_experts=16,
+            topk=4,
+            activation="relu2_no_mul",
+            rhs_quant_dtype=None,
+            topk_weights_float32=True,
+            expert_output_norm_eps=1e-6,
+            has_scales=False,
+            use_slot_map_input=True,
+            num_slots=20,
+            slot_map_copies=2,
+            device=torch.device("cpu"),
+        )
+        # With dyn_replica=False, toggling MIN_T64 shares the cached op.
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", False)
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", False)
+        op_dr_off_a = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", True)
+        op_dr_off_b = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        assert op_dr_off_a is not None and op_dr_off_b is not None
+        assert op_dr_off_a[0] is op_dr_off_b[0]
+
+        # With dyn_replica=True + multi-copy, toggling MIN_T64 builds distinct ops.
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA", True)
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", False)
+        op_t128 = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        mp.setattr(envs, "VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64", True)
+        op_t64 = a2a_ops.prebuild_ergo_ep_all_to_all(**base_kw)
+        assert op_t128 is not None and op_t64 is not None
+        assert op_t128[0] is not op_t64[0]
+        assert len(built_ops) == 3
+
+    # Verify slot selection at t_shard=64 uses copy0 at min_t=128 and balances at 64.
+    ep, num_experts, e_local, topk = 4, 16, 6, 3
+    c0 = [
+        (g // (num_experts // ep)) * e_local + (g % (num_experts // ep))
+        for g in range(num_experts)
+    ]
+    c1 = list(c0)
+    c1[1] = 1 * e_local + 4
+    c1[2] = 2 * e_local + 4
+    slot_map = jnp.asarray([c0, c1], dtype=jnp.int32)
+    ids_t64 = jnp.broadcast_to(jnp.array([[0, 1, 2]], dtype=jnp.int32), (64, topk))
+    ec = (
+        jnp.zeros((num_experts,), dtype=jnp.int32)
+        .at[0]
+        .set(256)
+        .at[1]
+        .set(256)
+        .at[2]
+        .set(256)
+    )
+    _, _, cnt_128 = a2a_ops._resolve_route_slots(
+        ids_t64,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=ep * e_local,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        dyn_replica_min_t_shard=128,
+        global_ec=ec,
+    )
+    _, _, cnt_64 = a2a_ops._resolve_route_slots(
+        ids_t64,
+        slot_map,
+        ep_size=ep,
+        num_experts=num_experts,
+        effective_slots=ep * e_local,
+        topk=topk,
+        me=jnp.int32(0),
+        axis_name=a2a_ops.EP_AXIS_NAME,
+        dyn_replica=True,
+        dyn_replica_min_t_shard=64,
+        global_ec=ec,
+    )
+    assert int(np.asarray(cnt_128).reshape(ep, e_local)[:, 4:].sum()) == 0
+    assert int(np.asarray(cnt_64).reshape(ep, e_local)[:, 4:].sum()) > 0
+
+    # Verify TPU7x abstract mesh emits async s32[4,16] global_ec at t=64 iff min_t=64.
+    num_slots, t_shard, hidden, inter = 20, 64, 256, 64
+    e_local_hlo = num_slots // ep
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (a2a_ops.EP_AXIS_NAME,),
+        axis_types=(jax.sharding.AxisType.Explicit,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    spec = P(a2a_ops.EP_AXIS_NAME)
+    dp_groups = a2a_ops.build_dp_peer_groups(ep, 2, (0, 2, 1, 3))
+
+    def _aval(shape, dtype):
+        return jax.ShapeDtypeStruct(
+            shape, dtype, sharding=NamedSharding(abstract_mesh, spec)
+        )
+
+    args = (
+        _aval((ep * t_shard, hidden), jnp.bfloat16),
+        _aval((ep * e_local_hlo, hidden, inter), jnp.float4_e2m1fn),
+        _aval((ep * e_local_hlo, inter, hidden), jnp.float4_e2m1fn),
+        _aval((ep * e_local_hlo, hidden // 32, 1, inter), jnp.int32),
+        _aval((ep * e_local_hlo, inter // 32, 1, hidden), jnp.int32),
+        _aval((ep * t_shard, 2), jnp.bfloat16),
+        _aval((ep * t_shard, 2), jnp.int32),
+        _aval((ep * e_local_hlo, hidden), jnp.bfloat16),
+        _aval((ep, 1), jnp.int32),
+        _aval((ep, 2, num_experts), jnp.int32),
+    )
+
+    def _lower_t64(min_t: int) -> str:
+        with jax.sharding.use_abstract_mesh(abstract_mesh):
+            return (
+                jax.jit(
+                    lambda *a: a2a_ops.ergo_ep_all_to_all(
+                        *a[:-1],
+                        mesh=abstract_mesh,
+                        ep_size=ep,
+                        num_experts=num_experts,
+                        topk=2,
+                        activation="relu2_no_mul",
+                        expert_to_slot=tuple(range(num_experts)),
+                        rhs_quant_dtype=jnp.float4_e2m1fn,
+                        topk_weights_float32=True,
+                        expert_output_norm_eps=1e-6,
+                        slot_map_override=a[-1],
+                        num_slots=num_slots,
+                        dp_groups=dp_groups,
+                        dp_interleave=True,
+                        dyn_replica=True,
+                        dyn_replica_min_t_shard=min_t,
+                    ),
+                    out_shardings=NamedSharding(abstract_mesh, spec),
+                )
+                .trace(*args)
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+
+    hlo_128 = _lower_t64(128)
+    hlo_64 = _lower_t64(64)
+    assert "tensor<4x16xi32>" not in hlo_128
+    assert "tensor<4x16xi32>" in hlo_64
+    assert hlo_64.count("ragged_all_to_all") == hlo_128.count("ragged_all_to_all") + 1
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] == "bf16_pack_roundtrip":
         _run_bf16_pack_roundtrip_check()
