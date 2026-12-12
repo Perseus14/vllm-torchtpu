@@ -13,6 +13,8 @@
 # limitations under the License.
 from bisect import bisect_left
 from collections.abc import Callable
+from functools import wraps
+from typing import Any
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -374,3 +376,47 @@ class TpuDpScheduler(AsyncScheduler):
         if not self._drain_prefill:
             return self._schedule_paused_new()
         return self._run_with_bucket_cap(self._schedule_unthrottled)
+
+
+def _apply_no_pad_spec_decode(scheduler: Any) -> None:
+    """Install a neutral constant-K ``dynamic_sd_lookup`` when opted in.
+
+    vLLM pads a 1-token first step to ``1 + K`` with ``K`` dummy ``[-1]`` drafts
+    unless ``dynamic_sd_lookup`` is configured. With
+    ``TPU_SCHED_NO_PAD_SPEC_DECODE=1`` and static speculative decoding
+    (``num_spec_tokens > 0`` and ``dynamic_sd_lookup is None``), installing
+    ``[K] * (max_num_seqs + 1)`` disables only that dummy-draft padding while
+    preserving an identical static schedule.
+    """
+    if not envs.TPU_SCHED_NO_PAD_SPEC_DECODE:
+        return
+    k = int(getattr(scheduler, "num_spec_tokens", 0) or 0)
+    if k <= 0 or getattr(scheduler, "dynamic_sd_lookup", None) is not None:
+        return
+    max_seqs = int(scheduler.scheduler_config.max_num_seqs)
+    scheduler.dynamic_sd_lookup = [k] * (max_seqs + 1)
+    logger.info(
+        "TPU_SCHED_NO_PAD_SPEC_DECODE=1: disabled dummy-draft padding on "
+        "1-token first steps (%s, K=%d).",
+        type(scheduler).__name__,
+        k,
+    )
+
+
+def patch_vllm_no_pad_spec_decode() -> None:
+    """Wrap ``Scheduler.__init__`` for opt-in ``TPU_SCHED_NO_PAD_SPEC_DECODE``."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    marker = "_tpu_no_pad_spec_decode_patched"
+    orig_init = getattr(Scheduler, "__init__", None)
+    if orig_init is None or getattr(orig_init, marker, False):
+        return
+
+    @wraps(orig_init)
+    def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        _apply_no_pad_spec_decode(self)
+
+    setattr(_wrapped_init, marker, True)
+    Scheduler.__init__ = _wrapped_init  # type: ignore[method-assign]
+    logger.info("Applied TPU patch: opt-in TPU_SCHED_NO_PAD_SPEC_DECODE.")

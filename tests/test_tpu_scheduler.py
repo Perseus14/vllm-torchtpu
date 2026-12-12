@@ -967,3 +967,70 @@ def test_bucket_hold_max_steps_env_override(monkeypatch):
     sched._advance_bucket_hold()
     assert sched._bucket_admission_cap() is None
     assert sched._local_has_admissible_prefill() == 1
+
+
+def test_apply_no_pad_spec_decode_and_patch(monkeypatch):
+    """TPU_SCHED_NO_PAD_SPEC_DECODE installs constant-K lookup idempotently."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_torchtpu.core.tpu_scheduler import (
+        _apply_no_pad_spec_decode,
+        patch_vllm_no_pad_spec_decode,
+    )
+
+    def _dummy_sched(
+        num_spec_tokens: int, dynamic_sd_lookup=None, max_num_seqs: int = 8
+    ):
+        return SimpleNamespace(
+            num_spec_tokens=num_spec_tokens,
+            dynamic_sd_lookup=dynamic_sd_lookup,
+            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        )
+
+    # Default False is a no-op.
+    monkeypatch.setattr(envs, "TPU_SCHED_NO_PAD_SPEC_DECODE", False)
+    s_default = _dummy_sched(num_spec_tokens=3)
+    _apply_no_pad_spec_decode(s_default)
+    assert s_default.dynamic_sd_lookup is None
+
+    # Opt-in True installs [K] * (max_num_seqs + 1).
+    monkeypatch.setattr(envs, "TPU_SCHED_NO_PAD_SPEC_DECODE", True)
+    s_opt = _dummy_sched(num_spec_tokens=3, max_num_seqs=8)
+    _apply_no_pad_spec_decode(s_opt)
+    assert s_opt.dynamic_sd_lookup == [3] * 9
+
+    # Never overrides an already-configured dynamic_sd_lookup.
+    custom = [1, 2, 3]
+    s_custom = _dummy_sched(num_spec_tokens=3, dynamic_sd_lookup=custom)
+    _apply_no_pad_spec_decode(s_custom)
+    assert s_custom.dynamic_sd_lookup is custom
+
+    # No-op when num_spec_tokens == 0.
+    s_zero = _dummy_sched(num_spec_tokens=0)
+    _apply_no_pad_spec_decode(s_zero)
+    assert s_zero.dynamic_sd_lookup is None
+
+    # Patch wraps Scheduler.__init__ (affecting Scheduler and TpuDpScheduler)
+    # idempotently.
+    orig_init = Scheduler.__init__
+
+    def fake_init(self, *, num_spec_tokens=3, dynamic_sd_lookup=None, max_num_seqs=4):
+        self.num_spec_tokens = num_spec_tokens
+        self.dynamic_sd_lookup = dynamic_sd_lookup
+        self.scheduler_config = SimpleNamespace(max_num_seqs=max_num_seqs)
+        self.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+
+    try:
+        monkeypatch.setattr(Scheduler, "__init__", fake_init)
+        patch_vllm_no_pad_spec_decode()
+        patched_init = Scheduler.__init__
+        patch_vllm_no_pad_spec_decode()
+        assert Scheduler.__init__ is patched_init
+
+        base = Scheduler(num_spec_tokens=3, max_num_seqs=4)
+        assert base.dynamic_sd_lookup == [3] * 5
+
+        dp_sched = TpuDpScheduler(num_spec_tokens=5, max_num_seqs=6)
+        assert dp_sched.dynamic_sd_lookup == [5] * 7
+    finally:
+        Scheduler.__init__ = orig_init

@@ -66,6 +66,9 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DSPARK_SHARDED_PROB` | `False` | Opt-in vocab-parallel probabilistic Markov drafting (keeps `markov_w2`, softmax, and categorical sampling sharded across draft TP ranks; requires no `d2t` remap). |
 | `TPU_DSPARK_SHARDED_PROB_GUMBEL` | `False` | Opt-in 1-collective stateless Gumbel-Max + online softmax for sharded probabilistic DSpark drafting (requires `TPU_DSPARK_SHARDED_PROB=1`). |
 | `TPU_DSPARK_DRAFT_PROBS_DTYPE` | `"bfloat16"` | Storage dtype for DSpark probabilistic `draft_probs` tensors (`"bfloat16"`/`"bf16"` or `"float32"`/`"fp32"`). |
+| `TPU_SCHED_NO_PAD_SPEC_DECODE` | `False` | Opt-in: installs a constant-`K` `dynamic_sd_lookup` on vLLM's `Scheduler` when `dynamic_sd_lookup is None`, disabling dummy `[-1]` draft padding on 1-token first steps while keeping static `K` spec decode. |
+| `TPU_HYBRID_KV_GROUP_SIZE` | `"0"` | Opt-in hybrid KV-cache group-size override (`"0"` = off, `"auto"`, or a positive integer) for pure-attention models with coprime draft/target layer counts. |
+| `TPU_HYBRID_KV_DRAFT_GROUP_SIZE` | `0` | Opt-in group-size cap for small/draft pure-attention buckets when `TPU_HYBRID_KV_GROUP_SIZE` is active (`0` = disabled). |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 

@@ -228,6 +228,9 @@ if TYPE_CHECKING:
     TPU_DSPARK_SHARDED_PROB: bool = False
     TPU_DSPARK_SHARDED_PROB_GUMBEL: bool = False
     TPU_DSPARK_DRAFT_PROBS_DTYPE: str = "bfloat16"
+    TPU_SCHED_NO_PAD_SPEC_DECODE: bool = False
+    TPU_HYBRID_KV_GROUP_SIZE: str = "0"
+    TPU_HYBRID_KV_DRAFT_GROUP_SIZE: int = 0
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD: int = 32
@@ -1488,6 +1491,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "bfloat16",
         ["bfloat16", "bf16", "float32", "fp32"],
         case_sensitive=False,
+    ),
+    # Opt-in: install a constant-K dynamic_sd_lookup on vLLM's Scheduler so
+    # 1-token first steps do not receive K dummy [-1] draft padding tokens.
+    "TPU_SCHED_NO_PAD_SPEC_DECODE": env_bool(
+        "TPU_SCHED_NO_PAD_SPEC_DECODE", default=False
+    ),
+    # Opt-in hybrid KV-cache group-size override ("0" = off, "auto", or positive
+    # int) for coprime draft layer counts.
+    "TPU_HYBRID_KV_GROUP_SIZE": env_str("TPU_HYBRID_KV_GROUP_SIZE", "0"),
+    # Opt-in group size cap for sub-group/draft pure-attention KV buckets when
+    # TPU_HYBRID_KV_GROUP_SIZE is active (0 = disabled).
+    "TPU_HYBRID_KV_DRAFT_GROUP_SIZE": env_nonnegative_int(
+        "TPU_HYBRID_KV_DRAFT_GROUP_SIZE", 0
     ),
     # Opt-in exact vocab-parallel speculative verification eliminating [T, V_full]
     # lm_head and draft_probs all-gathers across TP ranks on sampled verify steps.
