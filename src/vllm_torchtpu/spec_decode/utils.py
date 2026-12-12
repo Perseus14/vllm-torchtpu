@@ -282,7 +282,14 @@ class _BF16AllReduceVocabParallelEmbedding(torch.nn.Module):
         )
         local_emb = embed.quant_method.embedding(embed, masked_input.long())
         local_emb = local_emb.masked_fill(input_mask.unsqueeze(-1), 0)
-        reduced = tensor_model_parallel_all_reduce(local_emb.to(torch.bfloat16))
+        reduced = local_emb.to(torch.bfloat16)
+        if getattr(embed, "reduce_results", True):
+            parallel_group = getattr(embed, "parallel_group", None)
+            reduced = (
+                parallel_group.all_reduce(reduced)
+                if parallel_group is not None
+                else tensor_model_parallel_all_reduce(reduced)
+            )
         return reduced.view(*input_.shape, reduced.shape[-1])
 
     def __getattr__(self, name: str) -> Any:
@@ -352,6 +359,8 @@ def maybe_share_embeddings(
                 and isinstance(getattr(target_embed, "weight", None), torch.Tensor)
                 and target_embed.weight.dtype == torch.float32
                 and not getattr(target_embed, "_tpu_dp_vocab", False)
+                and getattr(target_embed, "reduce_results", True)
+                and getattr(target_embed, "parallel_group", None) is None
             ):
                 logger.info(
                     "Sharing target's FP32 embed_tokens with draft via "

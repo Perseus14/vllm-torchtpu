@@ -348,6 +348,11 @@ class DSparkProposer(DFlashProposer):
         ):
             # Preserve collective parity between probabilistic proposals and idle
             # EP-DP dummy forwards (which run the greedy graph).
+            logger.info(
+                "Skipping DSpark sharded Markov / TPU_DSPARK_SHARDED_PROB under "
+                "EP-DP lockstep sharding with probabilistic drafting to preserve "
+                "collective parity."
+            )
             return
         if not hasattr(self.draft_model, "compute_draft_logits_local"):
             return

@@ -817,3 +817,217 @@ def test_runner_split_mask_and_fused_bonus_flags(monkeypatch):
     mask = runner._sharded_spec_rank_mask_tensor(4, torch.device("cpu"))
     assert mask is not None and mask.shape == (1, 4, 1) and mask.dtype == torch.bool
     assert mask.squeeze().tolist() == [False, False, True, False]
+
+
+def test_precompile_sharded_spec_verify_warms_none_and_draft_probs(monkeypatch):
+    """_precompile_sharded_spec_verify warms both draft_probs=None and non-None
+    when has_prob_drafter=True, for both fused_bonus=True and fused_bonus=False."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    drafter: Any = DSparkProposer.__new__(DSparkProposer)
+    drafter.probabilistic_drafting = True
+    drafter._draft_probs_dtype = torch.bfloat16
+
+    runner: Any = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
+    monkeypatch.setattr(
+        tpu_runner.TPUModelRunner, "_is_async_drafter", property(lambda _self: True)
+    )
+    runner._sharded_spec_verify_owner = object()
+    runner._sharded_spec_rank_mask = None
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.device = torch.device("cpu")
+    runner.num_tokens_paddings = [4]
+    runner.num_reqs_paddings = [1]
+    runner.max_num_reqs = 1
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 8)
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    runner.drafter = drafter
+    runner._precompile_timed = lambda _name: nullcontext()
+    runner._sharded_spec_head_meta = lambda: (torch.tensor(0, dtype=torch.int32), 2, 8)
+    runner._sharded_spec_rank_mask_tensor = lambda _tp, _dev: None
+    runner._spec_verify_bucket_reachable = lambda _nt, _nr: True
+    runner.get_pcp_planner = lambda: SimpleNamespace(
+        uses_selected_logits_hidden_states=False
+    )
+    runner.compute_selected_sharded_logits = lambda _h, idx: torch.zeros(
+        (idx.shape[0], 8), dtype=torch.bfloat16
+    )
+    runner.spec_gather_bonus_and_target_logits = lambda logits, b, t: (
+        torch.zeros((b.shape[0], logits.shape[1]), dtype=logits.dtype),
+        torch.zeros((t.shape[0], logits.shape[1]), dtype=logits.dtype),
+    )
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a, **_kw: None)
+    monkeypatch.setenv("TPU_TOPK_TOPP_SPLIT_MASK", "0")
+
+    # 1. fused_bonus=True: must warm both (None, block=False) and (tensor, block=True).
+    fused_calls: list[tuple[bool, bool, bool, bool]] = []
+
+    def _fake_fused(*_a, **kw):
+        fused_calls.append(
+            (
+                kw["local_draft_probs"] is not None,
+                bool(kw["block_verify"]),
+                bool(kw["apply_topk"]),
+                bool(kw["apply_topp"]),
+            )
+        )
+        return torch.zeros((1, 4), dtype=torch.int32)
+
+    monkeypatch.setenv("TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS", "1")
+    monkeypatch.setattr(tpu_runner, "sharded_fused_verify_and_bonus", _fake_fused)
+    runner.rejection_sampler = SimpleNamespace(
+        synthetic_mode=False, block_verify_mode=True
+    )
+    runner._precompile_sharded_spec_verify()
+    assert fused_calls == [
+        (False, False, True, True),
+        (False, False, False, False),
+        (True, True, True, True),
+        (True, True, False, False),
+    ]
+
+    # 2. fused_bonus=False: must warm both None and non-None draft_probs.
+    unfused_calls: list[tuple[bool, bool, bool]] = []
+
+    class _FakeRejectionSampler:
+        synthetic_mode = False
+        block_verify_mode = False
+
+        def __call__(self, *_a, **kw):
+            unfused_calls.append(
+                (
+                    kw.get("draft_probs") is not None,
+                    bool(kw["apply_topk"]),
+                    bool(kw["apply_topp"]),
+                )
+            )
+            return torch.zeros((1, 4), dtype=torch.int32)
+
+    monkeypatch.setenv("TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS", "0")
+    monkeypatch.setattr(
+        tpu_runner,
+        "sharded_sample_bonus_tokens",
+        lambda *_a, **_kw: torch.zeros((1, 1), dtype=torch.int32),
+    )
+    runner.rejection_sampler = _FakeRejectionSampler()
+    runner._precompile_sharded_spec_verify()
+    assert unfused_calls == [
+        (False, True, True),
+        (False, False, False),
+        (True, True, True),
+        (True, False, False),
+    ]
+
+
+def test_split_mask_topk_candidates_runtime_matches_precompile(monkeypatch):
+    """When TPU_TOPK_TOPP_SPLIT_MASK=1 and topk_candidates > 0 with no_top_p=True,
+    runtime normalizes (apply_topk, apply_topp) to (True, True) to match precompile."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setenv("TPU_TOPK_TOPP_SPLIT_MASK", "1")
+
+    runner: Any = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.vocab_size = 64
+    runner.input_batch = SimpleNamespace(
+        no_top_k=False,
+        no_top_p=True,
+        top_k_cpu_tensor=torch.tensor([32], dtype=torch.int32),
+    )
+    runner._build_padded_sampling_params = lambda _s, _e, t, **_kw: (
+        torch.ones((t.shape[0], 1), dtype=torch.float32),
+        torch.full((t.shape[0], 1), 32, dtype=torch.int32),
+        torch.ones((t.shape[0], 1), dtype=torch.float32),
+    )
+    runner._sampler_topk_candidates = lambda *_a: 4
+    runner._topk_candidate_blocks = lambda: 4
+
+    # Check precompile variants for topk_candidates=4.
+    runner.num_reqs_paddings = [1]
+    runner.is_pooling_model = False
+    runner._pp_is_last = True
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._precompile_timed = lambda _name: nullcontext()
+    monkeypatch.setattr(tpu_runner, "_rotate_precompile_sweep", lambda x, _r: x)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a, **_kw: None)
+
+    precompiled_keys: list[tuple[bool, int, bool, bool, bool]] = []
+    runtime_keys: list[tuple[bool, int, bool, bool, bool]] = []
+    recording_precompile = True
+
+    def _fake_sampler(*_a, **kw):
+        key = (
+            bool(kw["all_greedy"]),
+            int(kw["topk_candidates"]),
+            bool(kw["apply_topk_topp"]),
+            bool(kw["apply_topk"]),
+            bool(kw["apply_topp"]),
+        )
+        (precompiled_keys if recording_precompile else runtime_keys).append(key)
+        return torch.zeros((1, 1), dtype=torch.int32)
+
+    runner.sample_from_logits_func = _fake_sampler
+    runner._precompile_sample_from_logits()
+    assert (False, 4, True, True, True) in precompiled_keys
+    assert (False, 4, True, True, False) not in precompiled_keys
+
+    # Check both plain chunk sampling and dense spec-verify chunk sampling match.
+    recording_precompile = False
+    runner._sample_chunk_logits(
+        torch.zeros((1, 64), dtype=torch.float32),
+        cur_start_idx=0,
+        cur_end_idx=1,
+        all_greedy=False,
+        grammar_output=None,
+        sampling_generator=None,
+    )
+    assert runtime_keys[-1] == (False, 4, True, True, True)
+    assert runtime_keys[-1] in precompiled_keys
+
+    verify_calls: list[tuple[int, bool, bool, bool]] = []
+    runner.drafter = None
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    runner.spec_gather_bonus_and_target_logits = lambda logits, b, t: (
+        logits[:1],
+        logits[:2],
+    )
+
+    def _fake_rej(*_a, **kw):
+        verify_calls.append(
+            (
+                int(kw["topk_candidates"]),
+                bool(kw["apply_topk_topp"]),
+                bool(kw["apply_topk"]),
+                bool(kw["apply_topp"]),
+            )
+        )
+        return torch.zeros((1, 3), dtype=torch.int32)
+
+    _fake_rej.synthetic_mode = False
+    runner.rejection_sampler = _fake_rej
+    md = SimpleNamespace(
+        draft_token_ids=torch.zeros(2, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(1, dtype=torch.int32),
+        target_logits_indices=torch.zeros(2, dtype=torch.int32),
+        draft_lengths=torch.tensor([2], dtype=torch.int32),
+        draft_lengths_cpu=torch.tensor([2], dtype=torch.int32),
+        segment_ids=torch.zeros(2, dtype=torch.int64),
+        group_indices=torch.arange(2, dtype=torch.int32),
+    )
+    runner._sample_spec_verify_chunk(
+        torch.zeros((2, 64), dtype=torch.float32),
+        md,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        cur_start_idx=0,
+        cur_end_idx=1,
+        all_greedy=False,
+        sampling_generator=None,
+    )
+    assert verify_calls == [(4, True, True, True)]

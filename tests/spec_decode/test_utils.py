@@ -309,3 +309,76 @@ def test_dspark_bf16_embed_ar_wrapper_matches_fp32_reduce_bit_exact(monkeypatch)
     combined = rank0_local[0] + rank1_shard
     assert combined.dtype == torch.bfloat16
     assert torch.equal(combined, ref_out)
+
+
+def test_dspark_bf16_embed_ar_guards_reduce_results_and_parallel_group(monkeypatch):
+    """DS-5b skips wrapping when reduce_results=False or parallel_group is set,
+    and honors both attributes in _BF16AllReduceVocabParallelEmbedding.forward."""
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    from vllm_torchtpu import envs
+
+    target_embed = object.__new__(VocabParallelEmbedding)
+    torch.nn.Module.__init__(target_embed)
+    target_embed.quant_method = SimpleNamespace(
+        embedding=lambda mod, idx: F.embedding(idx, mod.weight)
+    )
+    target_embed.weight = torch.nn.Parameter(
+        torch.randn((8, 4), dtype=torch.float32), requires_grad=False
+    )
+    target_embed.tp_size = 2
+    target_embed.org_vocab_start_index = 0
+    target_embed.org_vocab_end_index = 8
+    target_embed.num_org_vocab_padding = 0
+    target_embed.added_vocab_start_index = 16
+    target_embed.added_vocab_end_index = 16
+    target_embed.shard_indices = SimpleNamespace(
+        org_vocab_start_index=0,
+        org_vocab_end_index=8,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=16,
+        added_vocab_end_index=16,
+    )
+    target_embed._tpu_dp_vocab = False
+    monkeypatch.setattr(envs, "TPU_DSPARK_BF16_EMBED_AR", True)
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=target_embed))
+
+    # Guard 1: reduce_results=False keeps target_embed unwrapped.
+    target_embed.reduce_results = False
+    target_embed.parallel_group = None
+    draft_no_reduce = SimpleNamespace(
+        has_own_embed_tokens=False, model=SimpleNamespace()
+    )
+    utils.maybe_share_embeddings(draft_no_reduce, target, tp_layout_matches=True)
+    assert draft_no_reduce.model.embed_tokens is target_embed
+
+    # Guard 2: non-None parallel_group keeps target_embed unwrapped.
+    custom_group = SimpleNamespace(all_reduce=lambda x: x * 2)
+    target_embed.reduce_results = True
+    target_embed.parallel_group = custom_group
+    draft_custom_group = SimpleNamespace(
+        has_own_embed_tokens=False, model=SimpleNamespace()
+    )
+    utils.maybe_share_embeddings(draft_custom_group, target, tp_layout_matches=True)
+    assert draft_custom_group.model.embed_tokens is target_embed
+
+    # Direct wrapper forward honors both reduce_results=False and parallel_group.
+    wrapper = utils._BF16AllReduceVocabParallelEmbedding(target_embed)
+    ids = torch.tensor([1, 10], dtype=torch.int32)
+    with mock.patch(
+        "vllm.distributed.tensor_model_parallel_all_reduce",
+        side_effect=AssertionError("default TP all_reduce should not be called"),
+    ):
+        target_embed.reduce_results = False
+        out_no_reduce = wrapper(ids)
+        assert out_no_reduce.dtype == torch.bfloat16
+        assert torch.equal(out_no_reduce[0], target_embed.weight[1].to(torch.bfloat16))
+        assert torch.all(out_no_reduce[1] == 0)
+
+        target_embed.reduce_results = True
+        target_embed.parallel_group = custom_group
+        out_custom = wrapper(ids)
+        assert torch.equal(out_custom[0], target_embed.weight[1].to(torch.bfloat16) * 2)

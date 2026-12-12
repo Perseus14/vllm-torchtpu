@@ -5683,6 +5683,12 @@ class TPUModelRunner(GPUModelRunner):
         )
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
         apply_topk, apply_topp = self._sampler_apply_topk_topp_flags()
+        apply_topk_topp = apply_topk or apply_topp
+        if params.topk_candidates > 0 or not apply_topk_topp:
+            # apply_top_k_top_p ignores split flags when topk_candidates > 0, and
+            # precompile warms only (True, True) for topk_candidates > 0 and all-off.
+            apply_topk = True
+            apply_topp = True
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -5691,9 +5697,9 @@ class TPUModelRunner(GPUModelRunner):
             top_p,
             all_greedy=False,
             topk_candidates=params.topk_candidates,
-            apply_topk_topp=apply_topk or apply_topp,
-            apply_topk=True if not (apply_topk or apply_topp) else apply_topk,
-            apply_topp=True if not (apply_topk or apply_topp) else apply_topp,
+            apply_topk_topp=apply_topk_topp,
+            apply_topk=apply_topk,
+            apply_topp=apply_topp,
         )
         return token_ids, params
 
@@ -6052,6 +6058,11 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates = params.topk_candidates
             apply_topk, apply_topp = self._sampler_apply_topk_topp_flags()
             apply_topk_topp = apply_topk or apply_topp
+            if topk_candidates > 0 and apply_topk_topp:
+                # Candidate pre-filtering ignores split flags inside apply_top_k_top_p
+                # and precompile warms only (True, True) for topk_candidates > 0.
+                apply_topk = True
+                apply_topp = True
             if sharded_spec or getattr(
                 self.rejection_sampler, "stateless_recover_u", False
             ):
@@ -8484,6 +8495,8 @@ class TPUModelRunner(GPUModelRunner):
             self._sharded_spec_verify_fused_bonus_enabled()
             and not self.rejection_sampler.synthetic_mode
         )
+        uses_selected_hidden = self.get_pcp_planner().uses_selected_logits_hidden_states
+        need_unfused = not fused_bonus or uses_selected_hidden
         sharded_rank_mask = self._sharded_spec_rank_mask_tensor(tp_size, self.device)
 
         sharded_logits_dtype = self._hidden_states_dtype
@@ -8506,7 +8519,7 @@ class TPUModelRunner(GPUModelRunner):
                     out = self.compute_selected_sharded_logits(dummy_hidden, indices)
                     sharded_logits_dtype = out.dtype
                     synchronize_tensors(out)
-            if self.get_pcp_planner().uses_selected_logits_hidden_states:
+            if uses_selected_hidden:
                 for logits_len in verify_paddings:
                     dummy_hidden = torch.zeros(
                         (logits_len, hsize),
@@ -8519,8 +8532,9 @@ class TPUModelRunner(GPUModelRunner):
 
             # 2. Sharded bonus-token sampling (unrotated — contains TP collectives).
             # Skipped when fused_bonus folds bonus sampling into
-            # sharded_fused_verify_and_bonus below.
-            if not fused_bonus:
+            # sharded_fused_verify_and_bonus below (unless selected-logits PCP
+            # could change logits rows away from target_logits_indices).
+            if need_unfused:
                 for num_reqs in self.num_reqs_paddings:
                     dummy_bonus = torch.zeros(
                         (num_reqs, shard_vocab),
@@ -8587,6 +8601,14 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_logits_indices = torch.zeros(
                     num_reqs, dtype=torch.int32, device=self.device
                 )
+                warm_draft_probs: torch.Tensor | None = None
+                if has_prob_drafter:
+                    assert isinstance(self.drafter, DSparkProposer)
+                    warm_draft_probs = torch.zeros(
+                        (num_tokens, shard_vocab),
+                        dtype=self.drafter._draft_probs_dtype,
+                        device=self.device,
+                    )
                 if fused_bonus:
                     req_temps = torch.ones(
                         (num_reqs, 1), dtype=torch.float32, device=self.device
@@ -8603,14 +8625,17 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=torch.float32,
                         device=self.device,
                     )
-                    if has_prob_drafter:
-                        assert isinstance(self.drafter, DSparkProposer)
-                        warm_draft_probs = torch.zeros(
-                            (num_tokens, shard_vocab),
-                            dtype=self.drafter._draft_probs_dtype,
-                            device=self.device,
+
+                    # Always precompile the draft_probs=None fallback (used on the
+                    # first step, after all-greedy/prefill steps, or when cursor==0).
+                    draft_prob_passes: list[tuple[torch.Tensor | None, bool]] = [
+                        (None, False)
+                    ]
+                    if warm_draft_probs is not None:
+                        draft_prob_passes.append(
+                            (warm_draft_probs, self.rejection_sampler.block_verify_mode)
                         )
-                        use_block = self.rejection_sampler.block_verify_mode
+                    for local_draft_probs_v, block_verify_v in draft_prob_passes:
                         for apply_topk_v, apply_topp_v in variants:
                             out = sharded_fused_verify_and_bonus(
                                 dummy_logits,
@@ -8628,35 +8653,10 @@ class TPUModelRunner(GPUModelRunner):
                                 vocab_start,
                                 tp_size,
                                 apply_topk_topp=apply_topk_v or apply_topp_v,
-                                local_draft_probs=warm_draft_probs,
+                                local_draft_probs=local_draft_probs_v,
                                 apply_topk=apply_topk_v,
                                 apply_topp=apply_topp_v,
-                                block_verify=use_block,
-                                rank_mask=sharded_rank_mask,
-                            )
-                            synchronize_tensors(out)
-                        del warm_draft_probs
-                    else:
-                        for apply_topk_v, apply_topp_v in variants:
-                            out = sharded_fused_verify_and_bonus(
-                                dummy_logits,
-                                bonus_logits_indices,
-                                target_logits_indices,
-                                draft_token_ids,
-                                draft_lengths,
-                                segment_ids,
-                                group_indices,
-                                k,
-                                req_temps,
-                                req_top_k,
-                                req_top_p,
-                                warm_verify_u,
-                                vocab_start,
-                                tp_size,
-                                apply_topk_topp=apply_topk_v or apply_topp_v,
-                                apply_topk=apply_topk_v,
-                                apply_topp=apply_topp_v,
-                                block_verify=False,
+                                block_verify=block_verify_v,
                                 rank_mask=sharded_rank_mask,
                             )
                             synchronize_tensors(out)
@@ -8666,7 +8666,9 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens,
                         num_reqs,
                     )
-                    continue
+                    if not need_unfused:
+                        del warm_draft_probs
+                        continue
                 _, target_logits_sh = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
@@ -8688,13 +8690,11 @@ class TPUModelRunner(GPUModelRunner):
                 warm_recover_u = torch.full(
                     (num_tokens, 1), 0.5, dtype=torch.float32, device=self.device
                 )
-                if has_prob_drafter:
-                    assert isinstance(self.drafter, DSparkProposer)
-                    warm_draft_probs = torch.zeros(
-                        (num_tokens, shard_vocab),
-                        dtype=self.drafter._draft_probs_dtype,
-                        device=self.device,
-                    )
+                # Always precompile draft_probs=None before optional prob drafter.
+                draft_prob_candidates: list[torch.Tensor | None] = [None]
+                if warm_draft_probs is not None:
+                    draft_prob_candidates.append(warm_draft_probs)
+                for draft_probs_v in draft_prob_candidates:
                     for apply_topk_v, apply_topp_v in variants:
                         out = self.rejection_sampler(
                             draft_token_ids=draft_token_ids,
@@ -8711,7 +8711,7 @@ class TPUModelRunner(GPUModelRunner):
                             recover_u=warm_recover_u,
                             do_sampling=True,
                             apply_topk_topp=apply_topk_v or apply_topp_v,
-                            draft_probs=warm_draft_probs,
+                            draft_probs=draft_probs_v,
                             apply_topk=apply_topk_v,
                             apply_topp=apply_topp_v,
                             sharded_vocab_start=vocab_start,
@@ -8719,31 +8719,7 @@ class TPUModelRunner(GPUModelRunner):
                             sharded_rank_mask=sharded_rank_mask,
                         )
                         synchronize_tensors(out)
-                    del warm_draft_probs
-                else:
-                    for apply_topk_v, apply_topp_v in variants:
-                        out = self.rejection_sampler(
-                            draft_token_ids=draft_token_ids,
-                            num_draft_tokens=draft_lengths,
-                            target_logits=target_logits_sh,
-                            bonus_token_ids=warm_bonus_ids,
-                            segment_ids=segment_ids,
-                            group_indices=group_indices,
-                            max_draft_tokens=k,
-                            temperatures=warm_temps,
-                            top_k=warm_top_k,
-                            top_p=warm_top_p,
-                            accept_u=warm_accept_u,
-                            recover_u=warm_recover_u,
-                            do_sampling=True,
-                            apply_topk_topp=apply_topk_v or apply_topp_v,
-                            apply_topk=apply_topk_v,
-                            apply_topp=apply_topp_v,
-                            sharded_vocab_start=vocab_start,
-                            sharded_tp_size=tp_size,
-                            sharded_rank_mask=sharded_rank_mask,
-                        )
-                        synchronize_tensors(out)
+                del warm_draft_probs
                 logger.info(
                     "  -- sharded_spec_verify padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
