@@ -17,7 +17,10 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    rowmax_select_with_weights,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -349,8 +352,17 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+        if (
+            _ROUTER_TOPK == "rowmax"
+            and envs.TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS
+            and scores.dim() == 2
+        ):
+            topk_weights, topk_ids = rowmax_select_with_weights(
+                scores_for_choice, scores, topk
+            )
+        else:
+            _, topk_ids = _topk(scores_for_choice, topk)
+            topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 

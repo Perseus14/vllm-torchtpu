@@ -24,7 +24,12 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    router_topk_with_weights,
+    select,
+    select_with_weights,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -164,3 +169,91 @@ def test_kernel_ties_and_nan_match_the_reference():
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+@pytest.mark.parametrize(
+    ("rows", "experts", "topk"),
+    [(17, 256, 8), (108, 256, 8), (512, 512, 10)],
+)
+def test_select_with_weights_parity_ties_nan_and_tpu_lowering(
+    monkeypatch, rows, experts, topk
+):
+    """Fused VMEM weight gather is bit-exact, wired by flag, and lowers clean."""
+    import jax
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_mesh
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    rng = np.random.default_rng(rows * 31 + experts)
+    raw = rng.random((rows, experts), dtype=np.float32)
+    choice = raw + rng.standard_normal((1, experts), dtype=np.float32) * 0.5
+    if rows == 17:
+        choice[0] = 0.25
+        choice[1, 100:115] = 5.0
+        raw[2], choice[2] = np.nan, np.nan
+        raw[3, :4], choice[3, :4] = np.nan, np.nan
+        choice[4] = -np.inf
+
+    kw, ki = select_with_weights(
+        jnp.asarray(choice), jnp.asarray(raw), topk, interpret=True
+    )
+    _, ri = rowmax_topk(torch.from_numpy(choice), topk)
+    rw = torch.from_numpy(raw).gather(-1, ri.long())
+    np.testing.assert_array_equal(np.asarray(ki), ri.numpy())
+    if rows == 17:
+        assert np.isnan(np.asarray(kw)[2]).all() and np.isnan(rw.numpy()[2]).all()
+        keep = [i for i in range(rows) if i != 2]
+        np.testing.assert_array_equal(np.asarray(kw)[keep], rw.numpy()[keep])
+    else:
+        np.testing.assert_array_equal(np.asarray(kw), rw.numpy())
+
+    if rows == 108:
+        monkeypatch.delenv("TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS", raising=False)
+        assert envs.TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS is False
+        assert (
+            tpu_compiler._tpu_compile_env_factors()["TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS"]
+            is False
+        )
+        seen = []
+        monkeypatch.setattr(
+            moe_routing,
+            "rowmax_select_with_weights",
+            lambda c, r, k: (
+                seen.append(k) or (r[:, :k], torch.zeros(rows, k, dtype=torch.int32))
+            ),
+        )
+        monkeypatch.setattr(envs, "TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS", True)
+        gate = torch.nn.Module()
+        gate.e_score_correction_bias = torch.nn.Parameter(torch.zeros(experts))
+        gate.routed_scaling_factor = 1.0  # type: ignore[assignment]
+        gate.use_grouped_topk = False  # type: ignore[assignment]
+        moe_routing.select_experts(
+            torch.randn(rows, 16),
+            torch.randn(rows, experts),
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=gate,
+        )
+        assert seen == [topk]
+
+        mesh1 = AbstractMesh(
+            (1,),
+            ("x",),
+            axis_types=(AxisType.Auto,),
+            abstract_device=AbstractDevice("TPU7x", num_cores=2, platform="tpu"),
+        )
+        with use_abstract_mesh(mesh1):
+            hlo = (
+                jax.jit(lambda c, r: router_topk_with_weights(c, r, topk))
+                .trace(
+                    jax.ShapeDtypeStruct((rows, experts), jnp.float32),
+                    jax.ShapeDtypeStruct((rows, experts), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+        assert "tpu_custom_call" in hlo
+        assert "stablehlo.gather" not in hlo and "stablehlo.sort" not in hlo

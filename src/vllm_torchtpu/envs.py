@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
+    TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS: bool = False
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -943,6 +944,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
         "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
+    ),
+    # Fuse raw sigmoid/score weight gather into rowmax top-k VMEM kernel when
+    # e_score_correction_bias is present (requires TPU_MOE_ROUTER_TOPK=rowmax).
+    "TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS": env_bool(
+        "TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS", default=False
     ),
     # Runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore
     # kernels instead of the group's, with this wire dtype between chips

@@ -63,6 +63,34 @@ def _select_kernel(x_ref, w_ref, i_ref, *, topk: int, n: int):
     w_ref[...] = jnp.where(w_ref[:, :1] <= NEG, jnp.nan, w_ref[...])
 
 
+def _run_router_topk_pallas(
+    kernel,
+    inputs: tuple[jax.Array, ...],
+    *,
+    rows: int,
+    n: int,
+    topk: int,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Launch a row-blocked router top-k Pallas kernel over 1 or 2 [rows, n] inputs."""
+    block = min(MAX_BLOCK_ROWS, rows)
+    in_spec = pl.BlockSpec((block, n), lambda i: (i, 0))
+    return pl.pallas_call(
+        functools.partial(kernel, topk=topk, n=n),
+        grid=(pl.cdiv(rows, block),),
+        in_specs=[in_spec] * len(inputs),
+        out_specs=[
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+            pl.BlockSpec((block, topk), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
+            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
+        ],
+        interpret=interpret,
+    )(*inputs)
+
+
 def select(
     scores: jax.Array, topk: int, interpret: bool = False
 ) -> tuple[jax.Array, jax.Array]:
@@ -78,23 +106,58 @@ def select(
     one.
     """
     rows, n = scores.shape
-    block = min(MAX_BLOCK_ROWS, rows)
-    return pl.pallas_call(
-        functools.partial(_select_kernel, topk=topk, n=n),
-        grid=(pl.cdiv(rows, block),),
-        in_specs=[pl.BlockSpec((block, n), lambda i: (i, 0))],
-        out_specs=[
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-            pl.BlockSpec((block, topk), lambda i: (i, 0)),
-        ],
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, topk), jnp.float32),
-            jax.ShapeDtypeStruct((rows, topk), jnp.int32),
-        ],
-        interpret=interpret,
-    )(scores)
+    return _run_router_topk_pallas(
+        _select_kernel, (scores,), rows=rows, n=n, topk=topk, interpret=interpret
+    )
 
 
 def router_topk(scores: jax.Array, topk: int) -> tuple[jax.Array, jax.Array]:
     """``select`` with a jax_op-compatible signature (arrays, then statics)."""
     return select(scores, topk)
+
+
+def _select_with_weights_kernel(
+    choice_ref, weight_ref, w_ref, i_ref, *, topk: int, n: int
+):
+    """Select top-``topk`` by ``choice_ref`` and gather weights from ``weight_ref``."""
+    x = jnp.where(choice_ref[...] > NEG, choice_ref[...], NEG)
+    raw_w = weight_ref[...]
+    masked = jnp.finfo(x.dtype).min
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    for j in range(topk):
+        m = jnp.max(x, axis=1, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
+        w_ref[:, j] = jnp.sum(
+            jnp.where(iota == idx[:, None], raw_w, jnp.float32(0.0)), axis=1
+        )
+        i_ref[:, j] = idx.astype(jnp.int32)
+        x = jnp.where(iota == idx[:, None], masked, x)
+
+
+def select_with_weights(
+    choice_scores: jax.Array,
+    raw_scores: jax.Array,
+    topk: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Top-k over ``choice_scores`` returning ``(raw_scores[indices], indices)``.
+
+    Bit-exact with ``_, ids = select(choice_scores, topk)`` followed by
+    ``take_along_axis(raw_scores, ids, axis=-1)``, without leaving VMEM.
+    """
+    rows, n = choice_scores.shape
+    return _run_router_topk_pallas(
+        _select_with_weights_kernel,
+        (choice_scores, raw_scores),
+        rows=rows,
+        n=n,
+        topk=topk,
+        interpret=interpret,
+    )
+
+
+def router_topk_with_weights(
+    choice_scores: jax.Array, raw_scores: jax.Array, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """``select_with_weights`` with a jax_op-compatible signature."""
+    return select_with_weights(choice_scores, raw_scores, topk)
