@@ -214,11 +214,15 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE: int | None = None
     TPU_DFLASH_SHARDED_FC: bool = True
+    TPU_DFLASH_SHARDED_FC_ARG: bool = False
     TPU_DFLASH_TPU_LINEAR: bool = True
     TPU_DFLASH_KV_WRITE_SW1: bool = False
     TPU_DFLASH_FUSE_CTX_KV: bool = False
     TPU_DFLASH_FUSE_CTX_KV_MAX_TOKENS: int = 128
     TPU_DFLASH_FUSE_CTX_KV_TRIMMED: bool = False
+    TPU_DFLASH_DRAFT_TOKEN_PADDINGS: str = ""
+    TPU_DFLASH_CTX_KV_MAX_TOKENS: int = 0
+    TPU_DSPARK_BF16_EMBED_AR: bool = False
     TPU_DSPARK_SHARDED_MARKOV: bool = True
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
@@ -1445,6 +1449,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Keep DSpark draft logits and sequential Markov bias/argmax sharded across
     # draft TP ranks instead of gathering full-vocab logits every step.
     "TPU_DSPARK_SHARDED_MARKOV": env_bool("TPU_DSPARK_SHARDED_MARKOV", default=True),
+    # Pass _fc_rank_t as an explicit runtime parameter to compiled DFlash/DSpark
+    # ctx-KV precompute graphs (prevents rank-0 constant folding before SC-AR).
+    "TPU_DFLASH_SHARDED_FC_ARG": env_bool("TPU_DFLASH_SHARDED_FC_ARG", default=False),
+    # Cast DSpark shared FP32 VocabParallelEmbedding masked shard rows to BF16
+    # before TP all-reduce (0-ULP bit-exact, 2x fewer wire bytes).
+    "TPU_DSPARK_BF16_EMBED_AR": env_bool("TPU_DSPARK_BF16_EMBED_AR", default=False),
+    # Opt-in custom DFlash/DSpark draft-forward token buckets ("auto" or
+    # comma-separated positive multiples of block_size).
+    "TPU_DFLASH_DRAFT_TOKEN_PADDINGS": env_str("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", ""),
+    # Maximum token width per draft ctx-KV update call (0 disables chunking).
+    "TPU_DFLASH_CTX_KV_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DFLASH_CTX_KV_MAX_TOKENS", 0
+    ),
     # Collective used by DSpark sharded Markov argmax: all_gather, all_reduce_max,
     # or all_reduce_sum.
     "TPU_DSPARK_MARKOV_COLLECTIVE": env_with_choices(

@@ -59,6 +59,10 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
+| `TPU_DFLASH_SHARDED_FC_ARG` | `False` | Opt-in DS-3: passes `_fc_rank_t` as an explicit runtime graph input to the compiled DFlash/DSpark ctx-KV precompute graph to prevent rank-0 constant folding asymmetry before SC-AR. |
+| `TPU_DSPARK_BF16_EMBED_AR` | `False` | Opt-in DS-5b: wraps shared FP32 `VocabParallelEmbedding` on the draft model to cast one-hot masked shard rows `f32 -> bf16` before TP `all_reduce` (0-ULP bit-exact, 2x fewer wire bytes). |
+| `TPU_DFLASH_DRAFT_TOKEN_PADDINGS` | `""` | Opt-in W16-D6: decouples DFlash/DSpark draft-forward token buckets from target `num_tokens_paddings` (`"auto"` or comma-separated positive multiples of `block_size`). |
+| `TPU_DFLASH_CTX_KV_MAX_TOKENS` | `0` | Maximum token width per DFlash/DSpark ctx-KV update call (`0` disables splitting; when `> 0`, larger prefill chunks split into exact sub-chunks with on-device metadata slicing). |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 

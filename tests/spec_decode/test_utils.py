@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -215,3 +216,96 @@ def test_disable_ep_weight_filter_for_replicated_draft_copies_parallel_config():
     assert draft_cfg.parallel_config is not target_pc
     assert draft_cfg.parallel_config.enable_ep_weight_filter is False
     assert target_cfg.parallel_config.enable_ep_weight_filter is True
+
+
+def test_dspark_bf16_embed_ar_wrapper_matches_fp32_reduce_bit_exact(monkeypatch):
+    """DS-5b: _BF16AllReduceVocabParallelEmbedding matches FP32 AR -> BF16
+    0-ULP identically on single-shard one-hot token lookup, and gates cleanly."""
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    from vllm_torchtpu import envs
+
+    target_embed = object.__new__(VocabParallelEmbedding)
+    torch.nn.Module.__init__(target_embed)
+    target_embed.quant_method = SimpleNamespace(
+        embedding=lambda mod, idx: F.embedding(idx, mod.weight)
+    )
+    target_embed.weight = torch.nn.Parameter(
+        torch.randn((8, 8), dtype=torch.float32), requires_grad=False
+    )
+    # Force TP=2 metadata attributes without launching torch.distributed.
+    target_embed.tp_size = 2
+    target_embed.org_vocab_start_index = 0
+    target_embed.org_vocab_end_index = 8
+    target_embed.num_org_vocab_padding = 0
+    target_embed.added_vocab_start_index = 16
+    target_embed.added_vocab_end_index = 16
+    target_embed.shard_indices = SimpleNamespace(
+        org_vocab_start_index=0,
+        org_vocab_end_index=8,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=16,
+        added_vocab_end_index=16,
+    )
+
+    draft_default = SimpleNamespace(has_own_embed_tokens=False, model=SimpleNamespace())
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=target_embed))
+    monkeypatch.setattr(envs, "TPU_DSPARK_BF16_EMBED_AR", False)
+    utils.maybe_share_embeddings(draft_default, target, tp_layout_matches=True)
+    assert draft_default.model.embed_tokens is target_embed
+
+    monkeypatch.setattr(envs, "TPU_DSPARK_BF16_EMBED_AR", True)
+    draft_dp_vocab = SimpleNamespace(
+        has_own_embed_tokens=False, model=SimpleNamespace()
+    )
+    target_embed._tpu_dp_vocab = True
+    utils.maybe_share_embeddings(draft_dp_vocab, target, tp_layout_matches=True)
+    assert draft_dp_vocab.model.embed_tokens is target_embed
+
+    target_embed._tpu_dp_vocab = False
+    draft_wrapped = SimpleNamespace(has_own_embed_tokens=False, model=SimpleNamespace())
+    utils.maybe_share_embeddings(draft_wrapped, target, tp_layout_matches=True)
+    wrapper = draft_wrapped.model.embed_tokens
+    assert isinstance(wrapper, utils._BF16AllReduceVocabParallelEmbedding)
+    assert wrapper.weight is target_embed.weight
+
+    # Rank 0 owns [0..8) with weight w0, rank 1 owns [8..16) with weight w1.
+    w1 = torch.randn((8, 8), dtype=torch.float32)
+    ids = torch.tensor([0, 3, 9, 14, 7], dtype=torch.int32)
+    # Full reference: f32 shard -> f32 all_reduce -> bf16 cast.
+    ref_out = torch.cat(
+        [
+            target_embed.weight[0:1],
+            target_embed.weight[3:4],
+            w1[1:2],
+            w1[6:7],
+            target_embed.weight[7:8],
+        ],
+        dim=0,
+    ).to(torch.bfloat16)
+
+    # Simulate rank 0 and rank 1 wrapper forward passes exchanging BF16 tensors.
+    rank0_local: list[torch.Tensor] = []
+
+    def _fake_ar_r0(x: torch.Tensor) -> torch.Tensor:
+        assert x.dtype == torch.bfloat16
+        rank0_local.append(x.clone())
+        return x
+
+    with mock.patch(
+        "vllm.distributed.tensor_model_parallel_all_reduce",
+        side_effect=_fake_ar_r0,
+    ):
+        r0 = wrapper(ids)
+
+    rank1_shard = torch.zeros_like(r0)
+    mask1 = (ids >= 8) & (ids < 16)
+    rank1_shard[mask1] = w1[(ids[mask1] - 8).long()].to(torch.bfloat16)
+    combined = rank0_local[0] + rank1_shard
+    assert combined.dtype == torch.bfloat16
+    assert torch.equal(combined, ref_out)

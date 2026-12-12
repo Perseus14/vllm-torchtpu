@@ -14,6 +14,7 @@
 
 import contextlib
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -1649,3 +1650,149 @@ def test_batched_rpa_draft_request_distribution_guards(
 
     _, kv_md = proposer._dummy_kv_update_inputs(num_tokens=8, num_reqs=4, num_blocks=2)
     assert kv_md.request_distribution.tolist() == [0, 0, 1]
+
+
+def test_sharded_fc_arg_dispatches_rank_t_input(monkeypatch):
+    """DS-3: TPU_DFLASH_SHARDED_FC_ARG=1 passes _fc_rank_t as explicit graph
+    parameter to _tpu_precompute_and_update_kv_cache_with_rank."""
+    proposer = _make_proposer(target_tp=4, draft_tp=4)
+    proposer._use_sharded_fc = True
+    proposer._fc_rank_t = torch.tensor([2], dtype=torch.int64)
+    calls: list[tuple[str, Any]] = []
+    proposer._tpu_precompute_and_update_kv_cache = lambda h, p, m: (
+        calls.append(("no_arg", None)) or h
+    )
+    proposer._tpu_precompute_and_update_kv_cache_with_rank = lambda h, p, m, r: (
+        calls.append(("with_rank", int(r.item()))) or h
+    )
+
+    proposer._use_sharded_fc_arg = False
+    proposer._call_precompute_and_update_kv_cache("h", "p", ())  # type: ignore[arg-type]
+    proposer._use_sharded_fc_arg = True
+    proposer._call_precompute_and_update_kv_cache("h", "p", ())  # type: ignore[arg-type]
+    assert calls == [("no_arg", None), ("with_rank", 2)]
+
+
+def test_w16_d6_configured_draft_token_paddings(monkeypatch):
+    """W16-D6: TPU_DFLASH_DRAFT_TOKEN_PADDINGS decouples draft buckets cleanly."""
+    proposer = _make_precompile_proposer([8, 72, 144, 216], num_reqs_max_model_len=16)
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "")
+    assert proposer._configured_draft_token_paddings() is None
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "auto")
+    buckets = proposer._configured_draft_token_paddings()
+    assert buckets == [8, 16, 24, 32, 48, 64, 80, 96, 128]
+    assert proposer.draft_forward_buckets() == buckets
+    assert proposer._get_padded_len(96) == 96
+    assert proposer._get_padded_len(100) == 128
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "8, 32, 64")
+    custom = proposer.draft_forward_buckets()
+    assert custom == [8, 32, 64, 72, 128]
+    proposer.precompile()
+    _, draft_sizes = _precompiled_sizes(proposer)
+    assert draft_sizes == custom
+
+    monkeypatch.setenv("TPU_DFLASH_DRAFT_TOKEN_PADDINGS", "12")
+    with pytest.raises(ValueError, match="positive multiple of block_size=8"):
+        proposer._configured_draft_token_paddings()
+
+
+def test_ctx_kv_max_tokens_metadata_slicing_and_chunking(monkeypatch):
+    """_slice_ctx_kv_metadata keeps all fields int32 across chunk splits and
+    _run_chunked_ctx_kv_update / precompile respect TPU_DFLASH_CTX_KV_MAX_TOKENS."""
+    proposer = _make_precompile_proposer(
+        [128, 512, 2048, 4096], num_reqs_max_model_len=8
+    )
+    monkeypatch.setenv("TPU_DFLASH_CTX_KV_MAX_TOKENS", "0")
+    assert proposer._ctx_kv_max_tokens() == 0
+
+    monkeypatch.setenv("TPU_DFLASH_CTX_KV_MAX_TOKENS", "2048")
+    assert proposer._ctx_kv_max_tokens() == 2048
+
+    # Req 0 covers [0..3000), req 1 covers [3000..4096).
+    cu = torch.tensor([0, 3000, 4096, 4096, 4096], dtype=torch.int32)
+    kv = torch.tensor([3100, 1100, 0, 0], dtype=torch.int32)
+    bt = torch.arange(8, dtype=torch.int32)
+    rd = torch.tensor([0, 0, 2], dtype=torch.int32)
+    pos = torch.arange(4096, dtype=torch.int32)
+    md = dflash_module.AttentionMetadata(
+        input_positions=pos,
+        block_tables=bt,
+        seq_lens=kv,
+        query_start_loc=cu,
+        request_distribution=rd,
+    )
+
+    s0 = proposer._slice_ctx_kv_metadata(md, 0, 2048, pos[:2048])
+    assert s0.request_distribution.dtype == torch.int32
+    assert s0.request_distribution.tolist() == [0, 0, 1]
+    assert s0.query_start_loc.dtype == torch.int32
+    assert s0.query_start_loc.tolist() == [0, 2048, 2048, 2048, 2048]
+    assert s0.seq_lens.dtype == torch.int32
+    # Req 0 had 3000-2048=952 tokens after hi=2048 -> 3100-952=2148 written here.
+    assert s0.seq_lens[0].item() == 2148
+
+    s1 = proposer._slice_ctx_kv_metadata(md, 2048, 4096, pos[2048:4096])
+    assert s1.request_distribution.dtype == torch.int32
+    assert s1.request_distribution.tolist() == [0, 0, 2]
+    assert s1.query_start_loc.tolist() == [0, 952, 2048, 2048, 2048]
+    assert s1.seq_lens[:2].tolist() == [3100, 1100]
+
+    # Verify _run_chunked_ctx_kv_update splits 4096 into two 2048 calls.
+    seen_widths: list[int] = []
+    proposer._call_precompute_and_update_kv_cache = lambda h, p, mds: (
+        seen_widths.append(int(h[0].shape[0])) or h
+    )
+    proposer._run_chunked_ctx_kv_update([torch.zeros((4096, 4))], pos, (md,))
+    assert seen_widths == [2048, 2048]
+
+    # Precompile skips ctx-KV updates above max_ctx=2048.
+    proposer.precompile()
+    kv_sizes, _ = _precompiled_sizes(proposer)
+    assert kv_sizes == [128, 512, 2048]
+
+
+def test_fp32_shared_embed_casts_to_draft_dtype(monkeypatch):
+    """Shared FP32 embed_tokens wraps embed_input_ids to cast output to draft dtype."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.vllm_config.model_config.dtype = torch.bfloat16
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.vllm_config.cache_config = SimpleNamespace(cache_dtype="bfloat16")
+    proposer.speculative_config.kv_cache_dtype = "bfloat16"
+
+    embed = torch.nn.Embedding(4, 4, dtype=torch.float32)
+    embed.org_vocab_size = 4
+    draft = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=embed,
+            embed_input_ids=lambda ids: embed(ids),
+            layers=[],
+        ),
+        lm_head=torch.nn.Linear(4, 4, bias=False),
+        logits_processor=SimpleNamespace(_gather_logits=lambda x: x),
+        get_draft_attn_causal=lambda: [],
+    )
+    target = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=embed),
+        lm_head=torch.nn.Linear(4, 4, bias=False),
+        set_aux_hidden_state_layers=lambda _: None,
+    )
+    proposer._load_draft_model = lambda: setattr(proposer, "draft_model", draft)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        mesh=None,
+        num_reqs_max_model_len=4,
+        max_num_blocks_per_req=2,
+        _dp_num_tokens_across_dp=lambda _n: None,
+    )
+
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config",
+        return_value={},
+    ):
+        proposer.load_model(target)
+
+    out = draft.model.embed_input_ids(torch.tensor([1, 2]))
+    assert out.dtype == torch.bfloat16
