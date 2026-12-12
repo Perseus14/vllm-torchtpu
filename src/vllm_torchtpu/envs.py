@@ -259,6 +259,7 @@ if TYPE_CHECKING:
     TPU_BATCHED_RPA_SKIP_EMPTY_INIT: bool = False
     TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
+    VLLM_TPU_ERGO_SP_EMBED_RS: bool = False
     TPU_SHARDED_SPEC_VERIFY: bool = False
     TPU_SHARDED_TOPP_RADIX_BITS: int | None = None
     TPU_TOPK_TOPP_RADIX_BITS: int = 1
@@ -1679,6 +1680,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank
     # (num_tokens >= 128 at TP=8) so VER_128 runs on the SP path.
     "VLLM_TPU_ERGO_DECODE_SP": env_bool("VLLM_TPU_ERGO_DECODE_SP", default=False),
+    # Replace Ergo SP VocabParallelEmbedding FP32 all-reduce + slice with direct
+    # FP32 TP reduce-scatter on SP prefill/decode buckets (0-ULP bit-exact).
+    "VLLM_TPU_ERGO_SP_EMBED_RS": env_bool("VLLM_TPU_ERGO_SP_EMBED_RS", default=False),
     "VLLM_TPU_ERGO_MEGAKERNEL": env_bool("VLLM_TPU_ERGO_MEGAKERNEL", default=False),
 }
 

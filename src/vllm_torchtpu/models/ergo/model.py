@@ -55,6 +55,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    get_masked_input_and_mask,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
@@ -320,6 +321,24 @@ class ErgoModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _embed_input_ids_sp_rs(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Shard vocab-parallel embedding directly via FP32 reduce-scatter."""
+        embed = self.embed_tokens
+        si = embed.shard_indices
+        masked_input, input_mask = get_masked_input_and_mask(
+            input_ids,
+            getattr(embed, "org_vocab_start_index", si.org_vocab_start_index),
+            getattr(embed, "org_vocab_end_index", si.org_vocab_end_index),
+            getattr(embed, "num_org_vocab_padding", si.num_org_vocab_padding),
+            getattr(embed, "added_vocab_start_index", si.added_vocab_start_index),
+            getattr(embed, "added_vocab_end_index", si.added_vocab_end_index),
+        )
+        local_emb = embed.quant_method.embedding(embed, masked_input.long())
+        local_emb = local_emb.masked_fill(input_mask.unsqueeze(-1), 0)
+        return tensor_model_parallel_reduce_scatter(local_emb.contiguous(), 0).to(
+            self.residual_dtype
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -329,24 +348,44 @@ class ErgoModel(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
-            x = self.embed_input_ids(input_ids)
+            num_tokens: int | torch.SymInt = input_ids.shape[0]
         else:
-            x = inputs_embeds
-        x = x.to(self.residual_dtype)
-        num_tokens = x.shape[0]
-        sp = False
-        if self.tp_size > 1:
-            sp = _use_ergo_sequence_parallel(num_tokens, self.tp_size)
-            tp_rank_buf = cast(torch.Tensor, self._tp_rank_buf)
-            x = (
-                dense_sequence_parallel.slice_token_shard(
-                    x, num_tokens, tp_rank_buf, self.tp_size
+            num_tokens = inputs_embeds.shape[0]
+        sp = self.tp_size > 1 and _use_ergo_sequence_parallel(num_tokens, self.tp_size)
+        embed = self.embed_tokens
+        use_embed_rs = (
+            sp
+            and envs.VLLM_TPU_ERGO_SP_EMBED_RS
+            and inputs_embeds is None
+            and getattr(embed, "tp_size", self.tp_size) > 1
+            and getattr(embed, "reduce_results", True)
+            and getattr(embed, "parallel_group", None) is None
+            and not getattr(embed, "use_fused_embedding", False)
+            and not getattr(embed, "_tpu_dp_vocab", False)
+        )
+        tp_rank_buf = cast(torch.Tensor, self._tp_rank_buf)
+        if use_embed_rs:
+            assert input_ids is not None
+            x = self._embed_input_ids_sp_rs(input_ids)
+            # Keep _tp_rank_buf lifted right after embed_tokens across SP/non-SP traces.
+            x = x + (tp_rank_buf.to(self.residual_dtype) * 0.0)
+        else:
+            if inputs_embeds is None:
+                assert input_ids is not None
+                x = self.embed_input_ids(input_ids)
+            else:
+                x = inputs_embeds
+            x = x.to(self.residual_dtype)
+            if self.tp_size > 1:
+                x = (
+                    dense_sequence_parallel.slice_token_shard(
+                        x, num_tokens, tp_rank_buf, self.tp_size
+                    )
+                    if sp
+                    else dense_sequence_parallel.replicated_tokens(
+                        x, num_tokens, tp_rank_buf
+                    )
                 )
-                if sp
-                else dense_sequence_parallel.replicated_tokens(
-                    x, num_tokens, tp_rank_buf
-                )
-            )
         aux_hidden_states: list[torch.Tensor] = []
         if 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(x)

@@ -2164,3 +2164,120 @@ def test_decode_sp_t_shard16_parity_and_signatures(ergo, monkeypatch):
         token_padding.set_padding_state(None)
     assert len(sigs) == 2 and sigs[0] == sigs[1]
     assert all(fp is not None for fp in fps)
+
+
+@torch.inference_mode()
+def test_sp_embed_rs_env_parity_and_signatures(ergo, monkeypatch):
+    """``VLLM_TPU_ERGO_SP_EMBED_RS`` is hashed, 0-ULP exact, and trace-invariant."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import shape_variants, tpu_compiler
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel, token_padding
+    from vllm_torchtpu.models.ergo import moe as moe_module
+
+    monkeypatch.delenv("VLLM_TPU_ERGO_SP_EMBED_RS", raising=False)
+    assert envs.VLLM_TPU_ERGO_SP_EMBED_RS is False
+    assert "VLLM_TPU_ERGO_SP_EMBED_RS" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_SP_EMBED_RS"] is False
+    monkeypatch.setenv("VLLM_TPU_ERGO_SP_EMBED_RS", "1")
+    assert envs.VLLM_TPU_ERGO_SP_EMBED_RS is True
+    assert tpu_compiler._tpu_compile_env_factors()["VLLM_TPU_ERGO_SP_EMBED_RS"] is True
+
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "0")
+    tp, tokens = 2, 16
+    config = _tiny_config(
+        num_hidden_layers=2,
+        num_dense_blocks=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=8,
+        shared_intermediate_size=24,
+    )
+    ckpt = _checkpoint(config, torch.bfloat16, seed=97)
+    input_ids = torch.arange(tokens) % config.vocab_size
+    positions = torch.arange(tokens)
+    monkeypatch.setattr(dense_sequence_parallel, "MIN_TOKENS_PER_RANK", 4)
+
+    def _run(embed_rs: bool):
+        monkeypatch.setattr(envs, "VLLM_TPU_ERGO_SP_EMBED_RS", embed_rs)
+        lms = _build_tp_causal_lms(
+            ergo, moe_module, monkeypatch, config, ckpt, tp=tp, dtype=torch.bfloat16
+        )
+        mock = TPCollectiveMock(tp)
+        _patch_ergo_collectives(ergo, moe_module, monkeypatch, mock)
+        outs: list[torch.Tensor | None] = [None] * tp
+        with shape_variants.warmup():
+            _run_tp_threads(
+                tp, mock, lambda r: outs.__setitem__(r, lms[r](input_ids, positions))
+            )
+        return outs, mock.calls
+
+    ref_outs, ref_calls = _run(False)
+    rs_outs, rs_calls = _run(True)
+    for actual, expected in zip(rs_outs, ref_outs):
+        assert actual is not None and expected is not None
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert ref_calls["all_reduce"] == 1
+    assert rs_calls["all_reduce"] == 0
+    assert rs_calls["reduce_scatter"] == ref_calls["reduce_scatter"] + 1
+
+    # Trace signatures stay identical across non-SP (4) and SP (8) with EMBED_RS=1.
+    monkeypatch.setenv("VLLM_TPU_ERGO_EP_ALL_TO_ALL", "1")
+    monkeypatch.setattr(envs, "VLLM_TPU_ERGO_SP_EMBED_RS", True)
+    tp_lms = _build_tp_causal_lms(
+        ergo, moe_module, monkeypatch, config, ckpt, tp=tp, use_ep=True
+    )
+    for layer in tp_lms[0].model.layers:
+        if isinstance(layer.feed_forward, moe_module.ErgoMoE):
+            monkeypatch.setattr(
+                layer.feed_forward,
+                "_cpu_ep_all_to_all",
+                lambda x_shard, _w, _i: x_shard.clone(),
+            )
+    tp_group = SimpleNamespace(
+        world_size=tp,
+        rank_in_group=0,
+        all_reduce=lambda x: x,
+        all_gather=lambda x, dim=0: x.repeat(tp, 1),
+        reduce_scatter=lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+    monkeypatch.setattr(moe_module, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    monkeypatch.setattr(ergo, "tensor_model_parallel_all_reduce", tp_group.all_reduce)
+    monkeypatch.setattr(
+        ergo, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_all_reduce", tp_group.all_reduce
+    )
+    monkeypatch.setattr(
+        moe_module, "tensor_model_parallel_reduce_scatter", tp_group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", tp_group.all_gather
+    )
+    sigs: list[tuple[object, ...]] = []
+    state = token_padding.TokenPaddingState.create(8, torch.device("cpu"))
+    state.update(4, 8)
+    token_padding.set_padding_state(state)
+    try:
+        with shape_variants.warmup():
+            for nt in (4, 8):
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    tp_lms[0].model,
+                    backend=lambda gm, _: (
+                        sigs.append(shape_variants.graph_signature(gm))
+                        or (lambda *_a: torch.zeros(1, config.hidden_size))
+                    ),
+                    fullgraph=True,
+                )
+                ids = torch.zeros(nt, dtype=torch.int32)
+                pos = torch.arange(nt, dtype=torch.int32)
+                torch._dynamo.mark_dynamic(ids, 0)
+                torch._dynamo.mark_dynamic(pos, 0)
+                compiled(ids, pos)
+    finally:
+        token_padding.set_padding_state(None)
+    assert len(sigs) == 2 and sigs[0] == sigs[1]
