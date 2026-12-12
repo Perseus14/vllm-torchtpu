@@ -22,6 +22,7 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     bref_override,
     configs,
@@ -891,26 +892,7 @@ def rpa_kernel(
         actual_steps = schedule_hbm_ref.actual_steps[0]
         num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
 
-        @pl.with_scoped(
-            final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
-            schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
-            dma_sem=pltpu.SemaphoreType.DMA((1,)),
-            scratches=(
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # m
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # l
-                pltpu.VMEM(
-                    cfgs.acc_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # acc
-            ),
-        )
-        def _run(final_allocs, schedule_ref, dma_sem, scratches):
+        def _run_body(final_allocs, schedule_ref, dma_sem, scratches):
             # Initialize Q to zeros to prevent NaN pollution.
             #
             # When a query block is partially filled, tail slots in uninitialized VMEM
@@ -1031,6 +1013,37 @@ def rpa_kernel(
                 size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
 
                 execute_schedule_chunk(start, size)
+
+        @pl.with_scoped(
+            final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
+            schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
+            dma_sem=pltpu.SemaphoreType.DMA((1,)),
+            scratches=(
+                pltpu.VMEM(
+                    cfgs.lm_scratch_shape,
+                    dtype=cfgs.serve.dtype_out,
+                ),  # m
+                pltpu.VMEM(
+                    cfgs.lm_scratch_shape,
+                    dtype=cfgs.serve.dtype_out,
+                ),  # l
+                pltpu.VMEM(
+                    cfgs.acc_scratch_shape,
+                    dtype=cfgs.serve.dtype_out,
+                ),  # acc
+            ),
+        )
+        def _run(final_allocs, schedule_ref, dma_sem, scratches):
+            if envs.TPU_BATCHED_RPA_SKIP_EMPTY_INIT:
+                # An empty pass (e.g. the MIXED pass of a pure-decode step)
+                # has zero schedule steps: the loop below runs no iterations
+                # and every HBM write (o / kv / lse) happens inside it, so
+                # skipping the VMEM prologue leaves all outputs bit-identical.
+                pl.when(actual_steps > 0)(
+                    lambda: _run_body(final_allocs, schedule_ref, dma_sem, scratches)
+                )
+            else:
+                _run_body(final_allocs, schedule_ref, dma_sem, scratches)
 
         _run()
 

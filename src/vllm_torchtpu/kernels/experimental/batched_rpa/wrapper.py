@@ -232,7 +232,7 @@ def _is_ergo_batched_rpa_eligible(
     """Returns True when Ergo TPU v7x GQA batched_rpa block-size tuning applies."""
     if tpu_info.generation != 7:
         return False
-    if model_cfgs.head_dim != 128 or serve_cfgs.page_size != 128:
+    if model_cfgs.head_dim != 128 or serve_cfgs.page_size not in (128, 512):
         return False
     if (
         model_cfgs.num_kv_heads <= 0

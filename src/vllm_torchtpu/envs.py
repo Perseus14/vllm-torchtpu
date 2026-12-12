@@ -245,6 +245,8 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_RPA_SPLIT_SPEC_DECODE: bool = False
     VLLM_TPU_ERGO_RPA_DECODE_BLOCKS: bool = False
     VLLM_TPU_ERGO_BATCHED_RPA_TUNED: bool = False
+    TPU_BATCHED_RPA_SKIP_EMPTY_INIT: bool = False
+    TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
@@ -1576,6 +1578,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill_block_sizes (batch_size=1 tight RPAm tiles) for Ergo TPU v7x GQA.
     "VLLM_TPU_ERGO_BATCHED_RPA_TUNED": env_bool(
         "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", default=False
+    ),
+    # Opt-in: skip batched_rpa VMEM scratch/window initialization when
+    # actual_steps == 0 (empty MIXED/DECODE pass).
+    "TPU_BATCHED_RPA_SKIP_EMPTY_INIT": env_bool(
+        "TPU_BATCHED_RPA_SKIP_EMPTY_INIT", default=False
+    ),
+    # Opt-in: trim batched_rpa schedule flush_to_hbm DMAs to the aligned count
+    # of populated steps (clipped to [1, max_steps_ub]) instead of max_steps_ub.
+    "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH": env_bool(
+        "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH", default=False
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank

@@ -14,6 +14,8 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import jax.numpy as jnp
@@ -21,7 +23,7 @@ import pytest
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs, schedule, wrapper
 
 
 def _create_mock_tpu_info(
@@ -378,3 +380,147 @@ def test_ergo_batched_rpa_tuned_block_sizes():
         with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", False):
             v6e_off = wrapper.calculate_block_sizes(swa_cfg, _serve(), vmem_limit)
     assert v6e_on == v6e_off
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    [
+        "TPU_BATCHED_RPA_SKIP_EMPTY_INIT",
+        "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH",
+    ],
+)
+def test_batched_rpa_wave19_flags_default_off_and_compile_hashed(monkeypatch, env_name):
+    """K-RPAM and R-8 flags default off and enter TPU compile cache factors."""
+    assert getattr(envs, env_name) is False
+    assert env_name not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    monkeypatch.setenv(env_name, "0")
+    factors_off = tpu_compiler._tpu_compile_env_factors()
+    monkeypatch.setenv(env_name, "1")
+    factors_on = tpu_compiler._tpu_compile_env_factors()
+    assert factors_off[env_name] is False
+    assert factors_on[env_name] is True
+    assert factors_off != factors_on
+
+
+def test_ergo_batched_rpa_tuned_page_size_512():
+    """VLLM_TPU_ERGO_BATCHED_RPA_TUNED applies on page_size=512 (AgentX HND)."""
+    vmem_limit = 64 * 1024 * 1024
+    v7x = _create_mock_tpu_info(
+        7, chip_version="v7x", mxu_column_size=256, vmem_capacity_bytes=vmem_limit
+    )
+
+    def _serve(
+        *,
+        page_size: int = 512,
+        dtype_kv=jnp.float8_e4m3fn,
+        pages_per_seq: int = 20,
+    ):
+        return configs.ServingConfigs(
+            num_seqs=256,
+            page_size=page_size,
+            total_q_tokens=2048,
+            num_page_indices=256 * pages_per_seq,
+            dtype_q=jnp.dtype(jnp.bfloat16),
+            dtype_kv=jnp.dtype(dtype_kv),
+            dtype_out=jnp.dtype(jnp.bfloat16),
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        )
+
+    swa_cfg = configs.ModelConfigs(
+        num_q_heads=8, num_kv_heads=1, head_dim=128, mask_value=-1e9, sliding_window=512
+    )
+    gl_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+        sliding_window=None,
+    )
+    dspark_cfg = dataclasses.replace(gl_cfg, sliding_window=32768)
+
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x):
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", True):
+            swa_dec_k0, swa_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(), vmem_limit, decode_query_size=1
+            )
+            swa_dec_k7, _ = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(), vmem_limit, decode_query_size=8
+            )
+            gl_dec_k0, gl_pre = wrapper.calculate_block_sizes(
+                gl_cfg, _serve(), vmem_limit, decode_query_size=1
+            )
+            dsp_dec, dsp_pre = wrapper.calculate_block_sizes(
+                dspark_cfg,
+                _serve(dtype_kv=jnp.bfloat16),
+                vmem_limit,
+                decode_query_size=8,
+            )
+            short_dec, short_pre = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(pages_per_seq=1), vmem_limit, decode_query_size=8
+            )
+            ps256_on = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(page_size=256), vmem_limit
+            )
+        with patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", False):
+            ps256_off = wrapper.calculate_block_sizes(
+                swa_cfg, _serve(page_size=256), vmem_limit
+            )
+
+    assert swa_dec_k0 == configs.BlockSizes(1, 1, 512, 8)
+    assert swa_dec_k7 == configs.BlockSizes(8, 8, 512, 8)
+    assert swa_pre == configs.BlockSizes(512, 128, 512, 1)
+    assert gl_dec_k0 == configs.BlockSizes(1, 1, 3584, 8)
+    assert gl_pre == configs.BlockSizes(512, 64, 1024, 1)
+    assert dsp_dec == configs.BlockSizes(8, 8, 1024, 8)
+    assert dsp_pre == configs.BlockSizes(512, 128, 512, 1)
+    assert short_dec.bkv_sz == 512 and short_pre.bkv_sz == 512
+    assert ps256_on == ps256_off
+
+
+def test_flush_to_hbm_trim_schedule_flush():
+    """R-8 trims schedule DMA write_steps to populated aligned steps (>= 1)."""
+    cfgs = cast(configs.RpaConfigs, SimpleNamespace(batch_size=8, max_steps_ub=256))
+    with (
+        patch.object(schedule, "_compute_waits"),
+        patch.object(schedule, "_write_schedule_to_hbm") as mock_write,
+        patch.object(schedule.pl, "loop", side_effect=lambda *a: (lambda fn: fn)),
+    ):
+        with patch.object(envs, "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH", False):
+            schedule.flush_to_hbm(
+                jnp.int32(10),
+                MagicMock(),
+                MagicMock(),
+                jnp.int32(0),
+                MagicMock(),
+                cfgs=cfgs,
+            )
+        assert mock_write.call_args.args[3] == 256
+
+        with patch.object(envs, "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH", True):
+            schedule.flush_to_hbm(
+                jnp.int32(10),
+                MagicMock(),
+                MagicMock(),
+                jnp.int32(0),
+                MagicMock(),
+                cfgs=cfgs,
+            )
+            assert int(mock_write.call_args.args[3]) == 2
+            schedule.flush_to_hbm(
+                jnp.int32(0),
+                MagicMock(),
+                MagicMock(),
+                jnp.int32(0),
+                MagicMock(),
+                cfgs=cfgs,
+            )
+            assert int(mock_write.call_args.args[3]) == 1
+            schedule.flush_to_hbm(
+                jnp.int32(256 * 8),
+                MagicMock(),
+                MagicMock(),
+                jnp.int32(0),
+                MagicMock(),
+                cfgs=cfgs,
+            )
+            assert int(mock_write.call_args.args[3]) == 256
