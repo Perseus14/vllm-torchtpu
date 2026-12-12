@@ -187,3 +187,56 @@ def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     g = sampling.gumbel_noise_from_uniform(u)
     assert torch.isfinite(g).all()
     assert float(g[0]) < float(g[1]) < float(g[2])
+
+
+@pytest.mark.parametrize("radix", [1, 2, 3, 4, 5])
+def test_radix_bits_matches_radix1_bit_exact(monkeypatch, radix: int):
+    gen = torch.Generator().manual_seed(1234 + radix)
+    logits = torch.randn((8, 256), dtype=torch.float32, generator=gen) * 3.0
+    logits[0, :32] = 2.0  # cross-lane ties
+    logits[1, :] = logits[1, :].to(torch.bfloat16).to(torch.float32)
+    top_k = torch.tensor([[0], [1], [5], [16], [64], [0], [8], [32]], dtype=torch.int32)
+    top_p = torch.tensor(
+        [[0.5], [1.0], [0.9], [0.95], [0.8], [0.0], [1.0], [0.99]],
+        dtype=torch.float32,
+    )
+
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "1")
+    ref = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", str(radix))
+    out = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    assert torch.equal(out, ref)
+
+
+def test_apply_top_k_top_p_split_flags(monkeypatch):
+    gen = torch.Generator().manual_seed(5678)
+    logits = torch.randn((4, 128), dtype=torch.float32, generator=gen)
+    top_k = torch.tensor([[8], [0], [4], [12]], dtype=torch.int32)
+    top_p = torch.tensor([[1.0], [0.7], [0.9], [0.8]], dtype=torch.float32)
+
+    assert torch.equal(
+        sampling.apply_top_k_top_p(
+            logits, top_k, top_p, apply_topk=False, apply_topp=False
+        ),
+        logits,
+    )
+    only_topk = sampling.apply_top_k_top_p(
+        logits, top_k, top_p, apply_topk=True, apply_topp=False
+    )
+    assert torch.equal(
+        only_topk,
+        sampling.apply_top_k_top_p(logits, top_k, torch.ones_like(top_p)),
+    )
+    only_topp = sampling.apply_top_k_top_p(
+        logits, top_k, top_p, apply_topk=False, apply_topp=True
+    )
+    assert torch.equal(
+        only_topp,
+        sampling.apply_top_k_top_p(logits, torch.zeros_like(top_k), top_p),
+    )
+
+
+def test_radix_bits_validation(monkeypatch):
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "6")
+    with pytest.raises(ValueError, match="TPU_TOPK_TOPP_RADIX_BITS"):
+        sampling._radix_bits()

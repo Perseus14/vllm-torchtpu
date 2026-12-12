@@ -30,6 +30,22 @@ _ONE_F32_BITS = 0x3F800000
 _MAX_F32_BITS = 0x7F7FFFFF
 
 
+def _radix_bits() -> int:
+    """Radix width (bits resolved per reduction pass) for top-k/top-p search.
+
+    Controlled by ``TPU_TOPK_TOPP_RADIX_BITS`` (1..5; default 1 keeps the
+    original 32-step binary search). Higher values fuse multiple masked
+    reductions per HBM pass while staying IEEE-754 float32 bit-exact.
+    """
+    val = envs.TPU_TOPK_TOPP_RADIX_BITS
+    if val not in _VALID_RADIX_BITS:
+        raise ValueError(
+            f"TPU_TOPK_TOPP_RADIX_BITS={val}: expected one of "
+            f"{sorted(_VALID_RADIX_BITS)}."
+        )
+    return val
+
+
 def _radix_schedule(num_bits: int, radix: int) -> list[tuple[int, int]]:
     """Descending ``(shift, width)`` pairs partitioning ``[num_bits-1 .. 0]``."""
     out: list[tuple[int, int]] = []
@@ -87,6 +103,83 @@ def _int32_bsearch(
         midpoint = current_bits | bit
         current_bits = current_bits | torch.where(predicate(midpoint), zero, bit_t)
     return current_bits
+
+
+def _int32_radix_bsearch(
+    batch_shape: Sequence[int],
+    predicate: Callable[[torch.Tensor], torch.Tensor],
+    device: torch.device,
+    radix: int,
+) -> torch.Tensor:
+    """Bit-exact multi-bit radix equivalent of ``_int32_bsearch``.
+
+    Evaluates ``(2^w - 1)`` candidate midpoints per iteration in parallel so
+    XLA can multi-output-fuse all comparisons against a single HBM read of the
+    logits tensor. Uses bitwise OR on cleared low bits to stay overflow-free in
+    signed ``int32``.
+    """
+    if radix == 1:
+        return _int32_bsearch(batch_shape, predicate, device)
+    current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
+    zero = torch.zeros_like(current_bits)
+    sign_bit = torch.full_like(current_bits, -(1 << 31))
+    current_bits = current_bits | torch.where(predicate(current_bits), sign_bit, zero)
+
+    for shift, width in _radix_schedule(31, radix):
+        num_cands = (1 << width) - 1
+        # Evaluate all candidates from the same `current_bits` so XLA sees
+        # independent reductions sharing the identical [batch, vocab] input.
+        ok_flags = [
+            (~predicate(current_bits | (m << shift))).to(torch.int32)
+            for m in range(1, num_cands + 1)
+        ]
+        best_digit = ok_flags[0]
+        for flag in ok_flags[1:]:
+            best_digit = best_digit + flag
+        current_bits = current_bits | (best_digit << shift)
+    return current_bits
+
+
+def _prob_radix_bsearch(
+    probs: torch.Tensor,
+    p: torch.Tensor,
+    zero_val: torch.Tensor,
+    radix: int,
+) -> torch.Tensor:
+    """Bit-exact float32 radix search for ``topp_mask`` over ``[0.0, 1.0]``.
+
+    ``probs`` is a softmax output in ``[0, 1]``, whose IEEE-754 ``int32`` bit
+    patterns lie monotonically in ``[0, 0x3F800000]`` (30 bits, never negative
+    and never NaN/Inf). Resolves ``radix`` bits per pass so XLA reads ``probs``
+    ``ceil(30 / radix)`` times instead of 32.
+    """
+    batch_shape = probs.shape[:-1]
+    device = probs.device
+    current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
+    for shift, width in _radix_schedule(30, radix):
+        max_m = min((1 << width) - 1, _ONE_F32_BITS >> shift)
+        if max_m <= 0:
+            continue
+        ok_flags = []
+        for m in range(1, max_m + 1):
+            cand_bits = current_bits | (m << shift)
+            in_range = cand_bits <= _ONE_F32_BITS
+            safe_bits = cand_bits.clamp(max=_ONE_F32_BITS)
+            threshold = safe_bits.view(torch.float32).unsqueeze(-1)
+            mass = torch.sum(
+                torch.where(probs >= threshold, probs, zero_val),
+                dim=-1,
+            )
+            ok_flags.append((in_range & (mass >= p)).to(torch.int32))
+        best_digit = ok_flags[0]
+        for flag in ok_flags[1:]:
+            best_digit = best_digit + flag
+        current_bits = current_bits | (best_digit << shift)
+    # Match _float32_bsearch on degenerate p <= 0 (where mass >= p for all
+    # finite float32, returning FLT_MAX so probs >= FLT_MAX masks everything).
+    max_f32 = torch.full_like(current_bits, _MAX_F32_BITS)
+    result_bits = torch.where(p <= 0.0, max_f32, current_bits)
+    return result_bits.view(torch.float32)
 
 
 def _monotonic_int32_to_float32_bit_pattern(x: torch.Tensor) -> torch.Tensor:
@@ -177,7 +270,8 @@ def _float32_bsearch(
 
     # We search over bit patterns, which requires bit shifting and ordering of
     # bit patterns. This is natively supported on int32 but not on float32.
-    result = _int32_bsearch(batch_shape, int32_predicate, device)
+    radix = _radix_bits()
+    result = _int32_radix_bsearch(batch_shape, int32_predicate, device, radix)
     return _monotonic_int32_to_float32(result)
 
 
@@ -251,15 +345,20 @@ def topp_mask(
     zero_val = torch.zeros_like(probs)
     replace_tensor = torch.full_like(logits, replace_val)
 
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
-        probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
-            dim=-1,
-        )
-        return probability_mass < p
+    radix = _radix_bits()
+    if radix > 1:
+        threshold = _prob_radix_bsearch(probs, p, zero_val, radix)
+    else:
 
-    threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
+        def predicate(threshold: torch.Tensor) -> torch.Tensor:
+            threshold = threshold.unsqueeze(-1)
+            probability_mass = torch.sum(
+                torch.where(probs >= threshold, probs, zero_val),
+                dim=-1,
+            )
+            return probability_mass < p
+
+        threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
     threshold = threshold.unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 
@@ -269,16 +368,21 @@ def apply_top_k_top_p(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    apply_topk: bool = True,
+    apply_topp: bool = True,
 ) -> torch.Tensor:
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
-    should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
-    masked_logits = torch.where(should_apply_topk, topk_masked, logits)
-
-    should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
-    return torch.where(should_apply_topp, topp_masked, masked_logits)
+    masked_logits = logits
+    if apply_topk:
+        should_apply_topk = (top_k > 0).expand(-1, masked_logits.shape[-1])
+        topk_masked = topk_mask(masked_logits, top_k, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topk, topk_masked, masked_logits)
+    if apply_topp:
+        should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
+        topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topp, topp_masked, masked_logits)
+    return masked_logits
 
 
 def apply_top_k_top_p_candidates(
@@ -393,10 +497,15 @@ def gumbel_noise_from_uniform(u: torch.Tensor) -> torch.Tensor:
 
 
 def _sharded_radix_bits() -> int:
-    """Radix width for vocab-parallel top-k/top-p search (default 4)."""
+    """Radix width for vocab-parallel top-k/top-p search (default >= 4).
+
+    Uses ``TPU_SHARDED_TOPP_RADIX_BITS`` when set; otherwise ``max(_radix_bits(), 4)``
+    so vocab-parallel radix search packs candidate masses into 8 all-reduces
+    (radix=4) or 6 all-reduces (radix=5) instead of 30 single-bit collectives.
+    """
     val = envs.TPU_SHARDED_TOPP_RADIX_BITS
     if val is None:
-        return 4
+        return max(_radix_bits(), 4)
     if val not in _VALID_RADIX_BITS:
         raise ValueError(
             f"TPU_SHARDED_TOPP_RADIX_BITS={val}: expected one of "
@@ -417,30 +526,83 @@ def _default_tp_all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return tensor_model_parallel_all_gather(x, dim=dim)
 
 
+def _sharded_fast_coll() -> bool:
+    """Opt-in DS-4 fast collectives for vocab-parallel top-p/argmax (default off).
+
+    When ``TPU_SHARDED_TOPP_FAST_COLL=1``:
+      1. ``sharded_top_k_top_p_probs`` reuses the global max already gathered by
+         ``sharded_argmax_with_ids`` inside ``sharded_softmax`` when
+         ``apply_topk=False``.
+      2. When a runtime ``rank_mask`` (``bool[1, tp_size, 1]``) is supplied,
+         ``sharded_argmax_with_ids`` exchanges ``(max_f32, global_id_f32)`` via
+         masked ``all_reduce_sum`` instead of ``all_gather``.
+    """
+    return bool(envs.TPU_SHARDED_TOPP_FAST_COLL)
+
+
+def _sharded_argmax_and_max(
+    local_scores: torch.Tensor,
+    vocab_start: torch.Tensor,
+    tp_size: int,
+    *,
+    fast_coll: bool | None = None,
+    rank_mask: torch.Tensor | None = None,
+    all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact vocab-parallel argmax (lowest global ID on ties) + global max."""
+    ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
+    ag = _default_tp_all_gather if all_gather is None else all_gather
+    use_fast = _sharded_fast_coll() if fast_coll is None else bool(fast_coll)
+    scores_f32 = local_scores.to(torch.float32)
+    shard_max, shard_rel = torch.max(scores_f32, dim=-1, keepdim=True)
+    shard_gid = shard_rel.to(torch.int32) + vocab_start.to(torch.int32)
+    if use_fast and rank_mask is not None:
+        pair_f32 = torch.cat([shard_max, shard_gid.to(torch.float32)], dim=-1)
+        zero = torch.zeros((), dtype=torch.float32, device=pair_f32.device)
+        local_buf = torch.where(rank_mask, pair_f32.unsqueeze(1), zero)
+        gathered = ar(local_buf)
+        all_max = gathered[..., 0]
+        all_gid = gathered[..., 1].to(torch.int32)
+    else:
+        pair = torch.cat([shard_max.view(torch.int32), shard_gid], dim=-1)
+        gathered = ag(pair, -1).view(pair.shape[0], tp_size, 2)
+        all_max = gathered[..., 0].view(torch.float32)
+        all_gid = gathered[..., 1]
+    best_rank = torch.argmax(all_max, dim=-1, keepdim=True)
+    best_gid = torch.gather(all_gid, -1, best_rank).squeeze(-1)
+    global_max = torch.gather(all_max, -1, best_rank)
+    return best_gid, global_max
+
+
 def sharded_argmax_with_ids(
     local_scores: torch.Tensor,
     vocab_start: torch.Tensor,
     tp_size: int,
     *,
+    fast_coll: bool | None = None,
+    rank_mask: torch.Tensor | None = None,
+    all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Exact vocab-parallel argmax with lowest-global-ID tie breaking.
 
-    Exchanges one ``int32[B, 2]`` ``(max_f32_bits, global_id)`` pair per rank
-    via ``all_gather``. Because shards are ordered by ascending
+    Exchanges one ``(max, global_id)`` pair per rank via ``all_gather`` (or
+    masked ``all_reduce_sum`` when ``TPU_SHARDED_TOPP_FAST_COLL=1`` and a
+    runtime ``rank_mask`` is supplied). Because shards are ordered by ascending
     ``vocab_start``, ``torch.argmax(all_max, dim=-1)`` breaks cross-shard ties
     identically to full-vocab ``torch.argmax``.
     """
-    ag = _default_tp_all_gather if all_gather is None else all_gather
-    scores_f32 = local_scores.to(torch.float32)
-    shard_max, shard_rel = torch.max(scores_f32, dim=-1, keepdim=True)
-    shard_gid = shard_rel.to(torch.int32) + vocab_start.to(torch.int32)
-    pair = torch.cat([shard_max.view(torch.int32), shard_gid], dim=-1)
-    gathered = ag(pair, -1).view(pair.shape[0], tp_size, 2)
-    all_max = gathered[..., 0].view(torch.float32)
-    all_gid = gathered[..., 1]
-    best_rank = torch.argmax(all_max, dim=-1, keepdim=True)
-    return torch.gather(all_gid, -1, best_rank).squeeze(-1)
+    best_gid, _ = _sharded_argmax_and_max(
+        local_scores,
+        vocab_start,
+        tp_size,
+        fast_coll=fast_coll,
+        rank_mask=rank_mask,
+        all_reduce_sum=all_reduce_sum,
+        all_gather=all_gather,
+    )
+    return best_gid
 
 
 def sharded_softmax(
@@ -448,18 +610,23 @@ def sharded_softmax(
     *,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+    precomputed_global_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact vocab-parallel softmax over ``f32[B, V_shard]`` logits.
 
-    Uses ``all_gather`` on ``f32[B, 1]`` shard maxima and one
-    ``all_reduce_sum`` on ``f32[B, 1]`` shard normalizers. Padding columns
-    marked ``-inf`` receive exact ``0.0`` probability.
+    Uses ``all_gather`` on ``f32[B, 1]`` shard maxima (or reuses
+    ``precomputed_global_max`` when provided) and one ``all_reduce_sum`` on
+    ``f32[B, 1]`` shard normalizers. Padding columns marked ``-inf`` receive
+    exact ``0.0`` probability.
     """
     ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
     ag = _default_tp_all_gather if all_gather is None else all_gather
-    local_max = local_logits_f32.max(dim=-1, keepdim=True).values
-    all_max = ag(local_max, -1)
-    global_max = all_max.max(dim=-1, keepdim=True).values
+    if precomputed_global_max is not None:
+        global_max = precomputed_global_max
+    else:
+        local_max = local_logits_f32.max(dim=-1, keepdim=True).values
+        all_max = ag(local_max, -1)
+        global_max = all_max.max(dim=-1, keepdim=True).values
     safe_gmax = torch.where(
         torch.isfinite(global_max), global_max, torch.zeros_like(global_max)
     )
@@ -595,6 +762,8 @@ def sharded_top_k_top_p_probs(
     apply_topk: bool = True,
     apply_topp: bool = True,
     radix: int | None = None,
+    rank_mask: torch.Tensor | None = None,
+    fast_coll: bool | None = None,
     all_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
     all_gather: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -609,18 +778,27 @@ def sharded_top_k_top_p_probs(
       vocab_start: ``int32`` device scalar holding this rank's starting global
         vocab ID (rank-invariant XLA input).
       tp_size: Tensor-parallel world size.
+      rank_mask: Optional runtime ``bool[1, tp_size, 1]`` mask for this rank
+        enabling masked ``all_reduce_sum`` argmax when ``fast_coll`` is on.
+      fast_coll: Override ``TPU_SHARDED_TOPP_FAST_COLL`` (default env flag).
 
     Returns:
       ``(local_target_probs [B, V_shard] float32, greedy_ids [B] int32)``.
     """
     ar = _default_tp_all_reduce_sum if all_reduce_sum is None else all_reduce_sum
     ag = _default_tp_all_gather if all_gather is None else all_gather
-    greedy_ids = sharded_argmax_with_ids(
-        local_logits, vocab_start, tp_size, all_gather=ag
+    use_fast = _sharded_fast_coll() if fast_coll is None else bool(fast_coll)
+    greedy_ids, global_max_raw = _sharded_argmax_and_max(
+        local_logits,
+        vocab_start,
+        tp_size,
+        fast_coll=use_fast,
+        rank_mask=rank_mask,
+        all_reduce_sum=ar,
+        all_gather=ag,
     )
-    scaled_logits = local_logits.to(torch.float32) / (
-        temperatures.to(torch.float32) + temperature_eps
-    )
+    denom = temperatures.to(torch.float32) + temperature_eps
+    scaled_logits = local_logits.to(torch.float32) / denom
     is_pad = torch.isneginf(scaled_logits)
     masked_logits = scaled_logits
     if apply_topk:
@@ -634,7 +812,15 @@ def sharded_top_k_top_p_probs(
         )
         masked_logits = torch.where(should_apply_topk, topk_masked, masked_logits)
         masked_logits = torch.where(is_pad, scaled_logits, masked_logits)
-    local_probs = sharded_softmax(masked_logits, all_reduce_sum=ar, all_gather=ag)
+    precomputed_gmax = (
+        (global_max_raw / denom) if (use_fast and not apply_topk) else None
+    )
+    local_probs = sharded_softmax(
+        masked_logits,
+        all_reduce_sum=ar,
+        all_gather=ag,
+        precomputed_global_max=precomputed_gmax,
+    )
     if apply_topp:
         p = top_p.squeeze(-1).to(torch.float32)
         zero_val = torch.zeros_like(local_probs)

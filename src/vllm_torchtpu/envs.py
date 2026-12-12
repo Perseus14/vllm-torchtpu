@@ -248,6 +248,10 @@ if TYPE_CHECKING:
     TPU_BATCHED_RPA_SKIP_EMPTY_INIT: bool = False
     TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH: bool = False
     VLLM_TPU_ERGO_DECODE_SP: bool = False
+    TPU_SHARDED_SPEC_VERIFY: bool = False
+    TPU_SHARDED_TOPP_RADIX_BITS: int | None = None
+    TPU_TOPK_TOPP_RADIX_BITS: int = 1
+    TPU_SHARDED_TOPP_FAST_COLL: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1450,6 +1454,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SHARDED_SPEC_VERIFY": env_bool("TPU_SHARDED_SPEC_VERIFY", default=False),
     # Radix width (1..5, default 4) for vocab-parallel top-k/top-p radix search.
     "TPU_SHARDED_TOPP_RADIX_BITS": env_optional_int("TPU_SHARDED_TOPP_RADIX_BITS"),
+    # Radix width (1..5, default 1) for dense top-k/top-p binary search passes.
+    "TPU_TOPK_TOPP_RADIX_BITS": env_int("TPU_TOPK_TOPP_RADIX_BITS", 1),
+    # Opt-in DS-4 fast collectives for vocab-parallel argmax and softmax when
+    # TPU_SHARDED_SPEC_VERIFY=1.
+    "TPU_SHARDED_TOPP_FAST_COLL": env_bool("TPU_SHARDED_TOPP_FAST_COLL", default=False),
     # Use All-to-All dispatch/combine over the EP mesh in ErgoMoE instead of
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(

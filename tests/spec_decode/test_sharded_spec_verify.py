@@ -79,7 +79,10 @@ def test_stateless_uniform_open_offset_matches_full_vocab_slices():
 
 def test_sharded_radix_bits_validation(monkeypatch):
     monkeypatch.delenv("TPU_SHARDED_TOPP_RADIX_BITS", raising=False)
+    monkeypatch.delenv("TPU_TOPK_TOPP_RADIX_BITS", raising=False)
     assert _sharded_radix_bits() == 4
+    monkeypatch.setenv("TPU_TOPK_TOPP_RADIX_BITS", "5")
+    assert _sharded_radix_bits() == 5
     monkeypatch.setenv("TPU_SHARDED_TOPP_RADIX_BITS", "5")
     assert _sharded_radix_bits() == 5
     monkeypatch.setenv("TPU_SHARDED_TOPP_RADIX_BITS", "6")
@@ -89,8 +92,9 @@ def test_sharded_radix_bits_validation(monkeypatch):
 
 @pytest.mark.parametrize("tp_size", [4, 8])
 @pytest.mark.parametrize("radix", [4, 5])
+@pytest.mark.parametrize("fast_coll", [False, True])
 def test_sharded_top_k_top_p_probs_bit_exact_with_ties_and_padding(
-    tp_size: int, radix: int
+    tp_size: int, radix: int, fast_coll: bool
 ):
     """Vocab-parallel sharded_top_k_top_p_probs matches apply_top_k_top_p +
     softmax across heavy cross-shard ties, mixed top-k/top-p, and -inf tails."""
@@ -142,6 +146,8 @@ def test_sharded_top_k_top_p_probs_bit_exact_with_ties_and_padding(
             start = rank * v_shard
             local_logits = logits_pad[:, start : start + v_shard]
             vocab_start = torch.tensor(start, dtype=torch.int32)
+            rank_mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+            rank_mask[0, rank, 0] = True
             lp, gi = sharded_top_k_top_p_probs(
                 local_logits,
                 temps,
@@ -153,6 +159,8 @@ def test_sharded_top_k_top_p_probs_bit_exact_with_ties_and_padding(
                 apply_topk=True,
                 apply_topp=True,
                 radix=radix,
+                rank_mask=rank_mask if fast_coll else None,
+                fast_coll=fast_coll,
                 all_reduce_sum=ar_sum,
                 all_gather=ag,
             )
@@ -177,6 +185,78 @@ def test_sharded_top_k_top_p_probs_bit_exact_with_ties_and_padding(
         assert torch.equal(rg, ref_greedy)
     max_diff = (full_sharded_probs[:, :v_org] - ref_probs).abs().max().item()
     assert max_diff < 1e-5, f"max_diff={max_diff}"
+
+
+def test_sharded_fast_coll_reuses_global_max_and_handles_inf_shard():
+    """DS-4 fast_coll=True + apply_topk=False produces 0-ULP identical outputs to
+    fast_coll=False even when a full trailing shard is -inf padding."""
+    tp_size = 4
+    v_shard = 32
+    v_org = 90  # leaves rank 3 (96..127) entirely -inf padding
+    v_padded = tp_size * v_shard
+    rows = 8
+    g = torch.Generator().manual_seed(4242)
+    logits_pad = torch.full((rows, v_padded), float("-inf"), dtype=torch.float32)
+    logits_pad[:, :v_org] = torch.randn((rows, v_org), dtype=torch.float32, generator=g)
+    logits_pad[0, ::v_shard] = 3.5  # tie across valid shards
+    temps = torch.tensor(
+        [[0.0], [0.6], [1.0], [1.3], [0.8], [1.0], [0.5], [1.1]], dtype=torch.float32
+    )
+    top_k = torch.zeros((rows, 1), dtype=torch.int32)
+    top_p = torch.tensor(
+        [[1.0], [0.9], [0.5], [0.95], [1.0], [0.8], [0.3], [0.99]],
+        dtype=torch.float32,
+    )
+
+    def _run_mode(fast: bool):
+        barrier, make_ops = _make_simulated_tp_collectives(tp_size)
+        probs_out: list[torch.Tensor | None] = [None] * tp_size
+        greedy_out: list[torch.Tensor | None] = [None] * tp_size
+        errs: list[BaseException] = []
+
+        def _worker(rank: int):
+            try:
+                ar_sum, ag = make_ops(rank)
+                start = rank * v_shard
+                mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+                mask[0, rank, 0] = True
+                lp, gi = sharded_top_k_top_p_probs(
+                    logits_pad[:, start : start + v_shard],
+                    temps,
+                    top_k,
+                    top_p,
+                    torch.tensor(start, dtype=torch.int32),
+                    tp_size,
+                    apply_topk=False,
+                    apply_topp=True,
+                    radix=4,
+                    rank_mask=mask,
+                    fast_coll=fast,
+                    all_reduce_sum=ar_sum,
+                    all_gather=ag,
+                )
+                probs_out[rank] = lp
+                greedy_out[rank] = gi
+            except BaseException as exc:
+                errs.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert not errs, errs
+        return (
+            torch.cat([p for p in probs_out if p is not None], dim=-1),
+            greedy_out[0],
+        )
+
+    p_ref, g_ref = _run_mode(False)
+    p_fast, g_fast = _run_mode(True)
+    assert g_ref is not None and g_fast is not None
+    assert torch.equal(g_fast, g_ref)
+    assert torch.equal(p_fast, p_ref)
 
 
 @pytest.mark.parametrize("tp_size", [4, 8])

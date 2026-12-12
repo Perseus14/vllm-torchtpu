@@ -202,6 +202,12 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 ## 7. Sampling & Logits
 
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_TOPK_TOPP_RADIX_BITS` | `1` | Radix width (`1..5`) resolved per reduction pass in dense top-k/top-p search. Higher values trade more parallel per-pass comparisons for fewer full-vocab passes while staying bit-exact. |
+| `TPU_SHARDED_TOPP_RADIX_BITS` | unset (`>= 4`) | Radix width (`1..5`) for vocab-parallel top-k/top-p radix search (defaults to `max(TPU_TOPK_TOPP_RADIX_BITS, 4)`). |
+| `TPU_SHARDED_TOPP_FAST_COLL` | `False` | Opt-in DS-4 fast collectives for `TPU_SHARDED_SPEC_VERIFY`: reuses global max from sharded argmax in `sharded_softmax` when `apply_topk=False` and exchanges `(max_f32, global_id_f32)` via masked `all_reduce_sum`. |
+
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects
