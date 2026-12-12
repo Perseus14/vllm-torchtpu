@@ -252,6 +252,10 @@ if TYPE_CHECKING:
     TPU_SHARDED_TOPP_RADIX_BITS: int | None = None
     TPU_TOPK_TOPP_RADIX_BITS: int = 1
     TPU_SHARDED_TOPP_FAST_COLL: bool = False
+    TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS: bool = False
+    TPU_BLOCK_REJECTION_SAMPLE: bool = False
+    TPU_REJECTION_STATELESS_RECOVER_U: bool = False
+    TPU_TOPK_TOPP_SPLIT_MASK: bool = False
     VLLM_TPU_ERGO_MEGAKERNEL: bool = False
 
 
@@ -1459,6 +1463,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in DS-4 fast collectives for vocab-parallel argmax and softmax when
     # TPU_SHARDED_SPEC_VERIFY=1.
     "TPU_SHARDED_TOPP_FAST_COLL": env_bool("TPU_SHARDED_TOPP_FAST_COLL", default=False),
+    # Opt-in DS-1 single-graph fused bonus + target sharded speculative verify.
+    "TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS": env_bool(
+        "TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS", default=False
+    ),
+    # Opt-in exact joint block verification (Sun et al., ICLR 2025, Alg. 2)
+    # when probabilistic draft_probs are supplied to RejectionSampler.
+    "TPU_BLOCK_REJECTION_SAMPLE": env_bool("TPU_BLOCK_REJECTION_SAMPLE", default=False),
+    # Opt-in 1-col stateless hash expansion for recover_u on the dense
+    # RejectionSampler path (replaces full-vocab torch.rand_like HBM allocation).
+    "TPU_REJECTION_STATELESS_RECOVER_U": env_bool(
+        "TPU_REJECTION_STATELESS_RECOVER_U", default=False
+    ),
+    # Opt-in separate apply_topk / apply_topp sampler graph variants so batches
+    # with only top_p < 1 skip topk_mask cleanly.
+    "TPU_TOPK_TOPP_SPLIT_MASK": env_bool("TPU_TOPK_TOPP_SPLIT_MASK", default=False),
     # Use All-to-All dispatch/combine over the EP mesh in ErgoMoE instead of
     # DP all_gather + DP reduce_scatter + routed TP all_reduce.
     "VLLM_TPU_ERGO_EP_ALL_TO_ALL": env_bool(

@@ -20,7 +20,9 @@ import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
     _random_rejection_sample_with_segment,
+    _sharded_fused_verify_and_bonus_impl,
     _sharded_random_rejection_sample_with_segment_impl,
     _stateless_uniform_open,
     _stateless_uniform_open_offset,
@@ -505,3 +507,313 @@ def test_sharded_spec_verify_step_eligibility_and_head_owner(monkeypatch):
     runner.input_batch.all_greedy = False
     runner.requests["r0"].sampling_params = SimpleNamespace(structured_outputs=object())
     assert runner._sharded_spec_verify_step_eligible() is False
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+@pytest.mark.parametrize("draft_mode", ["none", "fp32", "bf16"])
+@pytest.mark.parametrize("block_verify", [False, True])
+@pytest.mark.parametrize("fast_coll", [False, True])
+def test_sharded_fused_verify_and_bonus_bit_exact_parity(
+    tp_size: int, draft_mode: str, block_verify: bool, fast_coll: bool
+):
+    """DS-1 single-graph _sharded_fused_verify_and_bonus_impl matches unfused
+    sharded bonus + rejection (and dense full-vocab reference) 0-ULP identically."""
+    if block_verify and draft_mode == "none":
+        pytest.skip("block_verify requires draft_probs")
+    g = torch.Generator().manual_seed(8812 + tp_size + int(block_verify))
+    v_full = 256
+    v_shard = v_full // tp_size
+    batch_size = 8
+    max_k = 4
+    total_tokens = 24
+    raw_rows = total_tokens + batch_size
+
+    num_draft = torch.tensor([4, 3, 2, 0, 4, 3, 1, 2], dtype=torch.int32)
+    seg_list: list[int] = []
+    grp_list: list[int] = []
+    for req_idx, n in enumerate(num_draft.tolist()):
+        seg_list.extend([req_idx] * n)
+        grp_list.extend(range(n))
+    pad_n = total_tokens - len(seg_list)
+    seg_list.extend([-1] * pad_n)
+    grp_list.extend([0] * pad_n)
+
+    segment_ids = torch.tensor(seg_list, dtype=torch.int64)
+    group_indices = torch.tensor(grp_list, dtype=torch.int32)
+    draft_token_ids = torch.randint(
+        0, v_full, (total_tokens,), dtype=torch.int32, generator=g
+    )
+    draft_token_ids[len(seg_list) - pad_n :] = -1
+    draft_token_ids[1] = -1
+
+    # Shuffle bonus & target rows inside a shared logits buffer [T + B, V_full].
+    perm = torch.randperm(raw_rows, generator=g)
+    raw_logits = torch.randn((raw_rows, v_full), dtype=torch.float32, generator=g) * 2.0
+    target_logits_indices = perm[:total_tokens].to(torch.int32)
+    bonus_logits_indices = perm[total_tokens:].to(torch.int32)
+    target_logits = torch.index_select(raw_logits, 0, target_logits_indices)
+    bonus_logits = torch.index_select(raw_logits, 0, bonus_logits_indices)
+
+    req_temps = torch.tensor([[0.0], [1.0], [1.0], [0.8], [1.0], [1.2], [1.0], [1.0]])
+    req_top_k = torch.tensor(
+        [[0], [0], [16], [0], [0], [8], [0], [0]], dtype=torch.int32
+    )
+    req_top_p = torch.tensor(
+        [[1.0], [0.99], [0.9], [0.99], [0.99], [0.95], [1.0], [0.5]]
+    )
+    safe_seg = segment_ids.clamp(0, batch_size - 1)
+    tok_temps = req_temps[safe_seg]
+    tok_top_k = req_top_k[safe_seg]
+    tok_top_p = req_top_p[safe_seg]
+
+    accept_u = torch.rand((total_tokens,), dtype=torch.float32, generator=g)
+    recover_u_seed = torch.rand((total_tokens, 1), dtype=torch.float32, generator=g)
+    bonus_u_seed = torch.rand((batch_size, 1), dtype=torch.float32, generator=g)
+    verify_u = torch.cat([accept_u, recover_u_seed[:, 0], bonus_u_seed[:, 0]])
+
+    if draft_mode == "none":
+        draft_probs_full = None
+    else:
+        raw_q = torch.softmax(
+            target_logits + 0.5 * torch.randn_like(target_logits), dim=-1
+        )
+        draft_probs_full = raw_q.to(torch.bfloat16) if draft_mode == "bf16" else raw_q
+
+    # Full-vocab dense reference (including stateless 1-col recover_u and block_verify).
+    b_greedy = torch.argmax(bonus_logits, dim=-1).to(torch.int32)
+    b_scaled = bonus_logits / (req_temps + 1e-9)
+    b_masked = apply_top_k_top_p(b_scaled, req_top_k, req_top_p)
+    b_probs = torch.softmax(b_masked, dim=-1)
+    b_exp = -torch.log(_stateless_uniform_open(bonus_u_seed, v_full))
+    b_sampled = torch.argmax(
+        b_probs / (b_exp + torch.finfo(torch.float32).tiny), dim=-1
+    ).to(torch.int32)
+    ref_bonus = torch.where(req_temps.squeeze(-1) == 0, b_greedy, b_sampled)
+
+    ref_fn: Any = getattr(
+        _random_rejection_sample_with_segment,
+        "__wrapped__",
+        _random_rejection_sample_with_segment,
+    )
+    ref_dense = ref_fn(
+        draft_token_ids,
+        target_logits,
+        num_draft,
+        ref_bonus,
+        segment_ids,
+        group_indices,
+        max_k,
+        tok_temps,
+        tok_top_k,
+        tok_top_p,
+        accept_u,
+        recover_u_seed,  # 1-col stateless seed expansion on dense path too!
+        None,
+        False,
+        0,
+        True,
+        draft_probs_full,
+        True,
+        True,
+        block_verify,
+    )
+
+    barrier, make_ops = _make_simulated_tp_collectives(tp_size)
+    fused_out: list[torch.Tensor | None] = [None] * tp_size
+    unfused_out: list[torch.Tensor | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _run(rank: int):
+        try:
+            ar_sum, ag = make_ops(rank)
+            start = rank * v_shard
+            vs = torch.tensor(start, dtype=torch.int32)
+            rank_mask = torch.zeros((1, tp_size, 1), dtype=torch.bool)
+            rank_mask[0, rank, 0] = True
+            rm = rank_mask if fast_coll else None
+            lr = raw_logits[:, start : start + v_shard]
+            lb = bonus_logits[:, start : start + v_shard]
+            lt = target_logits[:, start : start + v_shard]
+            lq = (
+                None
+                if draft_probs_full is None
+                else draft_probs_full[:, start : start + v_shard]
+            )
+            fused_out[rank] = _sharded_fused_verify_and_bonus_impl(
+                lr,
+                bonus_logits_indices,
+                target_logits_indices,
+                draft_token_ids,
+                num_draft,
+                segment_ids,
+                group_indices,
+                max_k,
+                req_temps,
+                req_top_k,
+                req_top_p,
+                verify_u,
+                vs,
+                tp_size,
+                apply_topk_topp=True,
+                local_draft_probs=lq,
+                apply_topk=True,
+                apply_topp=True,
+                block_verify=block_verify,
+                radix=4,
+                rank_mask=rm,
+                fast_coll=fast_coll,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+            bon = sharded_sample_bonus_tokens_impl(
+                lb,
+                req_temps,
+                req_top_k,
+                req_top_p,
+                bonus_u_seed,
+                vs,
+                tp_size,
+                apply_topk=True,
+                apply_topp=True,
+                radix=4,
+                rank_mask=rm,
+                fast_coll=fast_coll,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+            unfused_out[rank] = _sharded_random_rejection_sample_with_segment_impl(
+                draft_token_ids,
+                lt,
+                num_draft,
+                bon,
+                segment_ids,
+                group_indices,
+                max_k,
+                tok_temps,
+                tok_top_k,
+                tok_top_p,
+                accept_u,
+                recover_u_seed,
+                vs,
+                tp_size,
+                None,
+                False,
+                True,
+                lq,
+                True,
+                True,
+                block_verify,
+                radix=4,
+                rank_mask=rm,
+                fast_coll=fast_coll,
+                all_reduce_sum=ar_sum,
+                all_gather=ag,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=_run, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+
+    for r in range(tp_size):
+        fo = fused_out[r]
+        uo = unfused_out[r]
+        assert fo is not None and uo is not None
+        assert torch.equal(fo, uo), f"fused != unfused rank={r}"
+        assert torch.equal(fo, ref_dense), f"fused != dense ref rank={r}"
+
+
+def test_block_verify_rescues_early_token_and_stateless_recover_u(monkeypatch):
+    """Exact block verification rescues an earlier low-ratio token when a later
+    position has p/q > 1 (while standard per-token verification rejects)."""
+    monkeypatch.setenv("TPU_BLOCK_REJECTION_SAMPLE", "1")
+    monkeypatch.setenv("TPU_REJECTION_STATELESS_RECOVER_U", "1")
+    sampler = RejectionSampler()
+    assert sampler.block_verify_mode is True
+    assert sampler.stateless_recover_u is True
+
+    # 2 draft tokens for req 0:
+    # token 0: p=0.25, q=0.50 -> r_0 = 0.5 -> c_1 = 0.5
+    # token 1: p=0.80, q=0.20 -> r_1 = 4.0 -> c_2 = min(1.0, 0.5 * 4.0) = 1.0
+    # Standard token-by-token with u=[0.8, 0.1] rejects at 0 (0.8*0.5 >= 0.25).
+    # Block verification accepts both (u_1=0.1 < c_2=1.0 -> accept count = 2)!
+    ref_fn: Any = getattr(
+        _random_rejection_sample_with_segment,
+        "__wrapped__",
+        _random_rejection_sample_with_segment,
+    )
+    target_probs = torch.tensor(
+        [[0.25, 0.75, 0.0, 0.0], [0.0, 0.80, 0.20, 0.0]], dtype=torch.float32
+    )
+    target_logits = torch.log(target_probs.clamp(min=1e-30))
+    draft_probs = torch.tensor(
+        [[0.50, 0.50, 0.0, 0.0], [0.0, 0.20, 0.80, 0.0]], dtype=torch.float32
+    )
+    common = dict(
+        draft_token_ids=torch.tensor([0, 1], dtype=torch.int32),
+        target_logits=target_logits,
+        num_draft_tokens=torch.tensor([2], dtype=torch.int32),
+        bonus_token_ids=torch.tensor([3], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 0], dtype=torch.int64),
+        group_indices=torch.tensor([0, 1], dtype=torch.int32),
+        max_draft_tokens=2,
+        temperatures=torch.ones((2, 1), dtype=torch.float32),
+        top_k=torch.zeros((2, 1), dtype=torch.int32),
+        top_p=torch.ones((2, 1), dtype=torch.float32),
+        accept_u=torch.tensor([0.8, 0.1], dtype=torch.float32),
+        recover_u=torch.tensor([[0.4], [0.6]], dtype=torch.float32),
+        synthetic_conditional_rates=None,
+        synthetic_mode=False,
+        topk_candidates=0,
+        apply_topk_topp=False,
+        draft_probs=draft_probs,
+        apply_topk=False,
+        apply_topp=False,
+    )
+    std_out = ref_fn(**common, block_verify=False)
+    blk_out = ref_fn(**common, block_verify=True)
+    assert std_out[0, 0].item() != 0  # rejected at pos 0
+    assert blk_out.tolist() == [[0, 1, 3]]  # rescued pos 0 and appended bonus 3
+
+    # Verify 1-col stateless recover_u matches pre-expanded _stateless_uniform_open.
+    expanded_u = _stateless_uniform_open(common["recover_u"], target_logits.shape[-1])
+    common_expanded = dict(common, recover_u=expanded_u)
+    assert torch.equal(blk_out, ref_fn(**common_expanded, block_verify=True))
+
+
+def test_runner_split_mask_and_fused_bonus_flags(monkeypatch):
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner: Any = TPUModelRunner.__new__(TPUModelRunner)
+    runner.input_batch = SimpleNamespace(no_top_k=True, no_top_p=False)
+    runner._sharded_spec_rank_mask = None
+
+    monkeypatch.setenv("TPU_TOPK_TOPP_SPLIT_MASK", "0")
+    assert runner._sampler_apply_topk_topp_flags() == (True, True)
+
+    monkeypatch.setenv("TPU_TOPK_TOPP_SPLIT_MASK", "1")
+    assert runner._sampler_apply_topk_topp_flags() == (False, True)
+
+    runner.input_batch = SimpleNamespace(no_top_k=True, no_top_p=True)
+    assert runner._sampler_apply_topk_topp_flags() == (False, False)
+
+    monkeypatch.setenv("TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS", "0")
+    assert runner._sharded_spec_verify_fused_bonus_enabled() is False
+    monkeypatch.setenv("TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS", "1")
+    assert runner._sharded_spec_verify_fused_bonus_enabled() is True
+
+    monkeypatch.setenv("TPU_SHARDED_TOPP_FAST_COLL", "0")
+    assert runner._sharded_spec_rank_mask_tensor(4, torch.device("cpu")) is None
+    monkeypatch.setenv("TPU_SHARDED_TOPP_FAST_COLL", "1")
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_tensor_model_parallel_rank",
+        lambda: 2,
+    )
+    mask = runner._sharded_spec_rank_mask_tensor(4, torch.device("cpu"))
+    assert mask is not None and mask.shape == (1, 4, 1) and mask.dtype == torch.bool
+    assert mask.squeeze().tolist() == [False, False, True, False]

@@ -207,6 +207,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_TOPK_TOPP_RADIX_BITS` | `1` | Radix width (`1..5`) resolved per reduction pass in dense top-k/top-p search. Higher values trade more parallel per-pass comparisons for fewer full-vocab passes while staying bit-exact. |
 | `TPU_SHARDED_TOPP_RADIX_BITS` | unset (`>= 4`) | Radix width (`1..5`) for vocab-parallel top-k/top-p radix search (defaults to `max(TPU_TOPK_TOPP_RADIX_BITS, 4)`). |
 | `TPU_SHARDED_TOPP_FAST_COLL` | `False` | Opt-in DS-4 fast collectives for `TPU_SHARDED_SPEC_VERIFY`: reuses global max from sharded argmax in `sharded_softmax` when `apply_topk=False` and exchanges `(max_f32, global_id_f32)` via masked `all_reduce_sum`. |
+| `TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS` | `False` | Opt-in DS-1 single-graph fused bonus + target sharded speculative verification (`sharded_fused_verify_and_bonus`). |
+| `TPU_BLOCK_REJECTION_SAMPLE` | `False` | Opt-in exact joint block verification (Sun et al., ICLR 2025) when probabilistic `draft_probs` are available on rejection verification. |
+| `TPU_REJECTION_STATELESS_RECOVER_U` | `False` | Opt-in stateless per-row `[T, 1]` hash expansion for `recover_u` in dense `RejectionSampler`, eliminating full-vocab `torch.rand_like`. |
+| `TPU_TOPK_TOPP_SPLIT_MASK` | `False` | Opt-in separate `apply_topk` and `apply_topp` compiled sampler variants so pure top-p batches skip `topk_mask`. |
 
 ### Vocab-parallel sampling
 
