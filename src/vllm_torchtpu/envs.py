@@ -225,6 +225,9 @@ if TYPE_CHECKING:
     TPU_DSPARK_BF16_EMBED_AR: bool = False
     TPU_DSPARK_SHARDED_MARKOV: bool = True
     TPU_DSPARK_MARKOV_COLLECTIVE: str = "all_gather"
+    TPU_DSPARK_SHARDED_PROB: bool = False
+    TPU_DSPARK_SHARDED_PROB_GUMBEL: bool = False
+    TPU_DSPARK_DRAFT_PROBS_DTYPE: str = "bfloat16"
     VLLM_TPU_ERGO_EP_ALL_TO_ALL: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE: bool = False
     VLLM_TPU_ERGO_EP_DP_INTERLEAVE_MIN_T_SHARD: int = 32
@@ -1468,6 +1471,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DSPARK_MARKOV_COLLECTIVE",
         "all_gather",
         ["all_gather", "all_reduce_max", "all_reduce_sum"],
+        case_sensitive=False,
+    ),
+    # Opt-in vocab-parallel probabilistic Markov drafting (keeps markov_w2,
+    # softmax, and categorical sampling sharded across draft TP ranks).
+    "TPU_DSPARK_SHARDED_PROB": env_bool("TPU_DSPARK_SHARDED_PROB", default=False),
+    # Opt-in 1-collective stateless Gumbel-Max + online softmax for sharded
+    # probabilistic Markov drafting (requires TPU_DSPARK_SHARDED_PROB=1).
+    "TPU_DSPARK_SHARDED_PROB_GUMBEL": env_bool(
+        "TPU_DSPARK_SHARDED_PROB_GUMBEL", default=False
+    ),
+    # Storage dtype for DSpark probabilistic draft_probs buffers
+    # (bfloat16/bf16 or float32/fp32).
+    "TPU_DSPARK_DRAFT_PROBS_DTYPE": env_with_choices(
+        "TPU_DSPARK_DRAFT_PROBS_DTYPE",
+        "bfloat16",
+        ["bfloat16", "bf16", "float32", "fp32"],
         case_sensitive=False,
     ),
     # Opt-in exact vocab-parallel speculative verification eliminating [T, V_full]

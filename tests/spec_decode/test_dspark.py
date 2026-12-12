@@ -104,7 +104,7 @@ def test_bonus_anchor_keeps_dflash_layout():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("draft_sample_method", "probabilistic"),
+        ("draft_sample_method", "topk"),
         ("dspark_draft_topk", 8),
     ],
 )
@@ -875,6 +875,7 @@ def test_sharded_markov_uniform_rank_disable_on_overflow_or_tail_padding(monkeyp
         for r in range(tp_size):
             p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
             p._draft_replicated = False
+            p._dp_lockstep_sharded = lambda: False
             p.draft_model = _ToyFullDraft(
                 hidden_size=16,
                 vocab_size=vocab_size,
@@ -920,3 +921,363 @@ def test_dspark_fused_ctx_and_draft_dispatches_markov_impl(monkeypatch):
     )
     assert seen == ["ctx_kv", "dspark_markov"]
     assert toks.tolist() == [[9, 9, 9, 9]]
+
+
+def test_probabilistic_dense_dspark_distribution_and_fallback(monkeypatch):
+    """Probabilistic dense DSpark computes exact softmax / one-hot draft_probs,
+    supports d2t remap, and falls back cleanly on all-greedy steps."""
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    monkeypatch.setenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", "float32")
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=3,
+        draft_sample_method="probabilistic",
+    )
+    assert p.probabilistic_drafting is True
+    assert p._draft_probs_dtype == torch.float32
+
+    # Reduced draft vocab=4 mapped into target vocab=10 via d2t offsets.
+    # For row 0 (temp=0.0 greedy), draft_probs is exact one-hot at argmax.
+    # For row 1 (temp=0.8 sampled), draft_probs sums to 1.0 over active d2t cols.
+    logits_3d = torch.tensor(
+        [
+            [[2.0, 0.5, -1.0, 0.0]] * 3,
+            [[0.5, 1.5, -0.5, 0.2]] * 3,
+        ],
+        dtype=torch.float32,
+    )
+    d2t = torch.tensor([1, 2, 3, 4], dtype=torch.int32)  # maps i -> 2*i + 1
+    p.vllm_config.model_config.get_vocab_size = lambda: 10
+    p.draft_model = SimpleNamespace(
+        model=lambda input_ids, positions: torch.zeros((6, 4), dtype=torch.float32),
+        compute_draft_logits=lambda h: logits_3d.reshape(-1, 4),
+        markov_embed=lambda prev: prev.float().unsqueeze(-1),
+        markov_bias=lambda emb: torch.zeros((emb.shape[0], 4), dtype=torch.float32),
+        map_draft_to_target=lambda idx: idx * 2 + 1,
+        draft_id_to_target_id=d2t,
+    )
+    input_ids = torch.tensor([1, 7, 7, 3, 7, 7], dtype=torch.int32)
+    positions = torch.arange(6, dtype=torch.int32)
+    temps = torch.tensor([[0.0], [0.8]], dtype=torch.float32)
+    u = torch.tensor([[0.9, 0.1, 0.5], [0.6, 0.2, 0.85]], dtype=torch.float32)
+
+    tokens, _, q = p._forward_and_sample_prob_impl(input_ids, positions, 3, temps, u)
+    assert tokens.shape == (2, 3)
+    assert q.shape == (2, 3, 10)
+    assert q.dtype == torch.float32
+    # Row 0 greedy picks draft id 0 -> target id 1 with exact one-hot prob.
+    assert tokens[0].tolist() == [1, 1, 1]
+    expected_oh = torch.zeros((3, 10), dtype=torch.float32)
+    expected_oh[:, 1] = 1.0
+    assert torch.equal(q[0], expected_oh)
+    # Row 1 sampled tokens have positive draft probability in q.
+    for s in range(3):
+        tok = int(tokens[1, s].item())
+        assert q[1, s, tok].item() > 0.0
+    assert torch.allclose(q[1].sum(dim=-1), torch.ones(3), atol=1e-6)
+
+    # All-greedy propose delegates to DFlashProposer.propose cleanly.
+    p.runner.input_batch = SimpleNamespace(num_reqs=2, all_greedy=True)
+    with mock.patch.object(
+        dspark_mod.DFlashProposer, "propose", return_value=[[1, 1, 1], [1, 1, 1]]
+    ) as super_propose:
+        out = p.propose(None, [], None, None)
+    assert out == [[1, 1, 1], [1, 1, 1]]
+    super_propose.assert_called_once()
+
+
+@pytest.mark.parametrize("use_gumbel", [False, True])
+@pytest.mark.parametrize("collective", ["all_gather", "all_reduce_sum"])
+@pytest.mark.parametrize("probs_dtype_str", ["float32", "bfloat16"])
+def test_sharded_prob_cdf_and_gumbel_match_dense_q_across_tp(
+    monkeypatch, use_gumbel: bool, collective: str, probs_dtype_str: str
+):
+    """Sharded online-softmax CDF and 1-collective Gumbel-Max match full-vocab
+    q bit-for-bit across TP shards and produce identical greedy & valid draws."""
+    import threading
+
+    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+
+    if not use_gumbel and collective == "all_gather":
+        pytest.skip("CDF sharded prob always uses masked all_reduce_sum")
+
+    tp_size = 4
+    K = 4
+    batch_reqs = 4
+    hidden_size = 16
+    markov_rank = 8
+    vocab_size = 64
+    g = torch.Generator().manual_seed(404 + int(use_gumbel))
+
+    weights = {
+        "lm_head": torch.randn(
+            vocab_size, hidden_size, dtype=torch.float32, generator=g
+        ),
+        "markov_w1": torch.randn(
+            vocab_size, markov_rank, dtype=torch.float32, generator=g
+        ),
+        "markov_w2": torch.randn(
+            vocab_size, markov_rank, dtype=torch.float32, generator=g
+        ),
+        "conf_w": torch.zeros(1, hidden_size + markov_rank),
+        "conf_b": torch.zeros(1),
+        "hidden_out": torch.randn(
+            batch_reqs * K, hidden_size, dtype=torch.float32, generator=g
+        ),
+    }
+
+    monkeypatch.setenv("TPU_DSPARK_DRAFT_PROBS_DTYPE", probs_dtype_str)
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_MARKOV", "1")
+    monkeypatch.setenv("TPU_DSPARK_MARKOV_COLLECTIVE", collective)
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_PROB", "1")
+    monkeypatch.setenv("TPU_DSPARK_SHARDED_PROB_GUMBEL", "1" if use_gumbel else "0")
+    monkeypatch.setenv("TPU_SHARDED_SPEC_VERIFY", "0")
+
+    input_ids = torch.zeros((batch_reqs * K,), dtype=torch.int32)
+    for r in range(batch_reqs):
+        input_ids[r * K] = r * 7 + 3
+    positions = torch.arange(batch_reqs * K, dtype=torch.int32)
+    temps = torch.tensor([[0.0], [0.7], [1.0], [1.4]], dtype=torch.float32)
+    uniform_u = torch.tensor(
+        [
+            [0.2, 0.5, 0.8, 0.1],
+            [0.15, 0.65, 0.35, 0.92],
+            [0.45, 0.25, 0.75, 0.55],
+            [0.85, 0.12, 0.48, 0.63],
+        ],
+        dtype=torch.float32,
+    )
+
+    # Dense baseline (use_sharded_markov_prob=False).
+    p_dense = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=K,
+        draft_sample_method="probabilistic",
+    )
+    p_dense.draft_model = _ToyFullDraft(
+        hidden_size=hidden_size,
+        vocab_size=vocab_size,
+        markov_rank=markov_rank,
+        tp_rank=0,
+        tp_size=1,
+        org_vocab_size=vocab_size,
+        logit_scale=1.0,
+        weights=weights,
+    )
+    dense_toks, _, dense_q = p_dense._forward_and_sample_prob_impl(
+        input_ids, positions, K, temps, uniform_u
+    )
+
+    # Simulated TP=4 collective barrier.
+    ar_slots: list[torch.Tensor | None] = [None] * tp_size
+    ag_slots: list[torch.Tensor | None] = [None] * tp_size
+    b_ar = threading.Barrier(tp_size)
+    b_ag = threading.Barrier(tp_size)
+    tls = threading.local()
+
+    def _ar(x: torch.Tensor) -> torch.Tensor:
+        r = tls.rank
+        ar_slots[r] = x.clone()
+        b_ar.wait()
+        out = sum(s for s in ar_slots if s is not None)
+        assert isinstance(out, torch.Tensor)
+        res = out.clone()
+        b_ar.wait()
+        return res
+
+    def _ag(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        r = tls.rank
+        ag_slots[r] = x.clone()
+        b_ag.wait()
+        res = torch.cat([s for s in ag_slots if s is not None], dim=dim).clone()
+        b_ag.wait()
+        return res
+
+    rank_toks: list[torch.Tensor | None] = [None] * tp_size
+    rank_q: list[torch.Tensor | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def _worker(r: int):
+        try:
+            tls.rank = r
+            p = _make_proposer(
+                {"dspark_noise_token_id": 7, **_LAYER_IDS},
+                num_speculative_tokens=K,
+                draft_sample_method="probabilistic",
+            )
+            p._draft_replicated = False
+            p._dp_lockstep_sharded = lambda: False
+            p.draft_model = _ToyFullDraft(
+                hidden_size=hidden_size,
+                vocab_size=vocab_size,
+                markov_rank=markov_rank,
+                tp_rank=r,
+                tp_size=tp_size,
+                org_vocab_size=vocab_size,
+                logit_scale=1.0,
+                weights=weights,
+            )
+            with mock.patch.object(
+                dspark_mod, "get_tensor_model_parallel_rank", return_value=r
+            ):
+                p._init_sharded_markov_argmax()
+            assert p._use_sharded_markov_prob is True
+            assert p._use_sharded_markov_prob_gumbel is use_gumbel
+            toks, _, q_out = p._forward_and_sample_prob_impl(
+                input_ids, positions, K, temps, uniform_u
+            )
+            rank_toks[r] = toks
+            rank_q[r] = q_out
+        except BaseException as exc:
+            errors.append(exc)
+            b_ar.abort()
+            b_ag.abort()
+
+    with (
+        mock.patch.object(
+            dspark_mod, "tensor_model_parallel_all_reduce", side_effect=_ar
+        ),
+        mock.patch.object(
+            dspark_mod, "tensor_model_parallel_all_gather", side_effect=_ag
+        ),
+    ):
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(tp_size)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+    assert not errors, errors
+
+    for r in range(tp_size):
+        rt = rank_toks[r]
+        rq = rank_q[r]
+        assert rt is not None and rq is not None
+        assert torch.equal(rt, rank_toks[0])
+        assert torch.equal(rq, rank_q[0])
+        # Greedy row matches dense identically.
+        assert torch.equal(rt[0], dense_toks[0])
+        assert torch.equal(rq[0], dense_q[0])
+        # Step 0 shares identical anchor `prev`, so q[:, 0] matches dense_q[:, 0].
+        tol = 2e-2 if probs_dtype_str == "bfloat16" else 1e-5
+        assert torch.allclose(
+            rq[:, 0, :].float(), dense_q[:, 0, :].float(), atol=tol, rtol=tol
+        )
+        if not use_gumbel:
+            assert torch.allclose(rq.float(), dense_q.float(), atol=tol, rtol=tol)
+            if probs_dtype_str == "float32":
+                assert torch.equal(rt, dense_toks)
+        else:
+            # Gumbel-Max draws a different valid token than inverse-CDF at step t,
+            # which shifts the Markov bias at step t+1; verify exact conditional q
+            # given rt's own sampled Markov chain!
+            toy = p_dense.draft_model
+            raw_logits_3d = toy.compute_draft_logits(weights["hidden_out"]).view(
+                batch_reqs, K, vocab_size
+            )
+            prev_chain = input_ids.view(batch_reqs, K)[:, 0].to(torch.int64)
+            denom = torch.where(temps > 0.0, temps, torch.ones_like(temps)) + 1e-9
+            for step_i in range(K):
+                cond_logits = raw_logits_3d[:, step_i] + toy.markov_bias(
+                    toy.markov_embed(prev_chain)
+                )
+                cond_q = torch.softmax(cond_logits.float() / denom, dim=-1)
+                cond_q[0] = dense_q[0, step_i].float()
+                assert torch.allclose(
+                    rq[:, step_i, :].float(), cond_q, atol=tol, rtol=tol
+                )
+                prev_chain = rt[:, step_i]
+        for row_i in range(batch_reqs):
+            for step_i in range(K):
+                tok = int(rt[row_i, step_i].item())
+                assert rq[row_i, step_i, tok].item() > 0.0
+
+
+def test_gather_draft_probs_for_chunk_adaptation_and_unmatched(monkeypatch):
+    """gather_draft_probs_for_chunk handles fast-path identity, sharded <-> full
+    vocab adaptation, and unmatched row exact one-hot fallback."""
+    from vllm_torchtpu.spec_decode.dspark import DraftProbabilities
+
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS}, num_speculative_tokens=2
+    )
+    p._markov_tp_rank = 1
+    p._markov_vocab_start = 4
+    p._markov_vocab_valid_len = 4
+
+    # 1. Fast identity path + narrow full -> shard.
+    full_q = torch.arange(32, dtype=torch.float32).view(2, 2, 8)
+    p._last_draft_probs = DraftProbabilities(
+        req_to_slot={"r0": 0, "r1": 1},
+        chunks=[full_q],
+        k=2,
+        vocab_size=8,
+    )
+    narrowed = p.gather_draft_probs_for_chunk(
+        req_ids=["r0", "r1"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=__import__("numpy").array([2, 2], dtype="int64"),
+        padded_logits_length=4,
+        draft_token_ids=torch.tensor([1, 2, 5, 6], dtype=torch.int32),
+        device=torch.device("cpu"),
+        target_vocab_size=4,
+    )
+    assert narrowed is not None
+    assert narrowed.shape == (4, 4)
+    assert torch.equal(narrowed, full_q.view(4, 8)[:, 4:8])
+
+    # 2. Unmatched row falls back to exact one-hot at draft_token_ids[row] (sharded).
+    out_unmatched = p.gather_draft_probs_for_chunk(
+        req_ids=["r1", "missing_req"],
+        cur_start_idx=0,
+        cur_end_idx=2,
+        draft_lengths_cpu=__import__("numpy").array([1, 2], dtype="int64"),
+        padded_logits_length=4,
+        draft_token_ids=torch.tensor([5, 6, 9, -1], dtype=torch.int32),
+        device=torch.device("cpu"),
+        target_vocab_size=4,
+        vocab_start=torch.tensor(4, dtype=torch.int32),
+    )
+    assert out_unmatched is not None
+    assert out_unmatched.shape == (4, 4)
+    assert torch.equal(out_unmatched[0], full_q[1, 0, 4:8])
+    assert out_unmatched[1].tolist() == [0.0, 0.0, 1.0, 0.0]  # tok=6 -> local idx 2
+    assert out_unmatched[2].tolist() == [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]  # tok=9 outside shard [4,8)
+
+
+def test_probabilistic_dspark_disables_sharded_markov_under_ep_dp_lockstep():
+    """Probabilistic DSpark disables sharded Markov under EP-DP lockstep to
+    keep collective parity with idle dummy forwards."""
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=4,
+        draft_sample_method="probabilistic",
+    )
+    p._draft_replicated = False
+    p._dp_lockstep_sharded = lambda: True
+    p.draft_model = _ToyFullDraft(
+        hidden_size=16,
+        vocab_size=64,
+        markov_rank=8,
+        tp_rank=0,
+        tp_size=4,
+        org_vocab_size=64,
+        logit_scale=1.0,
+        weights={
+            "lm_head": torch.zeros(64, 16),
+            "markov_w1": torch.zeros(64, 8),
+            "markov_w2": torch.zeros(64, 8),
+            "conf_w": torch.zeros(1, 24),
+            "conf_b": torch.zeros(1),
+            "hidden_out": torch.zeros(4, 16),
+        },
+    )
+    p._init_sharded_markov_argmax()
+    assert p._use_sharded_markov_argmax is False
+    assert p._use_sharded_markov_prob is False

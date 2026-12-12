@@ -63,6 +63,9 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_DSPARK_BF16_EMBED_AR` | `False` | Opt-in DS-5b: wraps shared FP32 `VocabParallelEmbedding` on the draft model to cast one-hot masked shard rows `f32 -> bf16` before TP `all_reduce` (0-ULP bit-exact, 2x fewer wire bytes). |
 | `TPU_DFLASH_DRAFT_TOKEN_PADDINGS` | `""` | Opt-in W16-D6: decouples DFlash/DSpark draft-forward token buckets from target `num_tokens_paddings` (`"auto"` or comma-separated positive multiples of `block_size`). |
 | `TPU_DFLASH_CTX_KV_MAX_TOKENS` | `0` | Maximum token width per DFlash/DSpark ctx-KV update call (`0` disables splitting; when `> 0`, larger prefill chunks split into exact sub-chunks with on-device metadata slicing). |
+| `TPU_DSPARK_SHARDED_PROB` | `False` | Opt-in vocab-parallel probabilistic Markov drafting (keeps `markov_w2`, softmax, and categorical sampling sharded across draft TP ranks; requires no `d2t` remap). |
+| `TPU_DSPARK_SHARDED_PROB_GUMBEL` | `False` | Opt-in 1-collective stateless Gumbel-Max + online softmax for sharded probabilistic DSpark drafting (requires `TPU_DSPARK_SHARDED_PROB=1`). |
+| `TPU_DSPARK_DRAFT_PROBS_DTYPE` | `"bfloat16"` | Storage dtype for DSpark probabilistic `draft_probs` tensors (`"bfloat16"`/`"bf16"` or `"float32"`/`"fp32"`). |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
